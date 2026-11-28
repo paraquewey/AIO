@@ -75,7 +75,29 @@ class AioRobolectricUiTest {
 
         composeRule.onNodeWithTag("nav_servers").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("servers_measure_latency_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_cloud_settings_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_publish_catalog_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_sync_catalog_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_export_local_json_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_measure_latency_button").assertExists()
+
+        // Open GitHub Cloud Config dialog & cancel
+        composeRule.onNodeWithTag("servers_cloud_settings_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("cloud_config_pat_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("cloud_config_repo_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("cloud_config_save_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("cloud_config_cancel_button").performClick()
+        composeRule.waitForIdle()
+
+        // Open One-Tap Publish Catalog dialog & cancel
+        composeRule.onNodeWithTag("servers_publish_catalog_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("publish_announcement_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("publish_version_code_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("publish_confirm_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("publish_cancel_button").performClick()
+        composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("nav_configs").performClick()
         composeRule.waitForIdle()

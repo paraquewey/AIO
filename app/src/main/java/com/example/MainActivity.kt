@@ -2,10 +2,14 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -64,6 +68,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.core.config.AppBuildMode
 import com.example.domain.models.ConnectionState
 import com.example.presentation.analysis.AnalysisScreen
 import com.example.presentation.components.SpaceGlassBackground
@@ -74,6 +79,7 @@ import com.example.presentation.configs.ProfileEditorScreen
 import com.example.presentation.dashboard.DashboardScreen
 import com.example.presentation.diagnostics.DiagnosticsScreen
 import com.example.presentation.navigation.AioRoute
+import com.example.presentation.servers.AppUpdateDialog
 import com.example.presentation.servers.ServersScreen
 import com.example.presentation.settings.AboutAppSettingsScreen
 import com.example.presentation.settings.NetworkResilienceSettingsScreen
@@ -126,10 +132,26 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
     val isMeasuringLatency by viewModel.isMeasuringLatency.collectAsStateWithLifecycle()
     val adaptiveTuning by viewModel.adaptiveTuningState.collectAsStateWithLifecycle()
     val keystoreAvailable by viewModel.keystoreHardwareAvailable.collectAsStateWithLifecycle()
+    val cloudAdminConfig by viewModel.cloudAdminConfig.collectAsStateWithLifecycle()
+    val isSyncingCatalog by viewModel.isSyncingCatalog.collectAsStateWithLifecycle()
+    val isPublishingCatalog by viewModel.isPublishingCatalog.collectAsStateWithLifecycle()
+    val pendingAppUpdate by viewModel.pendingAppUpdate.collectAsStateWithLifecycle()
+    val apkDownloadProgress by viewModel.apkDownloadProgress.collectAsStateWithLifecycle()
     val userMessage by viewModel.userMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingProfileIdForVpn by remember { mutableStateOf<String?>(null) }
+    var pendingInstallApkUri by remember { mutableStateOf<Uri?>(null) }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        val uri = pendingInstallApkUri
+        pendingInstallApkUri = null
+        if (uri != null && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls())) {
+            launchApkInstallIntent(context, uri) { msg -> viewModel.postMessage(msg) }
+        }
+    }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -188,14 +210,17 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
         }
     }
 
-    val topDestinations = remember {
-        listOf(
-            TopLevelDestination(AioRoute.Home, "Inicio", Icons.Filled.Home, Icons.Outlined.Home, "nav_home"),
-            TopLevelDestination(AioRoute.Servers, "Servidores", Icons.Filled.Dns, Icons.Outlined.Dns, "nav_servers"),
-            TopLevelDestination(AioRoute.Configs, "Perfiles", Icons.Filled.Tune, Icons.Outlined.Tune, "nav_configs"),
-            TopLevelDestination(AioRoute.Analysis, "Análisis", Icons.Filled.Analytics, Icons.Outlined.Analytics, "nav_analysis"),
-            TopLevelDestination(AioRoute.Settings, "Ajustes", Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
-        )
+    val isAdminMode = AppBuildMode.isAdminMode
+    val topDestinations = remember(isAdminMode) {
+        buildList {
+            add(TopLevelDestination(AioRoute.Home, "Inicio", Icons.Filled.Home, Icons.Outlined.Home, "nav_home"))
+            add(TopLevelDestination(AioRoute.Servers, "Servidores", Icons.Filled.Dns, Icons.Outlined.Dns, "nav_servers"))
+            if (isAdminMode) {
+                add(TopLevelDestination(AioRoute.Configs, "Perfiles", Icons.Filled.Tune, Icons.Outlined.Tune, "nav_configs"))
+            }
+            add(TopLevelDestination(AioRoute.Analysis, "Análisis", Icons.Filled.Analytics, Icons.Outlined.Analytics, "nav_analysis"))
+            add(TopLevelDestination(AioRoute.Settings, "Ajustes", Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings"))
+        }
     }
 
     val hasCustomBg = !settings.customBackgroundPath.isNullOrBlank()
@@ -377,7 +402,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onOpenServers = { navigateTopLevel(AioRoute.Servers) },
                                         onOpenCreateConfig = { navController.navigate(AioRoute.ProfileEditor(null)) },
                                         onOpenConsole = { navController.navigate(AioRoute.Diagnostics) },
-                                        onDismissError = { viewModel.clearConnectionError() }
+                                        onDismissError = { viewModel.clearConnectionError() },
+                                        isAdminMode = isAdminMode
                                     )
                                 }
                                 composable<AioRoute.Servers> {
@@ -392,7 +418,22 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onToggleFavorite = { viewModel.toggleFavorite(it) },
                                         onMeasureAllLatency = { viewModel.measureAllServersLatency(autoSelectFastest = false) },
                                         onAutoSelectFastest = { viewModel.measureAllServersLatency(autoSelectFastest = true) },
-                                        onAddProfile = { navController.navigate(AioRoute.ProfileEditor(null)) }
+                                        onAddProfile = { navController.navigate(AioRoute.ProfileEditor(null)) },
+                                        isAdminMode = isAdminMode,
+                                        cloudAdminConfig = cloudAdminConfig,
+                                        catalogVersion = settings.lastCatalogVersion,
+                                        catalogAnnouncement = settings.lastCatalogAnnouncement,
+                                        isSyncingCatalog = isSyncingCatalog,
+                                        isPublishingCatalog = isPublishingCatalog,
+                                        onSaveCloudConfig = { viewModel.saveCloudAdminConfig(it) },
+                                        onPublishCatalog = { announcement, update ->
+                                            viewModel.publishCatalogToGitHub(announcement, update)
+                                        },
+                                        onBuildOfflineCatalogJson = { announcement, update, onReady ->
+                                            viewModel.buildOfflineCatalogJson(announcement, update, onReady)
+                                        },
+                                        onSyncCatalog = { viewModel.syncRemoteCatalog(forceNetworkCheck = true) },
+                                        onNotify = { viewModel.postMessage(it) }
                                     )
                                 }
                                 composable<AioRoute.Configs> {
@@ -530,7 +571,50 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                         onReject = { viewModel.resolveHostKeyChallenge(false) }
                     )
                 }
+
+                pendingAppUpdate?.let { update ->
+                    AppUpdateDialog(
+                        update = update,
+                        downloadProgress = apkDownloadProgress,
+                        onDownloadAndInstall = {
+                            viewModel.downloadAndPrepareApkUpdate(update.apkUrl) { apkUri ->
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                    !context.packageManager.canRequestPackageInstalls()
+                                ) {
+                                    pendingInstallApkUri = apkUri
+                                    val permIntent = Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    viewModel.postMessage("Concede permiso de instalación de aplicaciones para completar la actualización.")
+                                    unknownSourcesLauncher.launch(permIntent)
+                                } else {
+                                    launchApkInstallIntent(context, apkUri) { msg ->
+                                        viewModel.postMessage(msg)
+                                    }
+                                }
+                            }
+                        },
+                        onDismissLater = { viewModel.dismissPendingUpdate(update.latestVersionCode) }
+                    )
+                }
             }
         }
+    }
+}
+
+private fun launchApkInstallIntent(
+    context: Context,
+    apkUri: Uri,
+    onError: (String) -> Unit
+) {
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }.onFailure { err ->
+        onError(err.message ?: "No se pudo iniciar el instalador del paquete.")
     }
 }

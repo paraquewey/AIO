@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.core.config.AppBuildMode
 import com.example.domain.models.AppLanguage
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
@@ -92,6 +93,14 @@ class SettingsDataStore(private val context: Context) {
         val STRICT_KILL_SWITCH = booleanPreferencesKey("strict_kill_switch")
         val TUN_QUEUE_CAPACITY = intPreferencesKey("tun_queue_capacity")
         val SMART_DNS_CACHE_ENABLED = booleanPreferencesKey("smart_dns_cache_enabled")
+
+        // Remote Catalog Sync & Auto-Update
+        val CATALOG_SYNC_URL = stringPreferencesKey("catalog_sync_url")
+        val CATALOG_ETAG = stringPreferencesKey("catalog_etag")
+        val LAST_CATALOG_SYNC_MILLIS = longPreferencesKey("last_catalog_sync_millis")
+        val LAST_CATALOG_VERSION = intPreferencesKey("last_catalog_version")
+        val LAST_CATALOG_ANNOUNCEMENT = stringPreferencesKey("last_catalog_announcement")
+        val DISMISSED_UPDATE_VERSION_CODE = intPreferencesKey("dismissed_update_version_code")
     }
 
     private fun decodeSettings(prefs: Preferences): AppSettings = AppSettings(
@@ -163,7 +172,13 @@ class SettingsDataStore(private val context: Context) {
         sshCompression = prefs[Keys.SSH_COMPRESSION] ?: false,
         strictKillSwitch = prefs[Keys.STRICT_KILL_SWITCH] ?: false,
         tunQueueCapacity = (prefs[Keys.TUN_QUEUE_CAPACITY] ?: 64).coerceIn(32, 256),
-        smartDnsCacheEnabled = prefs[Keys.SMART_DNS_CACHE_ENABLED] ?: true
+        smartDnsCacheEnabled = prefs[Keys.SMART_DNS_CACHE_ENABLED] ?: true,
+        catalogSyncUrl = prefs[Keys.CATALOG_SYNC_URL]?.takeIf { it.isNotBlank() } ?: AppBuildMode.DEFAULT_RAW_CATALOG_URL,
+        catalogEtag = prefs[Keys.CATALOG_ETAG]?.takeIf { it.isNotBlank() },
+        lastCatalogSyncMillis = prefs[Keys.LAST_CATALOG_SYNC_MILLIS] ?: 0L,
+        lastCatalogVersion = prefs[Keys.LAST_CATALOG_VERSION] ?: 0,
+        lastCatalogAnnouncement = prefs[Keys.LAST_CATALOG_ANNOUNCEMENT] ?: "",
+        dismissedUpdateVersionCode = prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
     )
 
     val settingsFlow: Flow<AppSettings> = context.aioSettingsDataStore.data.map { prefs ->
@@ -265,6 +280,13 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.STRICT_KILL_SWITCH] = updated.strictKillSwitch
             prefs[Keys.TUN_QUEUE_CAPACITY] = updated.tunQueueCapacity
             prefs[Keys.SMART_DNS_CACHE_ENABLED] = updated.smartDnsCacheEnabled
+
+            prefs[Keys.CATALOG_SYNC_URL] = updated.catalogSyncUrl.ifBlank { AppBuildMode.DEFAULT_RAW_CATALOG_URL }
+            setOptionalPath(prefs, Keys.CATALOG_ETAG, updated.catalogEtag)
+            prefs[Keys.LAST_CATALOG_SYNC_MILLIS] = updated.lastCatalogSyncMillis
+            prefs[Keys.LAST_CATALOG_VERSION] = updated.lastCatalogVersion
+            prefs[Keys.LAST_CATALOG_ANNOUNCEMENT] = updated.lastCatalogAnnouncement
+            prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] = updated.dismissedUpdateVersionCode
         }
     }
 

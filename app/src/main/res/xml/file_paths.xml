@@ -3,6 +3,9 @@
     <cache-path
         name="theme_exports"
         path="themes_export/" />
+    <cache-path
+        name="apk_updates"
+        path="apk_updates/" />
     <files-path
         name="themes_files"
         path="themes/" />

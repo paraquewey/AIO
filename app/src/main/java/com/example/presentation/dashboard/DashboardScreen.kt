@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.core.config.AppBuildMode
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.TextureScaleMode
 import com.example.domain.models.TunnelProfile
@@ -98,6 +99,7 @@ fun DashboardScreen(
     onOpenCreateConfig: () -> Unit,
     onOpenConsole: () -> Unit,
     onDismissError: () -> Unit,
+    isAdminMode: Boolean = AppBuildMode.isAdminMode,
     modifier: Modifier = Modifier
 ) {
     val isConnected = connectionState is ConnectionState.Connected
@@ -508,20 +510,37 @@ fun DashboardScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "Añade un servidor SSH, HTTP, HTTPS o SOCKS5 real o importa una URI/JSON.",
+                            text = if (isAdminMode) {
+                                "Añade un servidor SSH, HTTP, HTTPS o SOCKS5 real o importa una URI/JSON."
+                            } else {
+                                "Sincroniza el catálogo remoto en la pestaña Servidores para descargar nodos activos."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(12.dp))
-                        AioActionButton(
-                            onClick = onOpenCreateConfig,
-                            containerColor = primaryAccent,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.testTag("dashboard_create_first_profile_button")
-                        ) {
-                            Text("Crear o importar perfil")
-                            Spacer(Modifier.width(6.dp))
-                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                        if (isAdminMode) {
+                            AioActionButton(
+                                onClick = onOpenCreateConfig,
+                                containerColor = primaryAccent,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.testTag("dashboard_create_first_profile_button")
+                            ) {
+                                Text("Crear o importar perfil")
+                                Spacer(Modifier.width(6.dp))
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                        } else {
+                            AioActionButton(
+                                onClick = onOpenServers,
+                                containerColor = primaryAccent,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.testTag("dashboard_open_servers_button")
+                            ) {
+                                Text("Sincronizar en Servidores")
+                                Spacer(Modifier.width(6.dp))
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
                 }

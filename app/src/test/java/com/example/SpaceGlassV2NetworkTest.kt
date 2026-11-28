@@ -1,5 +1,25 @@
 package com.example
 
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.util.Base64
+import androidx.room.Room
+import com.example.core.network.AdaptiveNetworkTuner
+import com.example.core.network.HardwareProfile
+import com.example.core.network.SignalQualityTier
+import com.example.core.network.SignalSnapshot
+import com.example.data.database.AioDatabase
+import com.example.data.preferences.SettingsDataStore
+import com.example.data.remote.CatalogSyncOutcome
+import com.example.data.remote.CatalogSyncRepository
+import com.example.data.remote.GitHubCatalogPublisher
+import com.example.data.remote.PublishCatalogRequest
+import com.example.data.security.CatalogAppUpdate
+import com.example.data.security.CatalogCryptoEngine
+import com.example.data.security.CloudAdminConfig
+import com.example.data.security.CloudAdminConfigStore
+import com.example.data.security.KeystoreCryptoManager
+import com.example.data.security.SecretKeyProvider
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
@@ -7,18 +27,16 @@ import com.example.domain.models.EngineFamily
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.NetworkPreset
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.SshAuthMethod
 import com.example.domain.models.TunnelProfile
+import com.example.domain.models.TunnelProtocol
 import com.example.domain.models.TunnelStatistics
+import com.example.domain.repositories.ProfileRepository
+import com.example.domain.repositories.SettingsRepository
 import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
-import android.graphics.Bitmap
-import android.graphics.Color
-import com.example.core.network.AdaptiveNetworkTuner
-import com.example.core.network.HardwareProfile
-import com.example.core.network.SignalQualityTier
-import com.example.core.network.SignalSnapshot
 import com.example.engines.ssh.DynamicChannelLimiter
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.ui.theme.computeBitmapAverageLuminance
@@ -28,9 +46,11 @@ import com.example.vpn.tun.DynamicBoundedPacketQueue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,11 +58,17 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -421,5 +447,357 @@ class SpaceGlassV2NetworkTest {
         out.write(0x00); out.write(0x04) // RDLENGTH = 4
         ip.split('.').forEach { out.write(it.toInt() and 0xFF) }
         return out.toByteArray()
+    }
+
+    @Test
+    fun `catalog crypto engine round-trips servers and secrets using non-ascii unicode encoding`() {
+        val profile = TunnelProfile(
+            id = "srv-mx-1",
+            name = "México Ultra SSH",
+            protocol = TunnelProtocol.SSH_JUMP,
+            host = "mx.example.net",
+            port = 443,
+            username = "aio_user",
+            authMethod = SshAuthMethod.PRIVATE_KEY,
+            passwordSecretId = "local-alias-1",
+            privateKeySecretId = "local-alias-2",
+            jumpHostEnabled = true,
+            jumpHost = "jump.example.net",
+            jumpPort = 2222,
+            jumpUsername = "jumper",
+            rawHttpPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf][split]",
+            category = "México"
+        )
+        val secrets = ProfileSecrets(
+            password = "pw-main-123",
+            privateKeyPem = "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----",
+            keyPassphrase = "pass-phrase",
+            jumpPassword = "jump-pw",
+            jumpPrivateKeyPem = "-----BEGIN KEY-----\nJUMP\n-----END KEY-----"
+        )
+
+        val enc1 = CatalogCryptoEngine.encryptServers(listOf(profile to secrets))
+        val enc2 = CatalogCryptoEngine.encryptServers(listOf(profile to secrets))
+        assertTrue(enc1.isNotEmpty())
+        assertNotEquals(enc1, enc2) // Random 16-byte IV per encryption
+        assertTrue(enc1.all { it.code > 0x7F && !it.isWhitespace() })
+        assertFalse(enc1.contains("México"))
+        assertFalse(enc1.contains("pw-main-123"))
+
+        val doc = CatalogCryptoEngine.buildCatalogDocument(
+            catalogVersion = 7,
+            updatedAtIsoUtc = "2026-11-28T20:00:00Z",
+            announcement = "Nodos nuevos disponibles",
+            appUpdate = CatalogAppUpdate(
+                latestVersionCode = 99,
+                latestVersionName = "3.0.0",
+                apkUrl = "https://github.com/paraquewey/AIO/releases/download/v3.0/app.apk",
+                mandatory = true
+            ),
+            servers = listOf(profile to secrets)
+        )
+        val rawJson = CatalogCryptoEngine.encodeDocumentToJson(doc)
+        val decodedDoc = CatalogCryptoEngine.decodeDocumentFromJson(rawJson).getOrThrow()
+        assertEquals(7, decodedDoc.catalogVersion)
+        assertEquals("Nodos nuevos disponibles", decodedDoc.announcement)
+        assertTrue(decodedDoc.appUpdate.mandatory)
+
+        val decrypted = CatalogCryptoEngine.decryptServers(decodedDoc.encryptedPayload).getOrThrow()
+        assertEquals(1, decrypted.size)
+        val entry = decrypted.first()
+        assertEquals("srv-mx-1", entry.profile.id)
+        assertEquals("México Ultra SSH", entry.profile.name)
+        assertEquals(profile.rawHttpPayload, entry.profile.rawHttpPayload)
+        assertEquals(null, entry.profile.passwordSecretId)
+        assertEquals("pw-main-123", entry.secrets.password)
+        assertEquals(secrets.privateKeyPem, entry.secrets.privateKeyPem)
+        assertEquals("pass-phrase", entry.secrets.keyPassphrase)
+        assertEquals("jump-pw", entry.secrets.jumpPassword)
+        assertEquals(secrets.jumpPrivateKeyPem, entry.secrets.jumpPrivateKeyPem)
+
+        // Tampered ciphertext / invalid symbol fails cleanly
+        val tampered = "A" + enc1.drop(1)
+        assertTrue(CatalogCryptoEngine.decryptServers(tampered).isFailure)
+
+        // Verify initial repo template catalog/servers_catalog.json decrypts cleanly
+        val templateFile = listOf(
+            java.io.File("catalog/servers_catalog.json"),
+            java.io.File("../catalog/servers_catalog.json")
+        ).firstOrNull { it.exists() }
+        assertNotNull("catalog/servers_catalog.json debe existir en la raíz", templateFile)
+        val templateDoc = CatalogCryptoEngine.decodeDocumentFromJson(templateFile!!.readText()).getOrThrow()
+        assertEquals(1, templateDoc.catalogVersion)
+        val templateServers = CatalogCryptoEngine.decryptServers(templateDoc.encryptedPayload).getOrThrow()
+        assertTrue(templateServers.isEmpty())
+    }
+
+    @Test
+    fun `github catalog publisher fetches existing sha, increments version, and uploads encrypted catalog`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val testKey = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val crypto = KeystoreCryptoManager(context, object : SecretKeyProvider {
+            override fun getOrCreateSecretKey() = testKey
+        })
+        val store = CloudAdminConfigStore(context, crypto)
+        store.save(
+            CloudAdminConfig(
+                githubPat = "ghp_mock_secret_token",
+                repository = "paraquewey/AIO",
+                branch = "main",
+                catalogPath = "catalog/servers_catalog.json",
+                lastPublishedVersion = 1
+            )
+        )
+
+        val existingDocJson = CatalogCryptoEngine.encodeDocumentToJson(
+            CatalogCryptoEngine.buildCatalogDocument(
+                catalogVersion = 3,
+                updatedAtIsoUtc = "2026-11-28T10:00:00Z",
+                announcement = "Old",
+                appUpdate = CatalogAppUpdate(),
+                servers = emptyList()
+            )
+        )
+        val existingBase64 = Base64.encodeToString(existingDocJson.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+        val capturedPutBody = AtomicReference<String?>()
+        val capturedAuth = AtomicReference<String?>()
+
+        val serverSocket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val serverThread = thread(isDaemon = true) {
+            repeat(2) {
+                val client = runCatching { serverSocket.accept() }.getOrNull() ?: return@repeat
+                client.use { sock ->
+                    val input = BufferedInputStream(sock.getInputStream())
+                    val req = readHttpRequest(input)
+                    val out = sock.getOutputStream()
+                    if (req.method == "GET") {
+                        val body = """{"sha":"sha_remote_v3","content":"$existingBase64","encoding":"base64"}"""
+                        writeHttpResponse(out, 200, "OK", body, mapOf("Content-Type" to "application/json"))
+                    } else if (req.method == "PUT") {
+                        capturedAuth.set(req.headers["authorization"])
+                        capturedPutBody.set(req.body)
+                        val body = """{"commit":{"sha":"commit_v4_ok"}}"""
+                        writeHttpResponse(out, 200, "OK", body, mapOf("Content-Type" to "application/json"))
+                    }
+                }
+            }
+        }
+
+        try {
+            val publisher = GitHubCatalogPublisher(
+                configStore = store,
+                apiBaseUrl = "http://127.0.0.1:${serverSocket.localPort}"
+            )
+            val srv = TunnelProfile(
+                id = "node-us-1",
+                name = "US Edge",
+                protocol = TunnelProtocol.SSH,
+                host = "us.example.com",
+                port = 443,
+                username = "aio"
+            )
+            val sec = ProfileSecrets(password = "top-secret-99")
+            val result = publisher.publishCatalog(
+                servers = listOf(srv to sec),
+                request = PublishCatalogRequest(
+                    announcement = "Catálogo v4 en línea",
+                    appUpdate = CatalogAppUpdate(
+                        latestVersionCode = 12,
+                        latestVersionName = "2.5.0",
+                        apkUrl = "https://github.com/paraquewey/AIO/releases/download/v2.5/app.apk",
+                        mandatory = false
+                    )
+                )
+            ).getOrThrow()
+
+            assertEquals(4, result.catalogVersion)
+            assertEquals(1, result.serverCount)
+            assertEquals("commit_v4_ok", result.commitSha)
+            assertEquals("Bearer ghp_mock_secret_token", capturedAuth.get())
+
+            val uploadedJson = capturedPutBody.get()!!
+            assertTrue(uploadedJson.contains("\"sha\":\"sha_remote_v3\""))
+            val decodedDoc = CatalogCryptoEngine.decodeDocumentFromJson(result.documentJson).getOrThrow()
+            val decrypted = CatalogCryptoEngine.decryptServers(decodedDoc.encryptedPayload).getOrThrow()
+            assertEquals("US Edge", decrypted.single().profile.name)
+            assertEquals("top-secret-99", decrypted.single().secrets.password)
+        } finally {
+            runCatching { serverSocket.close() }
+            serverThread.join(1_000L)
+        }
+    }
+
+    @Test
+    fun `catalog sync repository handles 200 ETag, RAM decryption, update prompt, and 304 Not Modified`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AioDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val testKey = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val crypto = KeystoreCryptoManager(context, object : SecretKeyProvider {
+            override fun getOrCreateSecretKey() = testKey
+        })
+        val profileRepo = ProfileRepository(db.tunnelProfileDao(), crypto)
+        val settingsRepo = SettingsRepository(SettingsDataStore(context))
+        settingsRepo.update { it.copy(catalogEtag = null, lastCatalogSyncMillis = 0L) }
+
+        val remoteSrv = TunnelProfile(
+            id = "cloud-br-1",
+            name = "Brasil Pro",
+            protocol = TunnelProtocol.SSH,
+            host = "br.example.com",
+            port = 22,
+            username = "bruser"
+        )
+        val remoteDoc = CatalogCryptoEngine.buildCatalogDocument(
+            catalogVersion = 5,
+            updatedAtIsoUtc = "2026-11-28T20:15:00Z",
+            announcement = "Mantenimiento completado",
+            appUpdate = CatalogAppUpdate(
+                latestVersionCode = BuildConfig.VERSION_CODE + 5,
+                latestVersionName = "9.9.0",
+                apkUrl = "https://github.com/paraquewey/AIO/releases/download/v9.9/aio.apk",
+                mandatory = true
+            ),
+            servers = listOf(remoteSrv to ProfileSecrets(password = "br-pass-55"))
+        )
+        val remoteDocJson = CatalogCryptoEngine.encodeDocumentToJson(remoteDoc)
+        val seenIfNoneMatch = AtomicReference<String?>()
+
+        val serverSocket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val serverThread = thread(isDaemon = true) {
+            repeat(2) { idx ->
+                val client = runCatching { serverSocket.accept() }.getOrNull() ?: return@repeat
+                client.use { sock ->
+                    val input = BufferedInputStream(sock.getInputStream())
+                    val req = readHttpRequest(input)
+                    val out = sock.getOutputStream()
+                    if (idx == 0) {
+                        writeHttpResponse(
+                            out = out,
+                            code = 200,
+                            status = "OK",
+                            body = remoteDocJson,
+                            extraHeaders = mapOf(
+                                "Content-Type" to "application/json",
+                                "ETag" to "\"etag-v5\""
+                            )
+                        )
+                    } else {
+                        seenIfNoneMatch.set(req.headers["if-none-match"])
+                        writeHttpResponse(out = out, code = 304, status = "Not Modified", body = "")
+                    }
+                }
+            }
+        }
+
+        try {
+            val syncRepo = CatalogSyncRepository(
+                context = context,
+                profileRepository = profileRepo,
+                settingsRepository = settingsRepo
+            )
+            val url = "http://127.0.0.1:${serverSocket.localPort}/catalog/servers_catalog.json"
+
+            // 1. Initial 200 OK sync
+            val first = syncRepo.syncCatalog(forceNetworkCheck = true, overrideUrl = url).getOrThrow()
+            assertTrue(first is CatalogSyncOutcome.Updated)
+            val updated = first as CatalogSyncOutcome.Updated
+            assertEquals(5, updated.catalogVersion)
+            assertEquals(1, updated.importedCount)
+            assertEquals("Mantenimiento completado", updated.announcement)
+            assertNotNull(updated.pendingAppUpdate)
+            assertEquals(BuildConfig.VERSION_CODE + 5, updated.pendingAppUpdate!!.latestVersionCode)
+            assertEquals("Brasil Pro", profileRepo.getProfile("cloud-br-1")?.name)
+            assertEquals("br-pass-55", profileRepo.getSecrets("cloud-br-1").password)
+            assertEquals("\"etag-v5\"", settingsRepo.settings.first().catalogEtag)
+
+            // 2. Subsequent check sends If-None-Match and receives 304 Not Modified
+            val second = syncRepo.syncCatalog(forceNetworkCheck = true, overrideUrl = url).getOrThrow()
+            assertTrue(second is CatalogSyncOutcome.NotModified)
+            val notMod = second as CatalogSyncOutcome.NotModified
+            assertFalse(notMod.cooldownSkipped)
+            assertEquals(5, notMod.catalogVersion)
+            assertEquals("\"etag-v5\"", seenIfNoneMatch.get())
+        } finally {
+            runCatching { serverSocket.close() }
+            serverThread.join(1_000L)
+            db.close()
+        }
+    }
+
+    private data class StubHttpRequest(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        val body: String
+    )
+
+    private fun readHttpRequest(input: BufferedInputStream): StubHttpRequest {
+        val headerBuf = ByteArrayOutputStream()
+        var matched = 0
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            headerBuf.write(b)
+            matched = when {
+                matched == 0 && b == '\r'.code -> 1
+                matched == 1 && b == '\n'.code -> 2
+                matched == 2 && b == '\r'.code -> 3
+                matched == 3 && b == '\n'.code -> 4
+                b == '\r'.code -> 1
+                else -> 0
+            }
+            if (matched == 4) break
+        }
+        val headerText = String(headerBuf.toByteArray(), StandardCharsets.UTF_8)
+        val lines = headerText.split("\r\n").filter { it.isNotBlank() }
+        val requestLine = lines.firstOrNull().orEmpty().split(' ')
+        val method = requestLine.getOrNull(0).orEmpty()
+        val path = requestLine.getOrNull(1).orEmpty()
+        val headers = HashMap<String, String>()
+        for (line in lines.drop(1)) {
+            val idx = line.indexOf(':')
+            if (idx > 0) {
+                headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+            }
+        }
+        val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+        val bodyBytes = ByteArray(contentLength)
+        var readTotal = 0
+        while (readTotal < contentLength) {
+            val n = input.read(bodyBytes, readTotal, contentLength - readTotal)
+            if (n <= 0) break
+            readTotal += n
+        }
+        return StubHttpRequest(
+            method = method,
+            path = path,
+            headers = headers,
+            body = String(bodyBytes, 0, readTotal, StandardCharsets.UTF_8)
+        )
+    }
+
+    private fun writeHttpResponse(
+        out: OutputStream,
+        code: Int,
+        status: String,
+        body: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ) {
+        val bodyBytes = body.toByteArray(StandardCharsets.UTF_8)
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 $code $status\r\n")
+        sb.append("Content-Length: ${bodyBytes.size}\r\n")
+        sb.append("Connection: close\r\n")
+        for ((k, v) in extraHeaders) {
+            sb.append("$k: $v\r\n")
+        }
+        sb.append("\r\n")
+        out.write(sb.toString().toByteArray(StandardCharsets.US_ASCII))
+        if (bodyBytes.isNotEmpty()) {
+            out.write(bodyBytes)
+        }
+        out.flush()
     }
 }

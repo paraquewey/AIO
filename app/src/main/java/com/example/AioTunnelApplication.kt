@@ -7,6 +7,10 @@ import com.example.core.network.AdaptiveNetworkTuner
 import com.example.core.stats.StatisticsManager
 import com.example.data.database.AioDatabase
 import com.example.data.preferences.SettingsDataStore
+import com.example.data.remote.CatalogSyncRepository
+import com.example.data.remote.CatalogSyncWorker
+import com.example.data.remote.GitHubCatalogPublisher
+import com.example.data.security.CloudAdminConfigStore
 import com.example.data.security.KeystoreCryptoManager
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.repositories.ProfileRepository
@@ -20,6 +24,8 @@ class AioTunnelApplication : Application() {
         private set
     lateinit var sshHostKeyStore: SshHostKeyStore
         private set
+    lateinit var cloudAdminConfigStore: CloudAdminConfigStore
+        private set
     lateinit var profileRepository: ProfileRepository
         private set
     lateinit var settingsRepository: SettingsRepository
@@ -32,18 +38,26 @@ class AioTunnelApplication : Application() {
         private set
     lateinit var adaptiveNetworkTuner: AdaptiveNetworkTuner
         private set
+    lateinit var gitHubCatalogPublisher: GitHubCatalogPublisher
+        private set
+    lateinit var catalogSyncRepository: CatalogSyncRepository
+        private set
 
     override fun onCreate() {
         super.onCreate()
         database = AioDatabase.getInstance(this)
         cryptoManager = KeystoreCryptoManager(this)
         sshHostKeyStore = SshHostKeyStore(this)
+        cloudAdminConfigStore = CloudAdminConfigStore(this, cryptoManager)
         profileRepository = ProfileRepository(database.tunnelProfileDao(), cryptoManager)
         settingsRepository = SettingsRepository(SettingsDataStore(this))
         statisticsManager = StatisticsManager()
         engineFactory = EngineFactory(sshHostKeyStore)
         connectionManager = ConnectionManager(this, settingsRepository)
         adaptiveNetworkTuner = AdaptiveNetworkTuner(this).also { it.startObserving() }
+        gitHubCatalogPublisher = GitHubCatalogPublisher(cloudAdminConfigStore)
+        catalogSyncRepository = CatalogSyncRepository(this, profileRepository, settingsRepository)
+        CatalogSyncWorker.schedulePeriodicSync(this)
 
         AppLogger.info("AioApp", "AIO Tunnel VPN inicializado (Keystore AES-GCM=${cryptoManager.isKeystoreHardwareAvailable()})")
     }

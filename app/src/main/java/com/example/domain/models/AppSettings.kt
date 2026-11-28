@@ -1,5 +1,7 @@
 package com.example.domain.models
 
+import com.example.core.config.AppBuildMode
+
 enum class AppLanguage(val code: String, val label: String) {
     SPANISH("es", "Español"),
     ENGLISH("en", "English (preparado i18n)")
@@ -115,7 +117,14 @@ data class AppSettings(
     val sshCompression: Boolean = false,
     val strictKillSwitch: Boolean = false,
     val tunQueueCapacity: Int = 64,
-    val smartDnsCacheEnabled: Boolean = true
+    val smartDnsCacheEnabled: Boolean = true,
+    // Remote Encrypted Catalog Sync & Auto-Update State
+    val catalogSyncUrl: String = AppBuildMode.DEFAULT_RAW_CATALOG_URL,
+    val catalogEtag: String? = null,
+    val lastCatalogSyncMillis: Long = 0L,
+    val lastCatalogVersion: Int = 0,
+    val lastCatalogAnnouncement: String = "",
+    val dismissedUpdateVersionCode: Int = 0
 ) {
     fun toEngineTuningConfig(): EngineTuningConfig = EngineTuningConfig(
         transferBufferKb = transferBufferKb,

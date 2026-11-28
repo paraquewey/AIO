@@ -16,6 +16,10 @@ import com.example.core.logger.AppLogger
 import com.example.core.network.AdaptiveNetworkTuner
 import com.example.core.network.AdaptiveTuningResult
 import com.example.data.import_export.ConfigParserAndExporter
+import com.example.data.remote.CatalogSyncOutcome
+import com.example.data.remote.PublishCatalogRequest
+import com.example.data.security.CatalogAppUpdate
+import com.example.data.security.CloudAdminConfig
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.AppSettings
 import com.example.domain.models.ConnectionState
@@ -81,6 +85,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val connectionManager = app.connectionManager
     private val statisticsManager = app.statisticsManager
     private val hostKeyStore = app.sshHostKeyStore
+    private val cloudAdminStore = app.cloudAdminConfigStore
+    private val gitHubPublisher = app.gitHubCatalogPublisher
+    private val catalogSyncRepo = app.catalogSyncRepository
 
     val profiles: StateFlow<List<TunnelProfile>> = profileRepo.profiles
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -135,6 +142,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _keystoreHardwareAvailable = MutableStateFlow(false)
     val keystoreHardwareAvailable: StateFlow<Boolean> = _keystoreHardwareAvailable.asStateFlow()
 
+    private val _cloudAdminConfig = MutableStateFlow(CloudAdminConfig())
+    val cloudAdminConfig: StateFlow<CloudAdminConfig> = _cloudAdminConfig.asStateFlow()
+
+    private val _isSyncingCatalog = MutableStateFlow(false)
+    val isSyncingCatalog: StateFlow<Boolean> = _isSyncingCatalog.asStateFlow()
+
+    private val _isPublishingCatalog = MutableStateFlow(false)
+    val isPublishingCatalog: StateFlow<Boolean> = _isPublishingCatalog.asStateFlow()
+
+    private val _pendingAppUpdate = MutableStateFlow<CatalogAppUpdate?>(null)
+    val pendingAppUpdate: StateFlow<CatalogAppUpdate?> = _pendingAppUpdate.asStateFlow()
+
+    private val _apkDownloadProgress = MutableStateFlow<Int?>(null)
+    val apkDownloadProgress: StateFlow<Int?> = _apkDownloadProgress.asStateFlow()
+
     private val _userMessage = MutableStateFlow<String?>(null)
     val userMessage: StateFlow<String?> = _userMessage.asStateFlow()
 
@@ -152,12 +174,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshKnownHosts()
         viewModelScope.launch(Dispatchers.IO) {
             _keystoreHardwareAvailable.value = app.cryptoManager.isKeystoreHardwareAvailable()
+            _cloudAdminConfig.value = cloudAdminStore.load()
         }
         viewModelScope.launch {
             settings.collect { current ->
                 AppLogger.verboseEnabled = current.verboseDebugLogs
             }
         }
+        syncRemoteCatalog(forceNetworkCheck = false)
     }
 
     fun consumeMessage() {
@@ -255,6 +279,123 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportProfileUri(profile: TunnelProfile): String =
         ConfigParserAndExporter.exportProfileToUri(profile)
+
+    fun saveCloudAdminConfig(config: CloudAdminConfig) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                cloudAdminStore.save(config)
+            }
+            _cloudAdminConfig.value = withContext(Dispatchers.IO) { cloudAdminStore.load() }
+            _userMessage.value = "Configuración de nube guardada en Android Keystore."
+        }
+    }
+
+    fun publishCatalogToGitHub(announcement: String, appUpdate: CatalogAppUpdate) {
+        if (_isPublishingCatalog.value) return
+        viewModelScope.launch {
+            _isPublishingCatalog.value = true
+            try {
+                val serversWithSecrets = withContext(Dispatchers.IO) {
+                    profileRepo.getAllProfiles().map { p -> p to profileRepo.getSecrets(p.id) }
+                }
+                val result = gitHubPublisher.publishCatalog(
+                    servers = serversWithSecrets,
+                    request = PublishCatalogRequest(
+                        announcement = announcement,
+                        appUpdate = appUpdate
+                    )
+                )
+                result.onSuccess { pub ->
+                    _cloudAdminConfig.value = withContext(Dispatchers.IO) { cloudAdminStore.load() }
+                    settingsRepo.update {
+                        it.copy(
+                            lastCatalogVersion = pub.catalogVersion,
+                            lastCatalogAnnouncement = announcement.trim()
+                        )
+                    }
+                    _userMessage.value = "Catálogo v${pub.catalogVersion} publicado en GitHub"
+                }.onFailure { err ->
+                    _userMessage.value = err.message ?: "Error al publicar el catálogo en GitHub."
+                }
+            } finally {
+                _isPublishingCatalog.value = false
+            }
+        }
+    }
+
+    fun buildOfflineCatalogJson(
+        announcement: String,
+        appUpdate: CatalogAppUpdate,
+        onReady: (Int, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val (version, jsonText) = withContext(Dispatchers.IO) {
+                val servers = profileRepo.getAllProfiles().map { p -> p to profileRepo.getSecrets(p.id) }
+                gitHubPublisher.buildOfflineCatalogJson(
+                    servers = servers,
+                    request = PublishCatalogRequest(announcement = announcement, appUpdate = appUpdate)
+                )
+            }
+            onReady(version, jsonText)
+        }
+    }
+
+    fun syncRemoteCatalog(forceNetworkCheck: Boolean = true) {
+        if (_isSyncingCatalog.value) return
+        viewModelScope.launch {
+            _isSyncingCatalog.value = true
+            try {
+                val result = catalogSyncRepo.syncCatalog(forceNetworkCheck = forceNetworkCheck)
+                result.onSuccess { outcome ->
+                    when (outcome) {
+                        is CatalogSyncOutcome.Updated -> {
+                            outcome.pendingAppUpdate?.let { _pendingAppUpdate.value = it }
+                            if (forceNetworkCheck) {
+                                _userMessage.value = "Catálogo v${outcome.catalogVersion} sincronizado (${outcome.importedCount} servidores)."
+                            }
+                        }
+                        is CatalogSyncOutcome.NotModified -> {
+                            if (forceNetworkCheck && !outcome.cooldownSkipped) {
+                                _userMessage.value = "El catálogo ya está actualizado (v${outcome.catalogVersion} · 304)."
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    if (forceNetworkCheck) {
+                        _userMessage.value = err.message ?: "No se pudo sincronizar el catálogo remoto."
+                    }
+                }
+            } finally {
+                _isSyncingCatalog.value = false
+            }
+        }
+    }
+
+    fun dismissPendingUpdate(versionCode: Int) {
+        _pendingAppUpdate.value = null
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(dismissedUpdateVersionCode = versionCode) }
+        }
+    }
+
+    fun downloadAndPrepareApkUpdate(apkUrl: String, onApkUriReady: (Uri) -> Unit) {
+        if (_apkDownloadProgress.value != null) return
+        viewModelScope.launch {
+            _apkDownloadProgress.value = 0
+            try {
+                val res = catalogSyncRepo.downloadApkUpdate(apkUrl) { pct ->
+                    _apkDownloadProgress.value = pct
+                }
+                res.onSuccess { uri ->
+                    onApkUriReady(uri)
+                }.onFailure { err ->
+                    _userMessage.value = err.message ?: "Error al descargar la actualización APK."
+                }
+            } finally {
+                _apkDownloadProgress.value = null
+            }
+        }
+    }
 
     fun startVpnConnection(profileId: String) {
         connectionManager.startVpn(profileId)

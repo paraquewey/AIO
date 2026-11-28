@@ -1,5 +1,7 @@
 package com.example.presentation.servers
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,13 +26,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.NetworkPing
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarBorder
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -48,10 +54,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.domain.models.TextureScaleMode
+import com.example.BuildConfig
+import com.example.core.config.AppBuildMode
+import com.example.data.security.CatalogAppUpdate
+import com.example.data.security.CloudAdminConfig
 import com.example.domain.models.TunnelProfile
 import com.example.presentation.components.AioActionButton
 import com.example.presentation.components.GlassCard
@@ -62,6 +73,7 @@ import com.example.ui.theme.SpaceAmber
 import com.example.ui.theme.SpaceEmerald
 import com.example.ui.theme.TextureOverlayLayer
 import com.example.ui.theme.TextureSlot
+import java.nio.charset.StandardCharsets
 
 private enum class ServerFilter(val label: String) {
     ALL("Todos"),
@@ -80,10 +92,44 @@ fun ServersScreen(
     onMeasureAllLatency: () -> Unit,
     onAutoSelectFastest: () -> Unit,
     onAddProfile: () -> Unit,
+    isAdminMode: Boolean = AppBuildMode.isAdminMode,
+    cloudAdminConfig: CloudAdminConfig = CloudAdminConfig(),
+    catalogVersion: Int = 0,
+    catalogAnnouncement: String = "",
+    isSyncingCatalog: Boolean = false,
+    isPublishingCatalog: Boolean = false,
+    onSaveCloudConfig: (CloudAdminConfig) -> Unit = {},
+    onPublishCatalog: (String, CatalogAppUpdate) -> Unit = { _, _ -> },
+    onBuildOfflineCatalogJson: (String, CatalogAppUpdate, (Int, String) -> Unit) -> Unit = { _, _, _ -> },
+    onSyncCatalog: () -> Unit = {},
+    onNotify: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(ServerFilter.ALL) }
+    var showCloudConfigDialog by remember { mutableStateOf(false) }
+    var showPublishDialog by remember { mutableStateOf(false) }
+    var pendingOfflineJson by remember { mutableStateOf<String?>(null) }
+
+    val saveLocalJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val jsonContent = pendingOfflineJson
+        pendingOfflineJson = null
+        if (uri != null && jsonContent != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonContent.toByteArray(StandardCharsets.UTF_8))
+                    out.flush()
+                } ?: error("No se pudo abrir el archivo de destino.")
+            }.onSuccess {
+                onNotify("Catálogo cifrado exportado en JSON local.")
+            }.onFailure { err ->
+                onNotify(err.message ?: "Error al guardar el JSON local.")
+            }
+        }
+    }
 
     val filtered = remember(profiles, query, filter) {
         profiles.filter { p ->
@@ -112,113 +158,310 @@ fun ServersScreen(
                 .fillMaxSize()
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            Text(
-                text = "Servidores",
-                style = MaterialTheme.typography.headlineMedium
-            )
-            Spacer(Modifier.height(10.dp))
-
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("Buscar por nombre, host o protocolo...") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("servers_search_input")
-            )
-            Spacer(Modifier.height(10.dp))
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                ServerFilter.entries.forEach { item ->
-                    FilterChip(
-                        selected = filter == item,
-                        onClick = { filter = item },
-                        label = { Text(item.label, maxLines = 1) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Servidores",
+                        style = MaterialTheme.typography.headlineMedium
                     )
+                    if (catalogVersion > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = SpaceEmerald.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, SpaceEmerald.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "v$catalogVersion",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = SpaceEmerald,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+                if (isAdminMode) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { showCloudConfigDialog = true },
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("servers_cloud_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "Configurar nube GitHub"
+                            )
+                        }
+                        IconButton(
+                            onClick = onAddProfile,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("servers_add_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Añadir servidor"
+                            )
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
             ) {
-                OutlinedButton(
-                    onClick = onMeasureAllLatency,
-                    enabled = !isMeasuringLatency && profiles.isNotEmpty(),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("servers_measure_latency_button")
-                ) {
-                    if (isMeasuringLatency) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.NetworkPing, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Medir latencia")
-                }
-                AioActionButton(
-                    onClick = onAutoSelectFastest,
-                    enabled = !isMeasuringLatency && profiles.isNotEmpty(),
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("servers_auto_select_button")
-                ) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Más rápido")
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-
-            if (filtered.isEmpty()) {
-                GlassCard {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = if (profiles.isEmpty()) {
-                                "Aún no tienes servidores guardados"
-                            } else {
-                                "Sin coincidencias para tu filtro"
-                            },
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "AIO Tunnel VPN no incluye servidores ocultos ni remotos preconfigurados. Añade tu propio servidor autorizado.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        AioActionButton(
-                            onClick = onAddProfile,
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Añadir servidor")
+                item(key = "cloud_actions") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (isAdminMode) {
+                            AioActionButton(
+                                onClick = { showPublishDialog = true },
+                                enabled = !isPublishingCatalog,
+                                containerColor = SpaceEmerald,
+                                contentColor = Color(0xFF06130F),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("servers_publish_catalog_button")
+                            ) {
+                                if (isPublishingCatalog) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color(0xFF06130F)
+                                    )
+                                } else {
+                                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (isPublishingCatalog) "Publicando catálogo..." else "Publicar Catálogo en Nube",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onSyncCatalog,
+                                    enabled = !isSyncingCatalog,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .sizeIn(minHeight = 48.dp)
+                                        .testTag("servers_sync_catalog_button")
+                                ) {
+                                    if (isSyncingCatalog) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Sincronizar", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val fallbackUpdate = CatalogAppUpdate(
+                                            latestVersionCode = maxOf(cloudAdminConfig.lastLatestVersionCode, BuildConfig.VERSION_CODE),
+                                            latestVersionName = cloudAdminConfig.lastLatestVersionName.ifBlank { BuildConfig.VERSION_NAME },
+                                            apkUrl = cloudAdminConfig.lastApkUrl,
+                                            mandatory = cloudAdminConfig.lastUpdateMandatory
+                                        )
+                                        onBuildOfflineCatalogJson(cloudAdminConfig.lastAnnouncement, fallbackUpdate) { ver, jsonText ->
+                                            pendingOfflineJson = jsonText
+                                            saveLocalJsonLauncher.launch("servers_catalog_v${ver}.json")
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .sizeIn(minHeight = 48.dp)
+                                        .testTag("servers_export_local_json_button")
+                                ) {
+                                    Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Exportar JSON local", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        } else {
+                            AioActionButton(
+                                onClick = onSyncCatalog,
+                                enabled = !isSyncingCatalog,
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("servers_sync_catalog_button")
+                            ) {
+                                if (isSyncingCatalog) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (isSyncingCatalog) "Sincronizando catálogo..." else "Sincronizar catálogo")
+                            }
                         }
                     }
                 }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp)
-                ) {
+
+                if (catalogAnnouncement.isNotBlank()) {
+                    item(key = "catalog_announcement") {
+                        GlassCard(
+                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                            contentPadding = 12.dp,
+                            modifier = Modifier.testTag("servers_announcement_banner")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Campaign,
+                                    contentDescription = "Anuncio del catálogo",
+                                    tint = SpaceEmerald,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = catalogAnnouncement,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "search_and_filters") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            placeholder = { Text("Buscar por nombre, host o protocolo...") },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("servers_search_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ServerFilter.entries.forEach { item ->
+                                FilterChip(
+                                    selected = filter == item,
+                                    onClick = { filter = item },
+                                    label = { Text(item.label, maxLines = 1) }
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onMeasureAllLatency,
+                                enabled = !isMeasuringLatency && profiles.isNotEmpty(),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .sizeIn(minHeight = 48.dp)
+                                    .testTag("servers_measure_latency_button")
+                            ) {
+                                if (isMeasuringLatency) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Default.NetworkPing, contentDescription = null, modifier = Modifier.size(18.dp))
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text("Medir latencia")
+                            }
+                            AioActionButton(
+                                onClick = onAutoSelectFastest,
+                                enabled = !isMeasuringLatency && profiles.isNotEmpty(),
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("servers_auto_select_button")
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Más rápido")
+                            }
+                        }
+                    }
+                }
+
+                if (filtered.isEmpty()) {
+                    item(key = "empty_state") {
+                        GlassCard {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = if (profiles.isEmpty()) {
+                                        "Aún no tienes servidores guardados"
+                                    } else {
+                                        "Sin coincidencias para tu filtro"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = if (isAdminMode) {
+                                        "Añade tus servidores autorizados o sincroniza el catálogo cifrado remoto."
+                                    } else {
+                                        "Pulsa Sincronizar para descargar el catálogo cifrado más reciente."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                if (isAdminMode) {
+                                    AioActionButton(
+                                        onClick = onAddProfile,
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Añadir servidor")
+                                    }
+                                } else {
+                                    AioActionButton(
+                                        onClick = onSyncCatalog,
+                                        enabled = !isSyncingCatalog,
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ) {
+                                        Icon(Icons.Default.CloudSync, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Sincronizar catálogo")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                     items(filtered, key = { it.id }) { profile ->
                         val isSelected = profile.id == selectedProfileId
                         ServerItemCard(
@@ -231,6 +474,27 @@ fun ServersScreen(
                 }
             }
         }
+    }
+
+    if (showCloudConfigDialog && isAdminMode) {
+        CloudAdminSettingsDialog(
+            initialConfig = cloudAdminConfig,
+            onSave = onSaveCloudConfig,
+            onDismiss = { showCloudConfigDialog = false }
+        )
+    }
+
+    if (showPublishDialog && isAdminMode) {
+        PublishCatalogDialog(
+            serverCount = profiles.size,
+            config = cloudAdminConfig,
+            onOpenCloudConfig = {
+                showPublishDialog = false
+                showCloudConfigDialog = true
+            },
+            onConfirmPublish = onPublishCatalog,
+            onDismiss = { showPublishDialog = false }
+        )
     }
 }
 

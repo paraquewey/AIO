@@ -20,6 +20,8 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    buildConfigField("Boolean", "IS_ADMIN_MODE", "true")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -131,6 +133,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
   implementation(libs.jsch)
+  implementation(libs.androidx.work.runtime.ktx)
   // implementation(libs.logging.interceptor)
   implementation(libs.okhttp)
   // implementation(libs.play.services.location)
