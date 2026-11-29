@@ -135,7 +135,12 @@ fun DiagnosticsScreen(
     var menuSheetOpen by rememberSaveable { mutableStateOf(false) }
 
     val displayLogs = remember(logs, isAdminMode) {
-        if (isAdminMode) logs else ClientLogSanitizer.sanitizeLogs(logs)
+        val capped = if (logs.size > MAX_CONSOLE_VISIBLE_LINES) {
+            logs.takeLast(MAX_CONSOLE_VISIBLE_LINES)
+        } else {
+            logs
+        }
+        if (isAdminMode) capped else ClientLogSanitizer.sanitizeLogs(capped)
     }
     val displayChecks = remember(checks, isAdminMode) {
         if (isAdminMode) checks else checks.map(ClientLogSanitizer::sanitizeCheck)
@@ -402,9 +407,12 @@ fun DiagnosticsScreen(
                         items = displayLogs,
                         key = { _, entry -> entry.id }
                     ) { index, entry ->
+                        val formattedTime = remember(entry.id, entry.timestampMillis) {
+                            timeFormat.format(Date(entry.timestampMillis))
+                        }
                         TerminalLogRow(
                             entry = entry,
-                            formattedTime = timeFormat.format(Date(entry.timestampMillis))
+                            formattedTime = formattedTime
                         )
                         HorizontalDivider(thickness = 0.5.dp, color = TerminalDivider)
 
@@ -847,3 +855,5 @@ private fun classifyTerminalLogColor(entry: LogEntry): Color {
         else -> TerminalTextInfo
     }
 }
+
+private const val MAX_CONSOLE_VISIBLE_LINES = 250

@@ -2,11 +2,7 @@ package com.example.presentation.dashboard
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -52,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,12 +63,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.config.AppBuildMode
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.TextureScaleMode
 import com.example.domain.models.TunnelProfile
+import com.example.domain.models.TunnelStatistics
 import com.example.presentation.components.AioActionButton
 import com.example.presentation.components.GlassCard
 import com.example.presentation.components.ProtocolBadge
@@ -86,6 +85,7 @@ import com.example.ui.theme.SpaceGlassHighlight
 import com.example.ui.theme.TextureOverlayLayer
 import com.example.ui.theme.TextureSlot
 import com.example.vpn.tun.DnsManager
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun DashboardScreen(
@@ -104,6 +104,7 @@ fun DashboardScreen(
     isAdminMode: Boolean = AppBuildMode.isAdminMode,
     isInitialClientSyncing: Boolean = false,
     catalogSyncError: String? = null,
+    statisticsFlow: StateFlow<TunnelStatistics>? = null,
     modifier: Modifier = Modifier
 ) {
     val isConnected = connectionState is ConnectionState.Connected
@@ -152,15 +153,11 @@ fun DashboardScreen(
         label = "dashboardAccent"
     )
 
-    val pulseTransition = rememberInfiniteTransition(label = "powerPulse")
-    val pulseScale by pulseTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = if (isConnected || isTransitioning) 1.12f else 1.02f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1250, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "powerPulseScale"
+    // One-shot calm state transition (zero continuous infinite animations while idle)
+    val haloScale by animateFloatAsState(
+        targetValue = if (isConnected || isTransitioning) 1.08f else 1.0f,
+        animationSpec = tween(320),
+        label = "powerHaloScale"
     )
 
     Box(
@@ -265,17 +262,10 @@ fun DashboardScreen(
                     }
                 }
 
-                Text(
-                    text = formatDuration(sessionDurationSeconds),
-                    style = MaterialTheme.typography.displaySmall.copy(
-                        fontFamily = uiStyle.titleFontFamily,
-                        fontSize = (32f * uiStyle.titleFontScale).sp,
-                        lineHeight = (38f * uiStyle.titleFontScale).sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 1.5.sp
-                    ),
-                    color = if (isConnected) SpaceEmerald else MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.testTag("dashboard_timer")
+                DashboardTimerDisplay(
+                    statisticsFlow = statisticsFlow,
+                    fallbackDurationSeconds = sessionDurationSeconds,
+                    isConnected = isConnected
                 )
 
                 Text(
@@ -288,33 +278,41 @@ fun DashboardScreen(
             }
 
             // Hero Circular Glass Power Button
-            val buttonBorderBrush = Brush.linearGradient(
-                colors = if (isConnected) {
-                    listOf(SpaceEmerald, primaryAccent)
-                } else {
-                    listOf(primaryAccent, primaryAccent.copy(alpha = 0.75f), animatedAccent.copy(alpha = 0.7f))
-                }
-            )
+            val buttonBorderBrush = remember(isConnected, primaryAccent, animatedAccent) {
+                Brush.linearGradient(
+                    colors = if (isConnected) {
+                        listOf(SpaceEmerald, primaryAccent)
+                    } else {
+                        listOf(primaryAccent, primaryAccent.copy(alpha = 0.75f), animatedAccent.copy(alpha = 0.7f))
+                    }
+                )
+            }
+            val haloBrush = remember(isConnected, primaryAccent) {
+                Brush.radialGradient(
+                    colors = listOf(
+                        (if (isConnected) SpaceEmerald else primaryAccent).copy(alpha = 0.28f),
+                        Color.Transparent
+                    )
+                )
+            }
+            val highlightBrush = remember {
+                Brush.verticalGradient(
+                    listOf(SpaceGlassHighlight, Color.Transparent)
+                )
+            }
             Box(
                 modifier = Modifier
                     .padding(vertical = 4.dp)
                     .size(188.dp),
                 contentAlignment = Alignment.Center
             ) {
-                // Outer radial halo
+                // Static radial halo (scales once on state transition)
                 Box(
                     modifier = Modifier
                         .size(172.dp)
-                        .scale(pulseScale)
+                        .scale(haloScale)
                         .clip(CircleShape)
-                        .background(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    (if (isConnected) SpaceEmerald else primaryAccent).copy(alpha = 0.28f),
-                                    Color.Transparent
-                                )
-                            )
-                        )
+                        .background(haloBrush)
                 )
 
                 // Inner ring + interactive circular Glass core
@@ -337,11 +335,7 @@ fun DashboardScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(CircleShape)
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(SpaceGlassHighlight, Color.Transparent)
-                                )
-                            ),
+                            .background(highlightBrush),
                         contentAlignment = Alignment.Center
                     ) {
                         TextureOverlayLayer(
@@ -757,12 +751,41 @@ fun DashboardScreen(
 }
 
 @Composable
+private fun DashboardTimerDisplay(
+    statisticsFlow: StateFlow<TunnelStatistics>?,
+    fallbackDurationSeconds: Long,
+    isConnected: Boolean
+) {
+    val uiStyle = LocalAioUiStyle.current
+    val durationSeconds = if (statisticsFlow != null) {
+        val stats by statisticsFlow.collectAsStateWithLifecycle()
+        stats.sessionDurationSeconds
+    } else {
+        fallbackDurationSeconds
+    }
+    Text(
+        text = formatDuration(durationSeconds),
+        style = MaterialTheme.typography.displaySmall.copy(
+            fontFamily = uiStyle.titleFontFamily,
+            fontSize = (32f * uiStyle.titleFontScale).sp,
+            lineHeight = (38f * uiStyle.titleFontScale).sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.5.sp
+        ),
+        color = if (isConnected) SpaceEmerald else MaterialTheme.colorScheme.onBackground,
+        modifier = Modifier.testTag("dashboard_timer")
+    )
+}
+
+@Composable
 private fun DashboardServerAuditCard(
     profile: TunnelProfile,
     modifier: Modifier = Modifier
 ) {
     val uiStyle = LocalAioUiStyle.current
-    val nowMillis = System.currentTimeMillis()
+    val nowMillis = remember(profile.id, profile.updatedAtMillis, profile.expiresAtMillis) {
+        System.currentTimeMillis()
+    }
     val effHealth = profile.effectiveHealthStatus(nowMillis)
     val effReason = profile.effectiveHealthReason(nowMillis)
     val categoryLabel = profile.category.trim().ifBlank { "General" }

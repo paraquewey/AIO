@@ -17,8 +17,14 @@ import com.example.domain.repositories.ProfileRepository
 import com.example.domain.repositories.SettingsRepository
 import com.example.engines.adapter.EngineFactory
 import com.example.vpn.tun.DnsManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class AioTunnelApplication : Application() {
+    private val appInitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     lateinit var database: AioDatabase
         private set
     lateinit var cryptoManager: KeystoreCryptoManager
@@ -81,8 +87,10 @@ class AioTunnelApplication : Application() {
             socksPortProvider = socksPortProvider,
             tunnelDnsResolver = tunnelDnsResolver
         )
-        CatalogSyncWorker.schedulePeriodicSync(this)
-
-        AppLogger.info("AioApp", "AIO Tunnel VPN inicializado (Keystore AES-GCM=${cryptoManager.isKeystoreHardwareAvailable()})")
+        appInitScope.launch {
+            CatalogSyncWorker.schedulePeriodicSync(this@AioTunnelApplication)
+            val hardwareBack = cryptoManager.isKeystoreHardwareAvailable()
+            AppLogger.info("AioApp", "AIO Tunnel VPN inicializado (Keystore AES-GCM=$hardwareBack)")
+        }
     }
 }

@@ -10,6 +10,8 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
@@ -21,6 +23,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.models.FontColorMode
 import com.example.domain.models.TextureScaleMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private fun TextStyle.applyFontAndScale(
     fontFamily: FontFamily,
@@ -201,14 +205,29 @@ fun AioTunnelTheme(
         buildForegroundTextShadow(isLightForeground = isLightForeground, hasCustomBackground = hasCustomBackground)
     }
 
-    val titleFontResult = remember(titleFontPath, titleFontVersion) {
-        loadSafeFontFamily(titleFontPath)
+    val titleFontResult by produceState(
+        initialValue = getCachedFontFamily(titleFontPath, titleFontVersion) ?: FontLoadResult(null),
+        key1 = titleFontPath,
+        key2 = titleFontVersion
+    ) {
+        value = getCachedFontFamily(titleFontPath, titleFontVersion)
+            ?: withContext(Dispatchers.IO) { loadSafeFontFamilyCached(titleFontPath, titleFontVersion) }
     }
-    val bodyFontResult = remember(bodyFontPath, bodyFontVersion) {
-        loadSafeFontFamily(bodyFontPath)
+    val bodyFontResult by produceState(
+        initialValue = getCachedFontFamily(bodyFontPath, bodyFontVersion) ?: FontLoadResult(null),
+        key1 = bodyFontPath,
+        key2 = bodyFontVersion
+    ) {
+        value = getCachedFontFamily(bodyFontPath, bodyFontVersion)
+            ?: withContext(Dispatchers.IO) { loadSafeFontFamilyCached(bodyFontPath, bodyFontVersion) }
     }
-    val terminalFontResult = remember(terminalFontPath, terminalFontVersion) {
-        loadSafeFontFamily(terminalFontPath)
+    val terminalFontResult by produceState(
+        initialValue = getCachedFontFamily(terminalFontPath, terminalFontVersion) ?: FontLoadResult(null),
+        key1 = terminalFontPath,
+        key2 = terminalFontVersion
+    ) {
+        value = getCachedFontFamily(terminalFontPath, terminalFontVersion)
+            ?: withContext(Dispatchers.IO) { loadSafeFontFamilyCached(terminalFontPath, terminalFontVersion) }
     }
 
     LaunchedEffect(titleFontResult.errorMessage) {

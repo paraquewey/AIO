@@ -93,7 +93,11 @@ object ThemePackManager {
 
         copyUriToFile(context, uri, tempFile, MAX_IMAGE_BYTES)
 
-        val bitmap = decodeSampledBackgroundBitmap(tempFile.absolutePath, maxDimensionPx = maxDimensionPx)
+        val bitmap = decodeSampledBackgroundBitmap(
+            path = tempFile.absolutePath,
+            maxDimensionPx = maxDimensionPx,
+            lowRamMode = isLowRamDevice(context)
+        )
         if (bitmap == null) {
             tempFile.delete()
             error("Formato de imagen no compatible o dañado.")
@@ -349,7 +353,11 @@ object ThemePackManager {
                     runCatching { File(context.filesDir, "custom_bg.jpg").delete() }
                 }
                 if (staged == null) return null to null
-                val bmp = decodeSampledBackgroundBitmap(staged.absolutePath, maxDimensionPx = maxDim)
+                val bmp = decodeSampledBackgroundBitmap(
+                    path = staged.absolutePath,
+                    maxDimensionPx = maxDim,
+                    lowRamMode = isLowRamDevice(context)
+                )
                     ?: error("Imagen corrupta en el paquete ($slotPrefix).")
                 val lum = try {
                     computeBitmapAverageLuminance(bmp)

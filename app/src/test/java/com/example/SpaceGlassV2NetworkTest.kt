@@ -52,8 +52,11 @@ import com.example.engines.ssh.DynamicChannelLimiter
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.ui.theme.computeBitmapAverageLuminance
 import com.example.ui.theme.computeEffectiveBackgroundLuminance
+import com.example.ui.theme.decodeSampledBackgroundBitmap
 import com.example.vpn.tun.DnsManager
 import com.example.vpn.tun.DynamicBoundedPacketQueue
+import com.example.vpn.tun.IpPacketParser
+import com.example.vpn.tun.NativePacketBridge
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -77,6 +80,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -1496,5 +1500,157 @@ class SpaceGlassV2NetworkTest {
         assertFalse(sanitized.contains("SuperPass#999"))
         assertFalse(sanitized.contains("/ws-secret-path"))
         assertTrue(sanitized.contains("(x2)"))
+    }
+
+    @Test
+    fun `native packet bridge direct byte buffer parsing, checksums, and tcp-udp building match ip packet parser`() {
+        val directOut = ByteBuffer.allocateDirect(65_535)
+        val directIn = ByteBuffer.allocateDirect(65_535)
+        val meta = IntArray(NativePacketBridge.META_ARRAY_SIZE)
+        val seqAck = LongArray(NativePacketBridge.SEQ_ACK_ARRAY_SIZE)
+
+        val srcIpBits = NativePacketBridge.ipStringToBits("10.8.0.2")
+        val dstIpBits = NativePacketBridge.ipStringToBits("93.184.216.34")
+        val payload = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".toByteArray(StandardCharsets.UTF_8)
+
+        // 1. Build TCP SYN+ACK with MSS option via NativePacketBridge
+        val synLen = NativePacketBridge.buildTcpPacket(
+            outDirectBuffer = directOut,
+            srcIpBits = dstIpBits,
+            dstIpBits = srcIpBits,
+            srcPort = 443,
+            dstPort = 51512,
+            seqNum = 1_234_567L,
+            ackNum = 890_123L,
+            flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
+            windowSize = 65535,
+            mssOption = 1400
+        )
+        assertEquals(44, synLen) // 20 IP + 24 TCP (with MSS)
+        val synBytes = ByteArray(synLen).also {
+            directOut.position(0)
+            directOut.get(it, 0, synLen)
+        }
+        // Verify IPv4 & TCP checksums independently
+        directIn.clear()
+        directIn.put(synBytes)
+        assertEquals(0, NativePacketBridge.computeIpv4Checksum(directIn, 0, 20))
+        assertEquals(0, NativePacketBridge.computeTcpChecksum(dstIpBits, srcIpBits, directIn, 20, synLen - 20))
+
+        // Parse back via NativePacketBridge and verify metadata parity with IpPacketParser
+        assertEquals(1, NativePacketBridge.parsePacket(directIn, synLen, meta, seqAck))
+        assertEquals(IpPacketParser.PROTO_TCP, meta[NativePacketBridge.META_PROTOCOL])
+        assertEquals(20, meta[NativePacketBridge.META_IHL_BYTES])
+        assertEquals(24, meta[NativePacketBridge.META_TRANSPORT_HEADER_LEN])
+        assertEquals(443, meta[NativePacketBridge.META_SRC_PORT])
+        assertEquals(51512, meta[NativePacketBridge.META_DST_PORT])
+        assertEquals(IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK, meta[NativePacketBridge.META_FLAGS])
+        assertEquals(1_234_567L, seqAck[NativePacketBridge.SEQ_INDEX])
+        assertEquals(890_123L, seqAck[NativePacketBridge.ACK_INDEX])
+        assertEquals(0, meta[NativePacketBridge.META_PAYLOAD_LENGTH])
+
+        // 2. Build TCP PSH+ACK packet with sliced payload
+        val padded = ByteArray(payload.size + 10)
+        System.arraycopy(payload, 0, padded, 4, payload.size)
+        val dataLen = NativePacketBridge.buildTcpPacket(
+            outDirectBuffer = directOut,
+            srcIpBits = srcIpBits,
+            dstIpBits = dstIpBits,
+            srcPort = 51512,
+            dstPort = 443,
+            seqNum = 890_123L,
+            ackNum = 1_234_568L,
+            flags = IpPacketParser.TCP_PSH or IpPacketParser.TCP_ACK,
+            payload = padded,
+            payloadOffset = 4,
+            payloadLength = payload.size
+        )
+        assertEquals(40 + payload.size, dataLen)
+        val dataBytes = ByteArray(dataLen).also {
+            directOut.position(0)
+            directOut.get(it, 0, dataLen)
+        }
+        directIn.clear()
+        directIn.put(dataBytes)
+        assertEquals(1, NativePacketBridge.parsePacket(directIn, dataLen, meta, seqAck))
+        assertEquals(40, meta[NativePacketBridge.META_PAYLOAD_OFFSET])
+        assertEquals(payload.size, meta[NativePacketBridge.META_PAYLOAD_LENGTH])
+        val parsedIp = IpPacketParser.parseIpv4(dataBytes, dataLen)!!
+        val parsedTcp = IpPacketParser.parseTcp(dataBytes, parsedIp)!!
+        assertEquals(parsedTcp.seqNum, seqAck[NativePacketBridge.SEQ_INDEX])
+        assertEquals(parsedTcp.ackNum, seqAck[NativePacketBridge.ACK_INDEX])
+        assertEquals(0, NativePacketBridge.computeTcpChecksum(srcIpBits, dstIpBits, directIn, 20, dataLen - 20))
+
+        // 3. Build UDP DNS packet and verify checksum + parse
+        val dnsPayload = byteArrayOf(0x12, 0x34, 0x01, 0x00, 0x00, 0x01)
+        val udpLen = NativePacketBridge.buildUdpPacket(
+            outDirectBuffer = directOut,
+            srcIpBits = dstIpBits,
+            dstIpBits = srcIpBits,
+            srcPort = 53,
+            dstPort = 40001,
+            payload = dnsPayload
+        )
+        assertEquals(28 + dnsPayload.size, udpLen)
+        directOut.position(0)
+        val udpBytes = ByteArray(udpLen).also { directOut.get(it, 0, udpLen) }
+        directIn.clear()
+        directIn.put(udpBytes)
+        assertEquals(0, NativePacketBridge.computeUdpChecksum(dstIpBits, srcIpBits, directIn, 20, udpLen - 20))
+        assertEquals(1, NativePacketBridge.parsePacket(directIn, udpLen, meta, seqAck))
+        assertEquals(IpPacketParser.PROTO_UDP, meta[NativePacketBridge.META_PROTOCOL])
+        assertEquals(53, meta[NativePacketBridge.META_SRC_PORT])
+        assertEquals(40001, meta[NativePacketBridge.META_DST_PORT])
+        assertEquals(dnsPayload.size, meta[NativePacketBridge.META_PAYLOAD_LENGTH])
+    }
+
+    @Test
+    fun `app logger enforces 250 entry circular buffer cap`() {
+        AppLogger.clear()
+        repeat(320) { idx ->
+            AppLogger.info("PerfTest", "line-$idx")
+        }
+        val entries = AppLogger.logs.value
+        assertEquals(250, entries.size)
+        assertEquals("line-70", entries.first().message)
+        assertEquals("line-319", entries.last().message)
+        AppLogger.clear()
+    }
+
+    @Test
+    fun `low ram mode decodes textures at half max dimension using RGB_565`() {
+        val context = RuntimeEnvironment.getApplication()
+        val tempImg = java.io.File(context.cacheDir, "low_ram_test_bg.png")
+        val srcBmp = Bitmap.createBitmap(1600, 1200, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(20, 40, 80))
+        }
+        java.io.FileOutputStream(tempImg).use { fos ->
+            srcBmp.compress(Bitmap.CompressFormat.PNG, 90, fos)
+        }
+        srcBmp.recycle()
+
+        try {
+            val lowRamBmp = decodeSampledBackgroundBitmap(
+                path = tempImg.absolutePath,
+                maxDimensionPx = 1024,
+                lowRamMode = true
+            )
+            assertNotNull(lowRamBmp)
+            assertEquals(Bitmap.Config.RGB_565, lowRamBmp!!.config)
+            assertTrue("Expected <= 512px width, got ${lowRamBmp.width}", lowRamBmp.width <= 512)
+            assertTrue("Expected <= 512px height, got ${lowRamBmp.height}", lowRamBmp.height <= 512)
+            lowRamBmp.recycle()
+
+            val normalBmp = decodeSampledBackgroundBitmap(
+                path = tempImg.absolutePath,
+                maxDimensionPx = 1024,
+                lowRamMode = false
+            )
+            assertNotNull(normalBmp)
+            assertEquals(Bitmap.Config.ARGB_8888, normalBmp!!.config)
+            normalBmp.recycle()
+        } finally {
+            tempImg.delete()
+        }
     }
 }

@@ -2,7 +2,6 @@ package com.example.presentation.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,7 +17,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -74,11 +75,17 @@ fun SpaceGlassBackground(
         label = "spaceGlowSecondary"
     )
 
-    val baseBrush = if (useLightTheme) {
-        Brush.verticalGradient(listOf(Color(0xFFF3F5FB), Color(0xFFE9EDF8)))
-    } else {
-        Brush.verticalGradient(listOf(SpaceBgDeep, SpaceBgNavy))
+    val baseBrush = remember(useLightTheme) {
+        if (useLightTheme) {
+            Brush.verticalGradient(listOf(Color(0xFFF3F5FB), Color(0xFFE9EDF8)))
+        } else {
+            Brush.verticalGradient(listOf(SpaceBgDeep, SpaceBgNavy))
+        }
     }
+    val dimmerColor = remember(backgroundDimmerAlpha) {
+        Color.Black.copy(alpha = backgroundDimmerAlpha.coerceIn(0f, 0.85f))
+    }
+    val showStarDots = customBitmap == null
 
     Box(
         modifier = modifier
@@ -96,58 +103,76 @@ fun SpaceGlassBackground(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = backgroundDimmerAlpha.coerceIn(0f, 0.85f)))
+                    .background(dimmerColor)
             )
         }
 
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val topCenter = Offset(w * 0.5f, h * 0.27f)
+                    val topRadius = (w * 0.85f).coerceAtLeast(1f)
+                    val topBrush = Brush.radialGradient(
+                        colors = listOf(topGlowColor, Color.Transparent),
+                        center = topCenter,
+                        radius = topRadius
+                    )
+                    val secCenter = Offset(w * 0.82f, h * 0.72f)
+                    val secRadius = (w * 0.65f).coerceAtLeast(1f)
+                    val secBrush = Brush.radialGradient(
+                        colors = listOf(secondaryGlowColor, Color.Transparent),
+                        center = secCenter,
+                        radius = secRadius
+                    )
 
-            // Subtle diffused radial nebula glows behind connection hero area
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(topGlowColor, Color.Transparent),
-                    center = Offset(w * 0.5f, h * 0.27f),
-                    radius = w * 0.85f
-                ),
-                radius = w * 0.85f,
-                center = Offset(w * 0.5f, h * 0.27f)
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(secondaryGlowColor, Color.Transparent),
-                    center = Offset(w * 0.82f, h * 0.72f),
-                    radius = w * 0.65f
-                ),
-                radius = w * 0.65f,
-                center = Offset(w * 0.82f, h * 0.72f)
-            )
-
-            // Faint space star-dot grid only when default space wallpaper is active
-            if (customBitmap == null) {
-                val stepPx = 38.dp.toPx()
-                val dotColor = if (useLightTheme) {
-                    Color(0xFF394168).copy(alpha = 0.06f)
-                } else {
-                    Color.White.copy(alpha = 0.045f)
-                }
-                var y = stepPx * 0.5f
-                var row = 0
-                while (y < h) {
-                    var x = stepPx * 0.5f
-                    var col = 0
-                    while (x < w) {
-                        val radius = if ((row + col) % 7 == 0) 1.35.dp.toPx() else 0.75.dp.toPx()
-                        drawCircle(color = dotColor, radius = radius, center = Offset(x, y))
-                        x += stepPx
-                        col++
+                    val dotColor = if (useLightTheme) {
+                        Color(0xFF394168).copy(alpha = 0.06f)
+                    } else {
+                        Color.White.copy(alpha = 0.045f)
                     }
-                    y += stepPx
-                    row++
+                    val smallRadius = 0.75.dp.toPx()
+                    val largeRadius = 1.35.dp.toPx()
+                    val smallDots = mutableListOf<Offset>()
+                    val largeDots = mutableListOf<Offset>()
+                    if (showStarDots) {
+                        val stepPx = 38.dp.toPx()
+                        var y = stepPx * 0.5f
+                        var row = 0
+                        while (y < h) {
+                            var x = stepPx * 0.5f
+                            var col = 0
+                            while (x < w) {
+                                val pt = Offset(x, y)
+                                if ((row + col) % 7 == 0) {
+                                    largeDots.add(pt)
+                                } else {
+                                    smallDots.add(pt)
+                                }
+                                x += stepPx
+                                col++
+                            }
+                            y += stepPx
+                            row++
+                        }
+                    }
+
+                    onDrawBehind {
+                        drawCircle(brush = topBrush, radius = topRadius, center = topCenter)
+                        drawCircle(brush = secBrush, radius = secRadius, center = secCenter)
+                        if (showStarDots) {
+                            for (i in smallDots.indices) {
+                                drawCircle(color = dotColor, radius = smallRadius, center = smallDots[i])
+                            }
+                            for (i in largeDots.indices) {
+                                drawCircle(color = dotColor, radius = largeRadius, center = largeDots[i])
+                            }
+                        }
+                    }
                 }
-            }
-        }
+        )
         content()
     }
 }
@@ -160,20 +185,30 @@ fun GlassCard(
     contentPadding: Dp = 16.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val uiStyle = LocalAioUiStyle.current
-    val borderBrush = if (borderColor != null) {
-        Brush.verticalGradient(
-            listOf(
-                borderColor,
-                borderColor.copy(alpha = 0.28f)
+    val borderBrush = remember(borderColor, uiStyle.cardBorderColor, uiStyle.cardBorderSubtleColor) {
+        if (borderColor != null) {
+            Brush.verticalGradient(
+                listOf(
+                    borderColor,
+                    borderColor.copy(alpha = 0.28f)
+                )
             )
-        )
-    } else {
+        } else {
+            Brush.verticalGradient(
+                listOf(
+                    uiStyle.cardBorderColor,
+                    uiStyle.cardBorderSubtleColor
+                )
+            )
+        }
+    }
+    val highlightBrush = remember(uiStyle.isLightForeground) {
         Brush.verticalGradient(
             listOf(
-                uiStyle.cardBorderColor,
-                uiStyle.cardBorderSubtleColor
+                if (uiStyle.isLightForeground) SpaceGlassHighlight else Color.White.copy(alpha = 0.35f),
+                Color.Transparent
             )
         )
     }
@@ -206,14 +241,7 @@ fun GlassCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                if (uiStyle.isLightForeground) SpaceGlassHighlight else Color.White.copy(alpha = 0.35f),
-                                Color.Transparent
-                            )
-                        )
-                    )
+                    .background(highlightBrush)
                     .padding(contentPadding),
                 content = content
             )

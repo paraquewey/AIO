@@ -14,7 +14,7 @@ object AppLogger {
         fun onLogEmitted(entry: LogEntry)
     }
 
-    private const val MAX_ENTRIES = 350
+    internal const val MAX_ENTRIES = 250
     private val sequence = AtomicLong(0L)
     private val lock = Any()
     private val buffer = ArrayDeque<LogEntry>(MAX_ENTRIES)

@@ -117,7 +117,6 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
-    val statistics by viewModel.statistics.collectAsStateWithLifecycle()
     val hostKeyChallenge by viewModel.pendingHostKeyChallenge.collectAsStateWithLifecycle()
     val wifiProxyActivePort by viewModel.wifiProxyActivePort.collectAsStateWithLifecycle()
     val isRefreshingExitIp by viewModel.isRefreshingExitIp.collectAsStateWithLifecycle()
@@ -402,7 +401,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         connectionState = connectionState,
                                         profiles = profiles,
                                         selectedProfile = selectedProfile,
-                                        sessionDurationSeconds = statistics.sessionDurationSeconds,
+                                        sessionDurationSeconds = 0L,
                                         isRefreshingExitIp = isRefreshingExitIp,
                                         onToggleConnection = startOrStopVpn,
                                         onSelectProfile = { id -> viewModel.selectProfile(id) },
@@ -415,7 +414,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onDismissError = { viewModel.clearConnectionError() },
                                         isAdminMode = isAdminMode,
                                         isInitialClientSyncing = isInitialClientSyncing,
-                                        catalogSyncError = catalogSyncError
+                                        catalogSyncError = catalogSyncError,
+                                        statisticsFlow = viewModel.statistics
                                     )
                                 }
                                 composable<AioRoute.Servers> {

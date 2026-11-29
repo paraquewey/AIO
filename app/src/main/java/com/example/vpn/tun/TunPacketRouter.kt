@@ -25,6 +25,7 @@ import kotlinx.coroutines.sync.withPermit
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
@@ -145,6 +146,10 @@ class TunPacketRouter(
     private val outputStream = FileOutputStream(tunFd.fileDescriptor)
     private val inputStream = FileInputStream(tunFd.fileDescriptor)
     private val tunOutputLock = Any()
+    private val nativeBuildLock = Any()
+    // Reusable session-scoped DirectByteBuffer pair (zero per-packet native heap allocations)
+    private val tunReadDirectBuffer: ByteBuffer = ByteBuffer.allocateDirect(DIRECT_PACKET_BUFFER_BYTES)
+    private val tunWriteDirectBuffer: ByteBuffer = ByteBuffer.allocateDirect(DIRECT_PACKET_BUFFER_BYTES)
     private val tcpSessions = ConcurrentHashMap<TcpFlowKey, TcpSession>()
     private val udpFlowClients = ConcurrentHashMap<UdpFlowKey, UdpClientEndpoints>()
 
@@ -185,26 +190,27 @@ class TunPacketRouter(
     private val seqSeed = AtomicLong(1_000_000L)
 
     data class TcpFlowKey(
-        val srcIp: String,
+        val srcIpBits: Int,
         val srcPort: Int,
-        val dstIp: String,
+        val dstIpBits: Int,
         val dstPort: Int
     )
 
     data class UdpFlowKey(
-        val clientIp: String,
+        val clientIpBits: Int,
         val clientPort: Int
     )
 
     data class UdpClientEndpoints(
-        val clientIpBytes: ByteArray,
+        val clientIpBits: Int,
         val clientPort: Int
     )
 
     private sealed interface OutboundTask {
         data class DnsQuery(
             val payload: ByteArray,
-            val ip: IpPacketParser.Ipv4Packet,
+            val clientIpBits: Int,
+            val dnsServerIpBits: Int,
             val udpSrcPort: Int
         ) : OutboundTask
 
@@ -224,8 +230,7 @@ class TunPacketRouter(
 
     private inner class TcpSession(
         val key: TcpFlowKey,
-        val clientIpBytes: ByteArray,
-        val serverIpBytes: ByteArray,
+        val dstIp: String,
         val initialClientSeq: Long,
         val initialServerSeq: Long,
         var clientNextSeq: Long,
@@ -325,21 +330,29 @@ class TunPacketRouter(
         }
 
         readLoopJob = scope.launch {
-            val buffer = ByteArray(maxOf(profile.mtu + 128, 4096))
-            AppLogger.info(TAG, "Router TUN iniciado (MTU=${profile.mtu})")
+            val readChannel = inputStream.channel
+            val parseMeta = IntArray(NativePacketBridge.META_ARRAY_SIZE)
+            val parseSeqAck = LongArray(NativePacketBridge.SEQ_ACK_ARRAY_SIZE)
+            AppLogger.info(
+                TAG,
+                "Router TUN iniciado (MTU=${profile.mtu}, C++ JNI=${if (NativePacketBridge.isNativeAvailable) "activo" else "fallback Kotlin"})"
+            )
             while (isActive && running.get()) {
+                tunReadDirectBuffer.clear()
                 val bytesRead = try {
-                    inputStream.read(buffer)
+                    readChannel.read(tunReadDirectBuffer)
                 } catch (e: IOException) {
                     if (running.get()) AppLogger.warn(TAG, "Lectura TUN finalizada: ${e.message}")
                     break
                 }
                 if (bytesRead <= 0) continue
                 statisticsManager.recordPacketForwarded()
-                val ip = IpPacketParser.parseIpv4(buffer, bytesRead) ?: continue
-                when (ip.protocol) {
-                    IpPacketParser.PROTO_UDP -> handleUdpPacket(buffer, ip)
-                    IpPacketParser.PROTO_TCP -> handleTcpPacket(buffer, ip)
+                if (NativePacketBridge.parsePacket(tunReadDirectBuffer, bytesRead, parseMeta, parseSeqAck) < 0) {
+                    continue
+                }
+                when (parseMeta[NativePacketBridge.META_PROTOCOL]) {
+                    IpPacketParser.PROTO_UDP -> handleUdpPacket(tunReadDirectBuffer, parseMeta)
+                    IpPacketParser.PROTO_TCP -> handleTcpPacket(tunReadDirectBuffer, parseMeta, parseSeqAck)
                 }
             }
         }
@@ -432,13 +445,15 @@ class TunPacketRouter(
             statisticsManager.recordDnsQuery()
             statisticsManager.recordBytesReceived(dnsResp.size.toLong())
             statisticsManager.recordPacketForwarded()
-            val replyPacket = IpPacketParser.buildIpv4UdpPacket(
-                srcIpBytes = task.ip.dstIpBytes,
-                dstIpBytes = task.ip.srcIpBytes,
+            val replyPacket = buildUdpPacketNative(
+                srcIpBits = task.dnsServerIpBits,
+                dstIpBits = task.clientIpBits,
                 srcPort = 53,
                 dstPort = task.udpSrcPort,
-                payload = dnsResp
-            )
+                payload = dnsResp,
+                payloadOffset = 0,
+                payloadLength = dnsResp.size
+            ) ?: return@withPermit
             // DNS UDP/53 replies bypass bulk download queues to keep resolution snappy
             runCatching { writePacketToTun(replyPacket) }
         }
@@ -468,7 +483,7 @@ class TunPacketRouter(
 
     private suspend fun processOpenTcp(session: TcpSession, initialAck: Long) {
         try {
-            val tunnelStream = engine.openTcpTunnel(session.key.dstIp, session.key.dstPort)
+            val tunnelStream = engine.openTcpTunnel(session.dstIp, session.key.dstPort)
             if (session.closed || !running.get()) {
                 runCatching { tunnelStream.close() }
                 return
@@ -477,17 +492,16 @@ class TunPacketRouter(
             session.connected = true
             session.streamReady.complete(tunnelStream)
 
-            val synAck = IpPacketParser.buildIpv4TcpPacket(
-                srcIpBytes = session.serverIpBytes,
-                dstIpBytes = session.clientIpBytes,
+            buildTcpPacketNative(
+                srcIpBits = session.key.dstIpBits,
+                dstIpBits = session.key.srcIpBits,
                 srcPort = session.key.dstPort,
                 dstPort = session.key.srcPort,
                 seqNum = session.initialServerSeq,
                 ackNum = initialAck,
                 flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
                 mssOption = calculateTunMss()
-            )
-            enqueueTunControlPacket(synAck)
+            )?.let { enqueueTunControlPacket(it) }
             startTunnelReader(session, tunnelStream)
 
             // Flush any early TCP payload that arrived before streamReady completed
@@ -497,17 +511,16 @@ class TunPacketRouter(
             }
         } catch (e: Throwable) {
             session.streamReady.completeExceptionally(e)
-            AppLogger.debug(TAG, "TCP ${session.key.dstIp}:${session.key.dstPort} falló: ${e.message}")
-            val rst = IpPacketParser.buildIpv4TcpPacket(
-                srcIpBytes = session.serverIpBytes,
-                dstIpBytes = session.clientIpBytes,
+            AppLogger.debug(TAG, "TCP ${session.dstIp}:${session.key.dstPort} falló: ${e.message}")
+            buildTcpPacketNative(
+                srcIpBits = session.key.dstIpBits,
+                dstIpBits = session.key.srcIpBits,
                 srcPort = session.key.dstPort,
                 dstPort = session.key.srcPort,
                 seqNum = 0L,
                 ackNum = initialAck,
                 flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
-            )
-            enqueueTunControlPacket(rst)
+            )?.let { enqueueTunControlPacket(it) }
             closeSession(session.key)
         }
     }
@@ -571,18 +584,20 @@ class TunPacketRouter(
 
                 val clientIp = pkt.clientIp ?: continue
                 val clientPort = pkt.clientPort ?: continue
-                val client = udpFlowClients[UdpFlowKey(clientIp, clientPort)] ?: continue
+                val clientIpBits = NativePacketBridge.ipStringToBits(clientIp)
+                val client = udpFlowClients[UdpFlowKey(clientIpBits, clientPort)] ?: continue
                 if (pkt.length <= 0) continue
 
-                val remoteIpBytes = IpPacketParser.ipStringToBytes(pkt.remoteIp)
-                val replyPacket = IpPacketParser.buildIpv4UdpPacket(
-                    srcIpBytes = remoteIpBytes,
-                    dstIpBytes = client.clientIpBytes,
+                val remoteIpBits = NativePacketBridge.ipStringToBits(pkt.remoteIp)
+                val replyPacket = buildUdpPacketNative(
+                    srcIpBits = remoteIpBits,
+                    dstIpBits = client.clientIpBits,
                     srcPort = pkt.remotePort,
                     dstPort = client.clientPort,
                     payload = buf,
+                    payloadOffset = 0,
                     payloadLength = pkt.length
-                )
+                ) ?: continue
                 statisticsManager.recordBytesReceived(pkt.length.toLong())
                 statisticsManager.recordPacketForwarded()
                 enqueueTunWriteBlocking(replyPacket)
@@ -590,76 +605,100 @@ class TunPacketRouter(
         }
     }
 
-    private fun handleUdpPacket(buffer: ByteArray, ip: IpPacketParser.Ipv4Packet) {
-        val udp = IpPacketParser.parseUdp(buffer, ip) ?: return
-        if (udp.payloadLength <= 0) return
+    private fun handleUdpPacket(directBuffer: ByteBuffer, meta: IntArray) {
+        val payloadLength = meta[NativePacketBridge.META_PAYLOAD_LENGTH]
+        if (payloadLength <= 0) return
+        val payloadOffset = meta[NativePacketBridge.META_PAYLOAD_OFFSET]
+        val srcIpBits = meta[NativePacketBridge.META_SRC_IP_BITS]
+        val dstIpBits = meta[NativePacketBridge.META_DST_IP_BITS]
+        val srcPort = meta[NativePacketBridge.META_SRC_PORT]
+        val dstPort = meta[NativePacketBridge.META_DST_PORT]
 
-        if (udp.dstPort == 53) {
-            val payload = buffer.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
+        if (dstPort == 53) {
+            val payload = extractDirectSlice(directBuffer, payloadOffset, payloadLength)
             statisticsManager.recordBytesSent(payload.size.toLong())
             // Priority fast-lane exclusively for UDP port 53 DNS queries
-            dnsOutboundChannel.trySend(OutboundTask.DnsQuery(payload, ip, udp.srcPort))
+            dnsOutboundChannel.trySend(
+                OutboundTask.DnsQuery(
+                    payload = payload,
+                    clientIpBits = srcIpBits,
+                    dnsServerIpBits = dstIpBits,
+                    udpSrcPort = srcPort
+                )
+            )
         } else {
             // Silent QUIC / non-DNS UDP drop when UDPGW is unavailable so Chrome/apps fall back to TCP cleanly
             if (udpgwDisabledForSession) return
             val relay = udpRelaySession ?: return
-            val payload = buffer.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
+            val payload = extractDirectSlice(directBuffer, payloadOffset, payloadLength)
             statisticsManager.recordBytesSent(payload.size.toLong())
-            val flowKey = UdpFlowKey(ip.srcIp, udp.srcPort)
-            udpFlowClients.putIfAbsent(flowKey, UdpClientEndpoints(ip.srcIpBytes, udp.srcPort))
+            val flowKey = UdpFlowKey(srcIpBits, srcPort)
+            udpFlowClients.putIfAbsent(flowKey, UdpClientEndpoints(srcIpBits, srcPort))
             outboundChannel.trySend(
                 OutboundTask.UdpForward(
                     relay = relay,
-                    srcIp = ip.srcIp,
-                    srcPort = udp.srcPort,
-                    dstIp = ip.dstIp,
-                    dstPort = udp.dstPort,
+                    srcIp = NativePacketBridge.ipBitsToString(srcIpBits),
+                    srcPort = srcPort,
+                    dstIp = NativePacketBridge.ipBitsToString(dstIpBits),
+                    dstPort = dstPort,
                     payload = payload
                 )
             )
         }
     }
 
-    private suspend fun handleTcpPacket(buffer: ByteArray, ip: IpPacketParser.Ipv4Packet) {
-        val tcp = IpPacketParser.parseTcp(buffer, ip) ?: return
-        val key = TcpFlowKey(ip.srcIp, tcp.srcPort, ip.dstIp, tcp.dstPort)
-        val isSyn = (tcp.flags and IpPacketParser.TCP_SYN) != 0
-        val isAck = (tcp.flags and IpPacketParser.TCP_ACK) != 0
-        val isRst = (tcp.flags and IpPacketParser.TCP_RST) != 0
-        val isFin = (tcp.flags and IpPacketParser.TCP_FIN) != 0
+    private suspend fun handleTcpPacket(
+        directBuffer: ByteBuffer,
+        meta: IntArray,
+        seqAck: LongArray
+    ) {
+        val srcIpBits = meta[NativePacketBridge.META_SRC_IP_BITS]
+        val dstIpBits = meta[NativePacketBridge.META_DST_IP_BITS]
+        val srcPort = meta[NativePacketBridge.META_SRC_PORT]
+        val dstPort = meta[NativePacketBridge.META_DST_PORT]
+        val flags = meta[NativePacketBridge.META_FLAGS]
+        val windowSize = meta[NativePacketBridge.META_WINDOW_SIZE]
+        val payloadOffset = meta[NativePacketBridge.META_PAYLOAD_OFFSET]
+        val payloadLength = meta[NativePacketBridge.META_PAYLOAD_LENGTH]
+        val seqNum = seqAck[NativePacketBridge.SEQ_INDEX]
+        val ackNum = seqAck[NativePacketBridge.ACK_INDEX]
+
+        val key = TcpFlowKey(srcIpBits, srcPort, dstIpBits, dstPort)
+        val isSyn = (flags and IpPacketParser.TCP_SYN) != 0
+        val isAck = (flags and IpPacketParser.TCP_ACK) != 0
+        val isRst = (flags and IpPacketParser.TCP_RST) != 0
+        val isFin = (flags and IpPacketParser.TCP_FIN) != 0
 
         if (isSyn && !isAck) {
             val existing = tcpSessions[key]
-            if (existing != null && !existing.closed && existing.initialClientSeq == tcp.seqNum) {
+            if (existing != null && !existing.closed && existing.initialClientSeq == seqNum) {
                 if (existing.connected) {
-                    val synAck = IpPacketParser.buildIpv4TcpPacket(
-                        srcIpBytes = existing.serverIpBytes,
-                        dstIpBytes = existing.clientIpBytes,
-                        srcPort = key.dstPort,
-                        dstPort = key.srcPort,
+                    buildTcpPacketNative(
+                        srcIpBits = dstIpBits,
+                        dstIpBits = srcIpBits,
+                        srcPort = dstPort,
+                        dstPort = srcPort,
                         seqNum = existing.initialServerSeq,
                         ackNum = (existing.initialClientSeq + 1L) and 0xFFFFFFFFL,
                         flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
                         mssOption = calculateTunMss()
-                    )
-                    enqueueTunControlPacket(synAck)
+                    )?.let { enqueueTunControlPacket(it) }
                 }
                 return
             }
 
             tcpSessions.remove(key)?.close()
             val initialMySeq = seqSeed.addAndGet(65536L) and 0xFFFFFFFFL
-            val initialAck = (tcp.seqNum + 1L) and 0xFFFFFFFFL
+            val initialAck = (seqNum + 1L) and 0xFFFFFFFFL
             val session = TcpSession(
                 key = key,
-                clientIpBytes = ip.srcIpBytes,
-                serverIpBytes = ip.dstIpBytes,
-                initialClientSeq = tcp.seqNum,
+                dstIp = NativePacketBridge.ipBitsToString(dstIpBits),
+                initialClientSeq = seqNum,
                 initialServerSeq = initialMySeq,
                 clientNextSeq = initialAck,
                 mySeq = (initialMySeq + 1L) and 0xFFFFFFFFL
             ).apply {
-                clientWindow = tcp.windowSize.coerceAtLeast(4096)
+                clientWindow = windowSize.coerceAtLeast(4096)
             }
             tcpSessions[key] = session
             statisticsManager.setActiveTcpConnections(tcpSessions.size)
@@ -675,15 +714,15 @@ class TunPacketRouter(
 
         var notifyWindow = false
         synchronized(session.stateLock) {
-            if (session.clientWindow != tcp.windowSize) {
-                session.clientWindow = tcp.windowSize
+            if (session.clientWindow != windowSize) {
+                session.clientWindow = windowSize
                 notifyWindow = true
             }
             if (isAck) {
-                val ackAdvance = seqDiff(tcp.ackNum, session.clientLastAckedSeq)
-                val withinSent = seqDiff(tcp.ackNum, session.mySeq) <= 0
+                val ackAdvance = seqDiff(ackNum, session.clientLastAckedSeq)
+                val withinSent = seqDiff(ackNum, session.mySeq) <= 0
                 if (ackAdvance > 0 && withinSent) {
-                    session.clientLastAckedSeq = tcp.ackNum
+                    session.clientLastAckedSeq = ackNum
                     notifyWindow = true
                 }
             }
@@ -692,8 +731,8 @@ class TunPacketRouter(
             session.signalWindowChange()
         }
 
-        if (tcp.payloadLength > 0) {
-            val payload = buffer.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
+        if (payloadLength > 0) {
+            val payload = extractDirectSlice(directBuffer, payloadOffset, payloadLength)
             var shouldAck = false
             var shouldFlush = false
             var seqNumForAck = 0L
@@ -701,7 +740,7 @@ class TunPacketRouter(
 
             synchronized(session.stateLock) {
                 val expected = session.clientNextSeq
-                val diff = seqDiff(tcp.seqNum, expected)
+                val diff = seqDiff(seqNum, expected)
                 when {
                     diff == 0 -> {
                         enqueueInOrderLocked(session, payload)
@@ -710,7 +749,7 @@ class TunPacketRouter(
                         shouldFlush = session.pendingOutbound.isNotEmpty()
                     }
                     diff < 0 -> {
-                        val endDiff = seqDiff((tcp.seqNum + payload.size.toLong()) and 0xFFFFFFFFL, expected)
+                        val endDiff = seqDiff((seqNum + payload.size.toLong()) and 0xFFFFFFFFL, expected)
                         if (endDiff > 0) {
                             val overlap = (-diff).coerceAtLeast(0)
                             if (overlap < payload.size) {
@@ -723,7 +762,7 @@ class TunPacketRouter(
                     }
                     diff in 1..65536 -> {
                         if (session.outOfOrder.size < 64) {
-                            session.outOfOrder[tcp.seqNum] = payload
+                            session.outOfOrder[seqNum] = payload
                         }
                         shouldAck = true
                     }
@@ -738,16 +777,15 @@ class TunPacketRouter(
                 scheduleTcpFlush(session)
             }
             if (shouldAck) {
-                val ackPkt = IpPacketParser.buildIpv4TcpPacket(
-                    srcIpBytes = session.serverIpBytes,
-                    dstIpBytes = session.clientIpBytes,
-                    srcPort = key.dstPort,
-                    dstPort = key.srcPort,
+                buildTcpPacketNative(
+                    srcIpBits = dstIpBits,
+                    dstIpBits = srcIpBits,
+                    srcPort = dstPort,
+                    dstPort = srcPort,
                     seqNum = seqNumForAck,
                     ackNum = ackNumForAck,
                     flags = IpPacketParser.TCP_ACK
-                )
-                enqueueTunControlPacket(ackPkt)
+                )?.let { enqueueTunControlPacket(it) }
             }
         }
 
@@ -756,7 +794,7 @@ class TunPacketRouter(
             var ackNumForFinAck: Long
             var bothFinDone = false
             synchronized(session.stateLock) {
-                val expectedEnd = (tcp.seqNum + tcp.payloadLength.toLong()) and 0xFFFFFFFFL
+                val expectedEnd = (seqNum + payloadLength.toLong()) and 0xFFFFFFFFL
                 if (seqDiff(expectedEnd, session.clientNextSeq) == 0) {
                     session.clientNextSeq = (session.clientNextSeq + 1L) and 0xFFFFFFFFL
                 }
@@ -766,22 +804,21 @@ class TunPacketRouter(
                 bothFinDone = session.serverFinSent && session.pendingOutbound.isEmpty()
             }
             scheduleTcpFlush(session)
-            val finAck = IpPacketParser.buildIpv4TcpPacket(
-                srcIpBytes = session.serverIpBytes,
-                dstIpBytes = session.clientIpBytes,
-                srcPort = key.dstPort,
-                dstPort = key.srcPort,
+            buildTcpPacketNative(
+                srcIpBits = dstIpBits,
+                dstIpBits = srcIpBits,
+                srcPort = dstPort,
+                dstPort = srcPort,
                 seqNum = seqNumForFinAck,
                 ackNum = ackNumForFinAck,
                 flags = IpPacketParser.TCP_ACK
-            )
-            enqueueTunControlPacket(finAck)
+            )?.let { enqueueTunControlPacket(it) }
             if (bothFinDone) {
                 closeSession(key)
             }
-        } else if (isAck && session.serverFinSent && tcp.payloadLength == 0) {
+        } else if (isAck && session.serverFinSent && payloadLength == 0) {
             val shouldClose = synchronized(session.stateLock) {
-                session.clientFinReceived || seqDiff(tcp.ackNum, session.mySeq) >= 0
+                session.clientFinReceived || seqDiff(ackNum, session.mySeq) >= 0
             }
             if (shouldClose) {
                 closeSession(key)
@@ -889,18 +926,18 @@ class TunPacketRouter(
                                 } else {
                                     IpPacketParser.TCP_ACK
                                 }
-                                dataPkt = IpPacketParser.buildIpv4TcpPacket(
-                                    srcIpBytes = session.serverIpBytes,
-                                    dstIpBytes = session.clientIpBytes,
+                                dataPkt = buildTcpPacketNative(
+                                    srcIpBits = session.key.dstIpBits,
+                                    dstIpBits = session.key.srcIpBits,
                                     srcPort = session.key.dstPort,
                                     dstPort = session.key.srcPort,
                                     seqNum = session.mySeq,
                                     ackNum = session.clientNextSeq,
                                     flags = tcpFlags,
                                     payload = readBuf,
-                                    payloadLength = segLen,
-                                    payloadOffset = offset
-                                )
+                                    payloadOffset = offset,
+                                    payloadLength = segLen
+                                ) ?: break
                                 session.mySeq = (session.mySeq + segLen.toLong()) and 0xFFFFFFFFL
                             }
                             offset += segLen
@@ -922,14 +959,14 @@ class TunPacketRouter(
     }
 
     private fun emitServerFin(session: TcpSession) {
-        var finPkt: ByteArray
+        var finPkt: ByteArray?
         var closeNow: Boolean
         synchronized(session.stateLock) {
             if (session.serverFinSent || session.closed) return
             session.serverFinSent = true
-            finPkt = IpPacketParser.buildIpv4TcpPacket(
-                srcIpBytes = session.serverIpBytes,
-                dstIpBytes = session.clientIpBytes,
+            finPkt = buildTcpPacketNative(
+                srcIpBits = session.key.dstIpBits,
+                dstIpBits = session.key.srcIpBits,
                 srcPort = session.key.dstPort,
                 dstPort = session.key.srcPort,
                 seqNum = session.mySeq,
@@ -939,7 +976,7 @@ class TunPacketRouter(
             session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
             closeNow = session.clientFinReceived
         }
-        enqueueTunControlPacket(finPkt)
+        finPkt?.let { enqueueTunControlPacket(it) }
         if (closeNow) {
             closeSession(session.key)
         }
@@ -947,9 +984,9 @@ class TunPacketRouter(
 
     private fun sendRstAndClose(session: TcpSession) {
         val rst = synchronized(session.stateLock) {
-            IpPacketParser.buildIpv4TcpPacket(
-                srcIpBytes = session.serverIpBytes,
-                dstIpBytes = session.clientIpBytes,
+            buildTcpPacketNative(
+                srcIpBits = session.key.dstIpBits,
+                dstIpBits = session.key.srcIpBits,
                 srcPort = session.key.dstPort,
                 dstPort = session.key.srcPort,
                 seqNum = session.mySeq,
@@ -957,8 +994,85 @@ class TunPacketRouter(
                 flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
             )
         }
-        enqueueTunControlPacket(rst)
+        rst?.let { enqueueTunControlPacket(it) }
         closeSession(session.key)
+    }
+
+    private fun extractDirectSlice(directBuffer: ByteBuffer, offset: Int, length: Int): ByteArray {
+        if (length <= 0) return ByteArray(0)
+        val out = ByteArray(length)
+        directBuffer.limit(directBuffer.capacity())
+        directBuffer.position(offset)
+        directBuffer.get(out, 0, length)
+        return out
+    }
+
+    private fun buildTcpPacketNative(
+        srcIpBits: Int,
+        dstIpBits: Int,
+        srcPort: Int,
+        dstPort: Int,
+        seqNum: Long,
+        ackNum: Long,
+        flags: Int,
+        windowSize: Int = 65535,
+        payload: ByteArray? = null,
+        payloadOffset: Int = 0,
+        payloadLength: Int = payload?.size ?: 0,
+        mssOption: Int = 0
+    ): ByteArray? {
+        synchronized(nativeBuildLock) {
+            val len = NativePacketBridge.buildTcpPacket(
+                outDirectBuffer = tunWriteDirectBuffer,
+                srcIpBits = srcIpBits,
+                dstIpBits = dstIpBits,
+                srcPort = srcPort,
+                dstPort = dstPort,
+                seqNum = seqNum,
+                ackNum = ackNum,
+                flags = flags,
+                windowSize = windowSize,
+                payload = payload,
+                payloadOffset = payloadOffset,
+                payloadLength = payloadLength,
+                mssOption = mssOption
+            )
+            if (len <= 0) return null
+            val packet = ByteArray(len)
+            tunWriteDirectBuffer.limit(tunWriteDirectBuffer.capacity())
+            tunWriteDirectBuffer.position(0)
+            tunWriteDirectBuffer.get(packet, 0, len)
+            return packet
+        }
+    }
+
+    private fun buildUdpPacketNative(
+        srcIpBits: Int,
+        dstIpBits: Int,
+        srcPort: Int,
+        dstPort: Int,
+        payload: ByteArray?,
+        payloadOffset: Int = 0,
+        payloadLength: Int = payload?.size ?: 0
+    ): ByteArray? {
+        synchronized(nativeBuildLock) {
+            val len = NativePacketBridge.buildUdpPacket(
+                outDirectBuffer = tunWriteDirectBuffer,
+                srcIpBits = srcIpBits,
+                dstIpBits = dstIpBits,
+                srcPort = srcPort,
+                dstPort = dstPort,
+                payload = payload,
+                payloadOffset = payloadOffset,
+                payloadLength = payloadLength
+            )
+            if (len <= 0) return null
+            val packet = ByteArray(len)
+            tunWriteDirectBuffer.limit(tunWriteDirectBuffer.capacity())
+            tunWriteDirectBuffer.position(0)
+            tunWriteDirectBuffer.get(packet, 0, len)
+            return packet
+        }
     }
 
     private fun closeSession(key: TcpFlowKey) {
@@ -996,6 +1110,7 @@ class TunPacketRouter(
 
     companion object {
         private const val TAG = "TunPacketRouter"
+        internal const val DIRECT_PACKET_BUFFER_BYTES = 65_535
         internal const val COPY_BUFFER_BYTES = 16_384
         internal const val TUN_WRITE_QUEUE_CAPACITY = 64
         private const val CLIENT_WINDOW_WAIT_CAP_MS = 1_200L

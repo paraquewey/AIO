@@ -1,5 +1,7 @@
 package com.example.ui.theme
 
+import android.app.ActivityManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
@@ -18,12 +20,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.ImageShader
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import com.example.domain.models.TextureScaleMode
 import kotlinx.coroutines.Dispatchers
@@ -110,10 +114,24 @@ data class FontLoadResult(
 private val textureBitmapCache: LruCache<String, ImageBitmap> =
     object : LruCache<String, ImageBitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: ImageBitmap): Int {
-            val kb = (value.width.toLong() * value.height.toLong() * 4L) / 1024L
+            val bytesPerPixel = if (value.config == ImageBitmapConfig.Rgb565) 2L else 4L
+            val kb = (value.width.toLong() * value.height.toLong() * bytesPerPixel) / 1024L
             return kb.toInt().coerceAtLeast(1)
         }
     }
+
+// Bounded in-memory cache for custom .ttf/.otf FontFamily instances so Theme composition never hits disk
+private val fontFamilyCache: LruCache<String, FontLoadResult> = LruCache(6)
+
+private const val LOW_RAM_THRESHOLD_BYTES = 4L * 1024L * 1024L * 1024L
+
+fun isLowRamDevice(context: Context): Boolean {
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+    if (am.isLowRamDevice) return true
+    val memInfo = ActivityManager.MemoryInfo()
+    am.getMemoryInfo(memInfo)
+    return memInfo.totalMem in 1L until LOW_RAM_THRESHOLD_BYTES
+}
 
 fun computeRelativeLuminance(color: Color): Float {
     return (0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue).coerceIn(0f, 1f)
@@ -175,10 +193,20 @@ fun computeBitmapAverageLuminance(bitmap: Bitmap): Float {
     }
 }
 
-fun decodeSampledBackgroundBitmap(path: String?, maxDimensionPx: Int = 1440): Bitmap? {
+fun decodeSampledBackgroundBitmap(
+    path: String?,
+    maxDimensionPx: Int = 1440,
+    lowRamMode: Boolean = false
+): Bitmap? {
     if (path.isNullOrBlank()) return null
     val file = File(path)
     if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+
+    val effectiveMaxDimension = if (lowRamMode) {
+        (maxDimensionPx / 2).coerceAtLeast(128)
+    } else {
+        maxDimensionPx.coerceAtLeast(128)
+    }
 
     return runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -186,31 +214,43 @@ fun decodeSampledBackgroundBitmap(path: String?, maxDimensionPx: Int = 1440): Bi
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         var sampleSize = 1
-        while (bounds.outWidth / sampleSize > maxDimensionPx || bounds.outHeight / sampleSize > maxDimensionPx) {
+        while (bounds.outWidth / sampleSize > effectiveMaxDimension ||
+            bounds.outHeight / sampleSize > effectiveMaxDimension
+        ) {
             sampleSize *= 2
         }
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (lowRamMode) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
         BitmapFactory.decodeFile(file.absolutePath, opts)
     }.getOrNull()
 }
 
-fun getCachedTextureImageBitmap(path: String?, version: Long, maxDimensionPx: Int): ImageBitmap? {
+fun getCachedTextureImageBitmap(
+    path: String?,
+    version: Long,
+    maxDimensionPx: Int,
+    lowRamMode: Boolean = false
+): ImageBitmap? {
     if (path.isNullOrBlank()) return null
-    return textureBitmapCache.get("$path|$version|$maxDimensionPx")
+    return textureBitmapCache.get("$path|$version|$maxDimensionPx|$lowRamMode")
 }
 
 fun decodeSampledTextureImageBitmap(
     path: String?,
     version: Long,
-    maxDimensionPx: Int
+    maxDimensionPx: Int,
+    lowRamMode: Boolean = false
 ): ImageBitmap? {
     if (path.isNullOrBlank()) return null
-    val key = "$path|$version|$maxDimensionPx"
+    val key = "$path|$version|$maxDimensionPx|$lowRamMode"
     textureBitmapCache.get(key)?.let { return it }
-    val bitmap = decodeSampledBackgroundBitmap(path, maxDimensionPx = maxDimensionPx) ?: return null
+    val bitmap = decodeSampledBackgroundBitmap(
+        path = path,
+        maxDimensionPx = maxDimensionPx,
+        lowRamMode = lowRamMode
+    ) ?: return null
     val imageBitmap = bitmap.asImageBitmap()
     textureBitmapCache.put(key, imageBitmap)
     return imageBitmap
@@ -222,21 +262,23 @@ fun rememberDecodedTextureBitmap(
     version: Long,
     maxDimensionPx: Int
 ): ImageBitmap? {
-    val initial = remember(path, version, maxDimensionPx) {
-        getCachedTextureImageBitmap(path, version, maxDimensionPx)
+    val context = LocalContext.current
+    val lowRamMode = remember(context) { isLowRamDevice(context) }
+    val initial = remember(path, version, maxDimensionPx, lowRamMode) {
+        getCachedTextureImageBitmap(path, version, maxDimensionPx, lowRamMode)
     }
     val state by produceState<ImageBitmap?>(
         initialValue = initial,
         key1 = path,
         key2 = version,
-        key3 = maxDimensionPx
+        key3 = "$maxDimensionPx|$lowRamMode"
     ) {
         value = if (path.isNullOrBlank()) {
             null
         } else {
-            getCachedTextureImageBitmap(path, version, maxDimensionPx)
+            getCachedTextureImageBitmap(path, version, maxDimensionPx, lowRamMode)
                 ?: withContext(Dispatchers.IO) {
-                    decodeSampledTextureImageBitmap(path, version, maxDimensionPx)
+                    decodeSampledTextureImageBitmap(path, version, maxDimensionPx, lowRamMode)
                 }
         }
     }
@@ -339,6 +381,20 @@ fun isValidFontFile(file: File): Boolean {
         val typeface = Typeface.createFromFile(file)
         typeface != null
     }.getOrDefault(false)
+}
+
+fun getCachedFontFamily(path: String?, version: Long): FontLoadResult? {
+    if (path.isNullOrBlank()) return FontLoadResult(fontFamily = null, errorMessage = null)
+    return fontFamilyCache.get("$path|$version")
+}
+
+fun loadSafeFontFamilyCached(path: String?, version: Long): FontLoadResult {
+    if (path.isNullOrBlank()) return FontLoadResult(fontFamily = null, errorMessage = null)
+    val key = "$path|$version"
+    fontFamilyCache.get(key)?.let { return it }
+    val result = loadSafeFontFamily(path)
+    fontFamilyCache.put(key, result)
+    return result
 }
 
 fun loadSafeFontFamily(path: String?): FontLoadResult {
