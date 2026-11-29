@@ -38,6 +38,9 @@ class ConnectionManager(
     private val _wifiProxyActivePort = MutableStateFlow<Int?>(null)
     val wifiProxyActivePort: StateFlow<Int?> = _wifiProxyActivePort.asStateFlow()
 
+    private val _activeLocalSocksPort = MutableStateFlow<Int?>(null)
+    val activeLocalSocksPort: StateFlow<Int?> = _activeLocalSocksPort.asStateFlow()
+
     @Volatile
     var activeEngine: TunnelEngine? = null
         private set
@@ -57,16 +60,29 @@ class ConnectionManager(
     fun setActiveTunnel(engine: TunnelEngine?, dnsConfig: DnsManager.ResolvedDnsConfig?) {
         activeEngine = engine
         activeDnsConfig = dnsConfig
+        _activeLocalSocksPort.value = engine?.getLocalSocksPort()?.takeIf { it in 1..65535 }
     }
 
     fun clearActiveTunnel() {
         activeEngine = null
         activeDnsConfig = null
         _wifiProxyActivePort.value = null
+        _activeLocalSocksPort.value = null
     }
 
     fun setWifiProxyActivePort(port: Int?) {
         _wifiProxyActivePort.value = port
+    }
+
+    fun setLocalSocksPort(port: Int?) {
+        _activeLocalSocksPort.value = port?.takeIf { it in 1..65535 }
+    }
+
+    fun currentLocalSocksPort(): Int? {
+        val state = _connectionState.value
+        if (state !is ConnectionState.Connected) return null
+        return _activeLocalSocksPort.value?.takeIf { it in 1..65535 }
+            ?: activeEngine?.getLocalSocksPort()?.takeIf { it in 1..65535 }
     }
 
     fun setState(state: ConnectionState) {

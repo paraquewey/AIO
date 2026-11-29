@@ -774,6 +774,21 @@ class DnsManager(
         )
     }
 
+    suspend fun resolveHostnameAddressesThroughTunnel(
+        hostname: String,
+        dnsConfig: ResolvedDnsConfig,
+        engine: TunnelEngine
+    ): List<InetAddress>? {
+        val clean = hostname.trim()
+        if (clean.isBlank()) return null
+        if (isValidIpv4(clean)) {
+            return listOf(ipv4ToInetAddress(clean, clean))
+        }
+        val ip = resolveHostnameToIpv4ViaTunnelTcp(clean, dnsConfig, engine) ?: return null
+        if (!isValidIpv4(ip)) return null
+        return listOf(ipv4ToInetAddress(clean, ip))
+    }
+
     private suspend fun resolveHostnameToIpv4ViaTunnelTcp(
         hostname: String,
         dnsConfig: ResolvedDnsConfig,

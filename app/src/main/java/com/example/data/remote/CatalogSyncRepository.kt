@@ -19,7 +19,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
-import java.util.concurrent.TimeUnit
+import java.net.InetAddress
 
 sealed class CatalogSyncOutcome {
     data class Updated(
@@ -39,11 +39,15 @@ class CatalogSyncRepository(
     private val context: Context,
     private val profileRepository: ProfileRepository,
     private val settingsRepository: SettingsRepository,
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    httpClient: OkHttpClient? = null,
+    socksPortProvider: () -> Int? = { null },
+    tunnelDnsResolver: ((String) -> List<InetAddress>?)? = null
 ) {
+    private val clientFactory = CatalogHttpClientFactory(
+        httpClientOverride = httpClient,
+        socksPortProvider = socksPortProvider,
+        tunnelDnsResolver = tunnelDnsResolver
+    )
 
     suspend fun syncCatalog(
         forceNetworkCheck: Boolean = true,
@@ -77,112 +81,123 @@ class CatalogSyncRepository(
             if (savedEtag != null && localProfiles.isNotEmpty()) {
                 reqBuilder.header("If-None-Match", savedEtag)
             }
+            val request = reqBuilder.build()
 
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 304) {
-                    settingsRepository.update {
-                        it.copy(lastCatalogSyncMillis = now)
+            clientFactory.executeWithRoutingAndRetry(
+                tag = TAG,
+                operationLabel = "GET catálogo ($url)"
+            ) { client, _ ->
+                client.newCall(request).execute().use { resp ->
+                    if (resp.code == 304) {
+                        settingsRepository.update {
+                            it.copy(lastCatalogSyncMillis = now)
+                        }
+                        AppLogger.info(TAG, "Catálogo sin cambios (304 Not Modified · 0 bytes descargados)")
+                        return@executeWithRoutingAndRetry CatalogSyncOutcome.NotModified(
+                            catalogVersion = settings.lastCatalogVersion,
+                            cooldownSkipped = false
+                        )
                     }
-                    AppLogger.info(TAG, "Catálogo sin cambios (304 Not Modified · 0 bytes descargados)")
-                    return@runCatching CatalogSyncOutcome.NotModified(
-                        catalogVersion = settings.lastCatalogVersion,
-                        cooldownSkipped = false
-                    )
-                }
 
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("Error al sincronizar catálogo (HTTP ${resp.code})")
-                }
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("HTTP ${resp.code} al consultar catálogo remoto")
+                    }
 
-                val rawJson = resp.body?.string().orEmpty()
-                if (rawJson.isBlank()) {
-                    throw IllegalStateException("El catálogo remoto está vacío.")
-                }
+                    val rawJson = resp.body?.string().orEmpty()
+                    if (rawJson.isBlank()) {
+                        throw IllegalStateException("El catálogo remoto está vacío.")
+                    }
 
-                val newEtag = resp.header("ETag")?.trim()?.takeIf { it.isNotBlank() }
-                val doc = CatalogCryptoEngine.decodeDocumentFromJson(rawJson).getOrThrow()
-                val decryptedServers = CatalogCryptoEngine.decryptServers(doc.encryptedPayload).getOrThrow()
+                    val newEtag = resp.header("ETag")?.trim()?.takeIf { it.isNotBlank() }
+                    val doc = CatalogCryptoEngine.decodeDocumentFromJson(rawJson).getOrThrow()
+                    val decryptedServers = CatalogCryptoEngine.decryptServers(doc.encryptedPayload).getOrThrow()
 
-                val existingMap = localProfiles.associateBy { it.id }
-                val syncedIds = HashSet<String>(decryptedServers.size)
-                val syncedProfiles = ArrayList<TunnelProfile>(decryptedServers.size)
+                    val existingMap = localProfiles.associateBy { it.id }
+                    val syncedIds = HashSet<String>(decryptedServers.size)
+                    val syncedProfiles = ArrayList<TunnelProfile>(decryptedServers.size)
 
-                for (entry in decryptedServers) {
-                    val existing = existingMap[entry.profile.id]
-                    val mergedTags = (entry.profile.tags + CLOUD_CATALOG_TAG).distinct()
-                    val sameRevision = existing != null && existing.updatedAtMillis == entry.profile.updatedAtMillis
-                    val profileToSave = entry.profile.copy(
-                        isFavorite = existing?.isFavorite ?: entry.profile.isFavorite,
-                        lastLatencyMs = if (sameRevision) existing?.lastLatencyMs ?: entry.profile.lastLatencyMs else entry.profile.lastLatencyMs,
-                        healthStatus = if (sameRevision && existing != null && existing.healthStatus != ServerHealthStatus.UNTESTED) {
-                            existing.healthStatus
-                        } else {
-                            entry.profile.healthStatus
-                        },
-                        healthFailureReason = if (sameRevision && existing != null && existing.healthStatus != ServerHealthStatus.UNTESTED) {
-                            existing.healthFailureReason
-                        } else {
-                            entry.profile.healthFailureReason
-                        },
-                        tags = mergedTags
-                    )
-                    profileRepository.saveProfile(
-                        profile = profileToSave,
-                        secrets = entry.secrets.toProfileSecrets()
-                    )
-                    syncedIds.add(profileToSave.id)
-                    syncedProfiles.add(profileToSave)
-                }
+                    for (entry in decryptedServers) {
+                        val existing = existingMap[entry.profile.id]
+                        val mergedTags = (entry.profile.tags + CLOUD_CATALOG_TAG).distinct()
+                        val sameRevision = existing != null && existing.updatedAtMillis == entry.profile.updatedAtMillis
+                        val keepExistingHealth = sameRevision && existing != null && existing.healthStatus != ServerHealthStatus.UNTESTED
+                        val profileToSave = entry.profile.copy(
+                            isFavorite = existing?.isFavorite ?: entry.profile.isFavorite,
+                            lastLatencyMs = if (sameRevision && existing != null) {
+                                existing.lastLatencyMs ?: entry.profile.lastLatencyMs
+                            } else {
+                                entry.profile.lastLatencyMs
+                            },
+                            healthStatus = if (keepExistingHealth && existing != null) {
+                                existing.healthStatus
+                            } else {
+                                entry.profile.healthStatus
+                            },
+                            healthFailureReason = if (keepExistingHealth && existing != null) {
+                                existing.healthFailureReason
+                            } else {
+                                entry.profile.healthFailureReason
+                            },
+                            tags = mergedTags
+                        )
+                        profileRepository.saveProfile(
+                            profile = profileToSave,
+                            secrets = entry.secrets.toProfileSecrets()
+                        )
+                        syncedIds.add(profileToSave.id)
+                        syncedProfiles.add(profileToSave)
+                    }
 
-                val preferredActiveId = syncedProfiles.firstOrNull {
-                    it.effectiveHealthStatus(now) == ServerHealthStatus.WORKING
-                }?.id ?: syncedProfiles.firstOrNull { !it.isExpired(now) }?.id ?: syncedProfiles.firstOrNull()?.id
+                    val preferredActiveId = syncedProfiles.firstOrNull {
+                        it.effectiveHealthStatus(now) == ServerHealthStatus.WORKING
+                    }?.id ?: syncedProfiles.firstOrNull { !it.isExpired(now) }?.id ?: syncedProfiles.firstOrNull()?.id
 
-                // In Client mode, prune stale cloud-catalog servers removed remotely
-                val prunedIds = HashSet<String>()
-                if (!AppBuildMode.isAdminMode) {
-                    for (local in localProfiles) {
-                        if (CLOUD_CATALOG_TAG in local.tags && local.id !in syncedIds) {
-                            profileRepository.deleteProfile(local.id)
-                            prunedIds.add(local.id)
+                    // In Client mode, prune stale cloud-catalog servers removed remotely
+                    val prunedIds = HashSet<String>()
+                    if (!AppBuildMode.isAdminMode) {
+                        for (local in localProfiles) {
+                            if (CLOUD_CATALOG_TAG in local.tags && local.id !in syncedIds) {
+                                profileRepository.deleteProfile(local.id)
+                                prunedIds.add(local.id)
+                            }
                         }
                     }
-                }
 
-                settingsRepository.update { current ->
-                    val currentSelectedValid = current.selectedProfileId != null &&
-                        current.selectedProfileId !in prunedIds &&
-                        (AppBuildMode.isAdminMode || current.selectedProfileId in syncedIds)
-                    current.copy(
-                        selectedProfileId = if (currentSelectedValid) {
-                            current.selectedProfileId
-                        } else {
-                            preferredActiveId ?: current.selectedProfileId
-                        },
-                        catalogEtag = newEtag ?: current.catalogEtag,
-                        lastCatalogSyncMillis = now,
-                        lastCatalogVersion = doc.catalogVersion,
-                        lastCatalogAnnouncement = doc.announcement
+                    settingsRepository.update { current ->
+                        val currentSelectedValid = current.selectedProfileId != null &&
+                            current.selectedProfileId !in prunedIds &&
+                            (AppBuildMode.isAdminMode || current.selectedProfileId in syncedIds)
+                        current.copy(
+                            selectedProfileId = if (currentSelectedValid) {
+                                current.selectedProfileId
+                            } else {
+                                preferredActiveId ?: current.selectedProfileId
+                            },
+                            catalogEtag = newEtag ?: current.catalogEtag,
+                            lastCatalogSyncMillis = now,
+                            lastCatalogVersion = doc.catalogVersion,
+                            lastCatalogAnnouncement = doc.announcement
+                        )
+                    }
+
+                    val pendingUpdate = doc.appUpdate.takeIf {
+                        it.latestVersionCode > BuildConfig.VERSION_CODE &&
+                            it.apkUrl.isNotBlank() &&
+                            (it.mandatory || it.latestVersionCode != settings.dismissedUpdateVersionCode)
+                    }
+
+                    AppLogger.info(
+                        TAG,
+                        "Catálogo v${doc.catalogVersion} sincronizado en RAM (${decryptedServers.size} servidores)"
+                    )
+
+                    CatalogSyncOutcome.Updated(
+                        catalogVersion = doc.catalogVersion,
+                        importedCount = decryptedServers.size,
+                        announcement = doc.announcement,
+                        pendingAppUpdate = pendingUpdate
                     )
                 }
-
-                val pendingUpdate = doc.appUpdate.takeIf {
-                    it.latestVersionCode > BuildConfig.VERSION_CODE &&
-                        it.apkUrl.isNotBlank() &&
-                        (it.mandatory || it.latestVersionCode != settings.dismissedUpdateVersionCode)
-                }
-
-                AppLogger.info(
-                    TAG,
-                    "Catálogo v${doc.catalogVersion} sincronizado en RAM (${decryptedServers.size} servidores)"
-                )
-
-                CatalogSyncOutcome.Updated(
-                    catalogVersion = doc.catalogVersion,
-                    importedCount = decryptedServers.size,
-                    announcement = doc.announcement,
-                    pendingAppUpdate = pendingUpdate
-                )
             }
         }
     }
@@ -210,34 +225,39 @@ class CatalogSyncRepository(
             val outFile = File(updateDir, "aio-tunnel-update.apk")
             if (outFile.exists()) outFile.delete()
 
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IllegalStateException("No se pudo descargar la actualización (HTTP ${resp.code}).")
-                }
-                val body = resp.body ?: throw IllegalStateException("Respuesta vacía al descargar APK.")
-                val totalBytes = body.contentLength()
-                val buf = ByteArray(16_384)
-                var downloaded = 0L
-                var lastPct = -1
+            clientFactory.executeWithRoutingAndRetry(
+                tag = TAG,
+                operationLabel = "GET actualización APK"
+            ) { client, _ ->
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("No se pudo descargar la actualización (HTTP ${resp.code}).")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Respuesta vacía al descargar APK.")
+                    val totalBytes = body.contentLength()
+                    val buf = ByteArray(16_384)
+                    var downloaded = 0L
+                    var lastPct = -1
 
-                body.byteStream().use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read == -1) break
-                            if (read > 0) {
-                                output.write(buf, 0, read)
-                                downloaded += read
-                                if (totalBytes > 0) {
-                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                    if (pct != lastPct) {
-                                        lastPct = pct
-                                        onProgress(pct)
+                    body.byteStream().use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read == -1) break
+                                if (read > 0) {
+                                    output.write(buf, 0, read)
+                                    downloaded += read
+                                    if (totalBytes > 0) {
+                                        val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                        if (pct != lastPct) {
+                                            lastPct = pct
+                                            onProgress(pct)
+                                        }
                                     }
                                 }
                             }
+                            output.flush()
                         }
-                        output.flush()
                     }
                 }
             }

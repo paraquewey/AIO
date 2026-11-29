@@ -185,7 +185,6 @@ class LocalSocks5Server(
         } catch (_: Throwable) {
         } finally {
             runCatching { tunnel?.close() }
-            runCatching { client.setSoLinger(true, 0) }
             runCatching { client.close() }
         }
     }

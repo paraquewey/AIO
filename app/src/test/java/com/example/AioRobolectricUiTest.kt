@@ -4,6 +4,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -92,13 +93,16 @@ class AioRobolectricUiTest {
             assertTrue(composeRule.onAllNodesWithTag("servers_add_button").fetchSemanticsNodes().isEmpty())
             composeRule.onNodeWithTag("servers_sync_catalog_button").assertIsDisplayed()
         }
-        composeRule.onNodeWithTag("servers_filter_all").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_lazy_column").performScrollToNode(hasTestTag("servers_filter_all"))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("servers_filter_all").assertIsDisplayed()
         composeRule.onNodeWithTag("servers_filter_working").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("servers_filter_failed").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("servers_filter_favorites").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("servers_sort_button").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("servers_test_all_button").performScrollTo().assertExists()
-        composeRule.onNodeWithTag("servers_best_server_button").performScrollTo().assertExists()
+        composeRule.onNodeWithTag("servers_lazy_column").performScrollToNode(hasTestTag("servers_test_all_button"))
+        composeRule.onNodeWithTag("servers_test_all_button").assertExists()
+        composeRule.onNodeWithTag("servers_best_server_button").assertExists()
         assertTrue(composeRule.onAllNodesWithText("Integrados").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("Núcleo nativo").fetchSemanticsNodes().isEmpty())
 

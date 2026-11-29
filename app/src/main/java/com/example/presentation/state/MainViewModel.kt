@@ -159,6 +159,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isInitialClientSyncing = MutableStateFlow(false)
     val isInitialClientSyncing: StateFlow<Boolean> = _isInitialClientSyncing.asStateFlow()
 
+    private val _catalogSyncError = MutableStateFlow<String?>(null)
+    val catalogSyncError: StateFlow<String?> = _catalogSyncError.asStateFlow()
+
     private val _isPublishingCatalog = MutableStateFlow(false)
     val isPublishingCatalog: StateFlow<Boolean> = _isPublishingCatalog.asStateFlow()
 
@@ -204,9 +207,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun performInitialClientAutoSync() {
         _isInitialClientSyncing.value = true
         _isSyncingCatalog.value = true
+        _catalogSyncError.value = null
         try {
             val result = catalogSyncRepo.syncCatalog(forceNetworkCheck = true)
             result.onSuccess { outcome ->
+                _catalogSyncError.value = null
                 val all = profileRepo.getAllProfiles()
                 val now = System.currentTimeMillis()
                 val firstActive = all.firstOrNull {
@@ -218,11 +223,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (outcome is CatalogSyncOutcome.Updated) {
                     outcome.pendingAppUpdate?.let { _pendingAppUpdate.value = it }
                 }
+            }.onFailure { err ->
+                val reason = err.message?.takeIf { it.isNotBlank() } ?: "Error de red o timeout"
+                val notice = "No se pudo conectar con el servidor de catálogo: $reason"
+                _catalogSyncError.value = notice
             }
         } finally {
             _isSyncingCatalog.value = false
             _isInitialClientSyncing.value = false
         }
+    }
+
+    fun dismissCatalogSyncError() {
+        _catalogSyncError.value = null
     }
 
     fun consumeMessage() {
@@ -406,9 +419,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_isSyncingCatalog.value) return
         viewModelScope.launch {
             _isSyncingCatalog.value = true
+            _catalogSyncError.value = null
             try {
                 val result = catalogSyncRepo.syncCatalog(forceNetworkCheck = forceNetworkCheck)
                 result.onSuccess { outcome ->
+                    _catalogSyncError.value = null
                     when (outcome) {
                         is CatalogSyncOutcome.Updated -> {
                             outcome.pendingAppUpdate?.let { _pendingAppUpdate.value = it }
@@ -424,7 +439,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.onFailure { err ->
                     if (forceNetworkCheck) {
-                        _userMessage.value = err.message ?: "No se pudo sincronizar el catálogo remoto."
+                        val reason = err.message?.takeIf { it.isNotBlank() } ?: "Error de red o timeout"
+                        val notice = "No se pudo conectar con el servidor de catálogo: $reason"
+                        _catalogSyncError.value = notice
+                        _userMessage.value = notice
                     }
                 }
             } finally {

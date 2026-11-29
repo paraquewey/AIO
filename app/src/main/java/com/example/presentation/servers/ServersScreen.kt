@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -54,6 +55,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -119,6 +121,8 @@ fun ServersScreen(
     catalogAnnouncement: String = "",
     isSyncingCatalog: Boolean = false,
     isPublishingCatalog: Boolean = false,
+    catalogSyncError: String? = null,
+    onDismissCatalogSyncError: () -> Unit = {},
     onSaveCloudConfig: (CloudAdminConfig) -> Unit = {},
     onPublishCatalog: (String, CatalogAppUpdate, Boolean) -> Unit = { _, _, _ -> },
     onBuildOfflineCatalogJson: (String, CatalogAppUpdate, Boolean, (Int, String) -> Unit) -> Unit = { _, _, _, _ -> },
@@ -397,6 +401,56 @@ fun ServersScreen(
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Text(if (isSyncingCatalog) "Sincronizando catálogo..." else "Sincronizar catálogo")
+                            }
+                        }
+                    }
+                }
+
+                if (catalogSyncError != null) {
+                    item(key = "catalog_sync_error") {
+                        GlassCard(
+                            borderColor = SpaceCoral.copy(alpha = 0.72f),
+                            contentPadding = 12.dp,
+                            modifier = Modifier.testTag("servers_sync_error_banner")
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = "Error de sincronización",
+                                        tint = SpaceCoral,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = catalogSyncError,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(
+                                        onClick = onDismissCatalogSyncError,
+                                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                                    ) {
+                                        Text("Cerrar")
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    TextButton(
+                                        onClick = onSyncCatalog,
+                                        enabled = !isSyncingCatalog,
+                                        modifier = Modifier
+                                            .sizeIn(minHeight = 48.dp)
+                                            .testTag("servers_sync_retry_button")
+                                    ) {
+                                        Text("Reintentar", color = SpaceCoral, fontWeight = FontWeight.Bold)
+                                    }
+                                }
                             }
                         }
                     }

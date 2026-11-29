@@ -135,6 +135,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
     val cloudAdminConfig by viewModel.cloudAdminConfig.collectAsStateWithLifecycle()
     val isSyncingCatalog by viewModel.isSyncingCatalog.collectAsStateWithLifecycle()
     val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
+    val catalogSyncError by viewModel.catalogSyncError.collectAsStateWithLifecycle()
     val isPublishingCatalog by viewModel.isPublishingCatalog.collectAsStateWithLifecycle()
     val pendingAppUpdate by viewModel.pendingAppUpdate.collectAsStateWithLifecycle()
     val apkDownloadProgress by viewModel.apkDownloadProgress.collectAsStateWithLifecycle()
@@ -413,7 +414,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onOpenConsole = { navController.navigate(AioRoute.Diagnostics) },
                                         onDismissError = { viewModel.clearConnectionError() },
                                         isAdminMode = isAdminMode,
-                                        isInitialClientSyncing = isInitialClientSyncing
+                                        isInitialClientSyncing = isInitialClientSyncing,
+                                        catalogSyncError = catalogSyncError
                                     )
                                 }
                                 composable<AioRoute.Servers> {
@@ -439,6 +441,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         catalogAnnouncement = settings.lastCatalogAnnouncement,
                                         isSyncingCatalog = isSyncingCatalog,
                                         isPublishingCatalog = isPublishingCatalog,
+                                        catalogSyncError = catalogSyncError,
+                                        onDismissCatalogSyncError = { viewModel.dismissCatalogSyncError() },
                                         onSaveCloudConfig = { viewModel.saveCloudAdminConfig(it) },
                                         onPublishCatalog = { announcement, update, onlyWorking ->
                                             viewModel.publishCatalogToGitHub(announcement, update, onlyWorking)

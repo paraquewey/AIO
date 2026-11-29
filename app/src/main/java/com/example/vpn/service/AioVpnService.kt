@@ -194,6 +194,7 @@ class AioVpnService : VpnService() {
         packetRouter = router
         router.start()
         connMgr.setActiveTunnel(engine, dnsConfig)
+        connMgr.setLocalSocksPort(engine.getLocalSocksPort())
         connMgr.resetRetryCounter()
 
         startNetworkMonitor(profile.id)
@@ -218,6 +219,7 @@ class AioVpnService : VpnService() {
                 originalServerBanner = originalBanner
             )
         )
+        connMgr.setLocalSocksPort(engine.getLocalSocksPort())
         AppLogger.info(
             TAG,
             "Túnel activo (DNS1=${dnsConfig.primaryDns}, DNS2=${dnsConfig.secondaryDns}, modo=${dnsConfig.dnsMode.name}, timeout=${appSettings.connectionTimeoutSeconds}s)"

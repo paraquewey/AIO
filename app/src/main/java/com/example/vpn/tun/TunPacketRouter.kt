@@ -30,12 +30,14 @@ import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
 internal class DynamicBoundedPacketQueue(initialCapacity: Int = 64) {
     private val lock = ReentrantLock()
     private val notEmpty = lock.newCondition()
     private val notFull = lock.newCondition()
+    private val urgentDeque = ArrayDeque<ByteArray>()
     private val deque = ArrayDeque<ByteArray>()
     private var maxCapacity: Int = initialCapacity.coerceIn(32, 256)
 
@@ -67,6 +69,16 @@ internal class DynamicBoundedPacketQueue(initialCapacity: Int = 64) {
         }
     }
 
+    fun putUrgent(packet: ByteArray) {
+        lock.lock()
+        try {
+            urgentDeque.addLast(packet)
+            notEmpty.signal()
+        } finally {
+            lock.unlock()
+        }
+    }
+
     fun put(packet: ByteArray) {
         lock.lockInterruptibly()
         try {
@@ -83,8 +95,11 @@ internal class DynamicBoundedPacketQueue(initialCapacity: Int = 64) {
     fun take(): ByteArray {
         lock.lockInterruptibly()
         try {
-            while (deque.isEmpty()) {
+            while (urgentDeque.isEmpty() && deque.isEmpty()) {
                 notEmpty.await()
+            }
+            if (urgentDeque.isNotEmpty()) {
+                return urgentDeque.removeFirst()
             }
             val pkt = deque.removeFirst()
             notFull.signal()
@@ -97,6 +112,7 @@ internal class DynamicBoundedPacketQueue(initialCapacity: Int = 64) {
     fun clear() {
         lock.lock()
         try {
+            urgentDeque.clear()
             deque.clear()
             notFull.signalAll()
         } finally {
@@ -223,7 +239,22 @@ class TunPacketRouter(
         @Volatile
         var clientWindow: Int = 65535
 
+        @Volatile
+        var clientLastAckedSeq: Long = mySeq
+
+        val windowLock = ReentrantLock()
+        val windowCondition = windowLock.newCondition()
+
         var readerJob: Job? = null
+
+        fun signalWindowChange() {
+            windowLock.lock()
+            try {
+                windowCondition.signalAll()
+            } finally {
+                windowLock.unlock()
+            }
+        }
 
         fun close() {
             if (closed) return
@@ -232,6 +263,7 @@ class TunPacketRouter(
                 outOfOrder.clear()
                 pendingOutbound.clear()
             }
+            signalWindowChange()
             readerJob?.cancel()
             if (!streamReady.isCompleted) {
                 streamReady.cancel()
@@ -323,6 +355,11 @@ class TunPacketRouter(
                 tunWriteQueue.put(packet)
             }
         }
+    }
+
+    private fun enqueueTunControlPacket(packet: ByteArray) {
+        if (!running.get()) return
+        tunWriteQueue.putUrgent(packet)
     }
 
     private fun startWorkers() {
@@ -423,7 +460,7 @@ class TunPacketRouter(
                 flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
                 mssOption = calculateTunMss()
             )
-            enqueueTunWriteBlocking(synAck)
+            enqueueTunControlPacket(synAck)
             startTunnelReader(session, tunnelStream)
 
             // Flush any early TCP payload that arrived before streamReady completed
@@ -443,7 +480,7 @@ class TunPacketRouter(
                 ackNum = initialAck,
                 flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
             )
-            enqueueTunWriteBlocking(rst)
+            enqueueTunControlPacket(rst)
             closeSession(session.key)
         }
     }
@@ -574,7 +611,7 @@ class TunPacketRouter(
                         flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
                         mssOption = calculateTunMss()
                     )
-                    enqueueTunWriteBlocking(synAck)
+                    enqueueTunControlPacket(synAck)
                 }
                 return
             }
@@ -605,7 +642,24 @@ class TunPacketRouter(
             return
         }
 
-        session.clientWindow = tcp.windowSize
+        var notifyWindow = false
+        synchronized(session.stateLock) {
+            if (session.clientWindow != tcp.windowSize) {
+                session.clientWindow = tcp.windowSize
+                notifyWindow = true
+            }
+            if (isAck) {
+                val ackAdvance = seqDiff(tcp.ackNum, session.clientLastAckedSeq)
+                val withinSent = seqDiff(tcp.ackNum, session.mySeq) <= 0
+                if (ackAdvance > 0 && withinSent) {
+                    session.clientLastAckedSeq = tcp.ackNum
+                    notifyWindow = true
+                }
+            }
+        }
+        if (notifyWindow) {
+            session.signalWindowChange()
+        }
 
         if (tcp.payloadLength > 0) {
             val payload = buffer.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
@@ -662,7 +716,7 @@ class TunPacketRouter(
                     ackNum = ackNumForAck,
                     flags = IpPacketParser.TCP_ACK
                 )
-                enqueueTunWriteBlocking(ackPkt)
+                enqueueTunControlPacket(ackPkt)
             }
         }
 
@@ -690,7 +744,7 @@ class TunPacketRouter(
                 ackNum = ackNumForFinAck,
                 flags = IpPacketParser.TCP_ACK
             )
-            enqueueTunWriteBlocking(finAck)
+            enqueueTunControlPacket(finAck)
             if (bothFinDone) {
                 closeSession(key)
             }
@@ -713,8 +767,52 @@ class TunPacketRouter(
     private fun drainOutOfOrderBufferLocked(session: TcpSession) {
         while (session.outOfOrder.isNotEmpty()) {
             val nextSeq = session.clientNextSeq
-            val buffered = session.outOfOrder.remove(nextSeq) ?: break
-            enqueueInOrderLocked(session, buffered)
+            val exact = session.outOfOrder.remove(nextSeq)
+            if (exact != null) {
+                enqueueInOrderLocked(session, exact)
+                continue
+            }
+            var earliestKey: Long? = null
+            var earliestDiff = Int.MAX_VALUE
+            for (k in session.outOfOrder.keys) {
+                val d = seqDiff(k, nextSeq)
+                if (d <= 0 && d < earliestDiff) {
+                    earliestKey = k
+                    earliestDiff = d
+                }
+            }
+            val key = earliestKey ?: break
+            val buffered = session.outOfOrder.remove(key) ?: break
+            val overlap = (-earliestDiff).coerceAtLeast(0)
+            if (overlap < buffered.size) {
+                enqueueInOrderLocked(session, buffered.copyOfRange(overlap, buffered.size))
+            }
+        }
+    }
+
+    private fun waitForClientWindowIfNeeded(session: TcpSession, desiredLen: Int) {
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLIENT_WINDOW_WAIT_CAP_MS)
+        while (!session.closed && running.get()) {
+            val canSend = synchronized(session.stateLock) {
+                val win = session.clientWindow
+                val inFlight = seqDiff(session.mySeq, session.clientLastAckedSeq).coerceAtLeast(0)
+                if (win <= 0) {
+                    false
+                } else {
+                    inFlight == 0 || (inFlight + desiredLen <= win) || (win - inFlight > 0)
+                }
+            }
+            if (canSend) return
+            val remainingNs = deadlineNs - System.nanoTime()
+            if (remainingNs <= 0L) return
+            session.windowLock.lock()
+            try {
+                session.windowCondition.await(minOf(remainingNs, 100_000_000L), TimeUnit.NANOSECONDS)
+            } catch (_: InterruptedException) {
+                return
+            } finally {
+                session.windowLock.unlock()
+            }
         }
     }
 
@@ -732,35 +830,34 @@ class TunPacketRouter(
                         stream.inputStream.read(readBuf)
                     }
                     if (n == -1) {
-                        var finPkt: ByteArray
-                        var closeNow = false
-                        synchronized(session.stateLock) {
-                            session.serverFinSent = true
-                            finPkt = IpPacketParser.buildIpv4TcpPacket(
-                                srcIpBytes = session.serverIpBytes,
-                                dstIpBytes = session.clientIpBytes,
-                                srcPort = session.key.dstPort,
-                                dstPort = session.key.srcPort,
-                                seqNum = session.mySeq,
-                                ackNum = session.clientNextSeq,
-                                flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK
-                            )
-                            session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
-                            closeNow = session.clientFinReceived
-                        }
-                        enqueueTunWriteBlocking(finPkt)
-                        if (closeNow) {
-                            closeSession(session.key)
-                        }
+                        emitServerFin(session)
                         break
                     }
                     if (n > 0) {
                         statisticsManager.recordBytesReceived(n.toLong())
                         var offset = 0
                         while (offset < n && isActive && running.get() && !session.closed) {
-                            val segLen = minOf(mss, n - offset)
+                            val candidateLen = minOf(mss, n - offset)
+                            runInterruptible(Dispatchers.IO) {
+                                waitForClientWindowIfNeeded(session, candidateLen)
+                            }
+                            if (!isActive || !running.get() || session.closed) break
+
+                            var segLen = candidateLen
                             var dataPkt: ByteArray
                             synchronized(session.stateLock) {
+                                val win = session.clientWindow
+                                val inFlight = seqDiff(session.mySeq, session.clientLastAckedSeq).coerceAtLeast(0)
+                                val avail = win - inFlight
+                                if (win > 0 && inFlight > 0 && avail in 1 until segLen) {
+                                    segLen = avail
+                                }
+                                val isChunkTail = (offset + segLen >= n)
+                                val tcpFlags = if (isChunkTail) {
+                                    IpPacketParser.TCP_PSH or IpPacketParser.TCP_ACK
+                                } else {
+                                    IpPacketParser.TCP_ACK
+                                }
                                 dataPkt = IpPacketParser.buildIpv4TcpPacket(
                                     srcIpBytes = session.serverIpBytes,
                                     dstIpBytes = session.clientIpBytes,
@@ -768,7 +865,7 @@ class TunPacketRouter(
                                     dstPort = session.key.srcPort,
                                     seqNum = session.mySeq,
                                     ackNum = session.clientNextSeq,
-                                    flags = IpPacketParser.TCP_PSH or IpPacketParser.TCP_ACK,
+                                    flags = tcpFlags,
                                     payload = readBuf,
                                     payloadLength = segLen,
                                     payloadOffset = offset
@@ -776,20 +873,48 @@ class TunPacketRouter(
                                 session.mySeq = (session.mySeq + segLen.toLong()) and 0xFFFFFFFFL
                             }
                             offset += segLen
-                            // Blocking put into bounded ArrayBlockingQueue(64) provides real SSH window backpressure
+                            // Blocking put into bounded queue provides real SSH window backpressure
                             enqueueTunWriteBlocking(dataPkt)
                         }
                     }
                 }
             } catch (_: Throwable) {
                 if (!session.closed && running.get()) {
-                    runCatching { sendRstAndClose(session) }
+                    if (session.clientFinReceived && !session.serverFinSent) {
+                        runCatching { emitServerFin(session) }
+                    } else if (!session.serverFinSent) {
+                        runCatching { sendRstAndClose(session) }
+                    }
                 }
             }
         }
     }
 
-    private suspend fun sendRstAndClose(session: TcpSession) {
+    private fun emitServerFin(session: TcpSession) {
+        var finPkt: ByteArray
+        var closeNow: Boolean
+        synchronized(session.stateLock) {
+            if (session.serverFinSent || session.closed) return
+            session.serverFinSent = true
+            finPkt = IpPacketParser.buildIpv4TcpPacket(
+                srcIpBytes = session.serverIpBytes,
+                dstIpBytes = session.clientIpBytes,
+                srcPort = session.key.dstPort,
+                dstPort = session.key.srcPort,
+                seqNum = session.mySeq,
+                ackNum = session.clientNextSeq,
+                flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK
+            )
+            session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
+            closeNow = session.clientFinReceived
+        }
+        enqueueTunControlPacket(finPkt)
+        if (closeNow) {
+            closeSession(session.key)
+        }
+    }
+
+    private fun sendRstAndClose(session: TcpSession) {
         val rst = synchronized(session.stateLock) {
             IpPacketParser.buildIpv4TcpPacket(
                 srcIpBytes = session.serverIpBytes,
@@ -801,7 +926,7 @@ class TunPacketRouter(
                 flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
             )
         }
-        enqueueTunWriteBlocking(rst)
+        enqueueTunControlPacket(rst)
         closeSession(session.key)
     }
 
@@ -842,6 +967,7 @@ class TunPacketRouter(
         private const val TAG = "TunPacketRouter"
         internal const val COPY_BUFFER_BYTES = 16_384
         internal const val TUN_WRITE_QUEUE_CAPACITY = 64
+        private const val CLIENT_WINDOW_WAIT_CAP_MS = 1_200L
         private const val DNS_WORKER_COUNT = 4
         private const val OUTBOUND_WORKER_COUNT = 16
     }

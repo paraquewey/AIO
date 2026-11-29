@@ -103,6 +103,7 @@ fun DashboardScreen(
     onDismissError: () -> Unit,
     isAdminMode: Boolean = AppBuildMode.isAdminMode,
     isInitialClientSyncing: Boolean = false,
+    catalogSyncError: String? = null,
     modifier: Modifier = Modifier
 ) {
     val isConnected = connectionState is ConnectionState.Connected
@@ -552,13 +553,17 @@ fun DashboardScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = if (isAdminMode) {
-                                "Añade un servidor SSH, HTTP, HTTPS o SOCKS5 real o importa una URI/JSON."
-                            } else {
-                                "Sincroniza el catálogo remoto en la pestaña Servidores para descargar nodos activos."
+                            text = when {
+                                isAdminMode -> "Añade un servidor SSH, HTTP, HTTPS o SOCKS5 real o importa una URI/JSON."
+                                catalogSyncError != null -> catalogSyncError
+                                else -> "Sincroniza el catálogo remoto en la pestaña Servidores para descargar nodos activos."
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (!isAdminMode && catalogSyncError != null) {
+                                SpaceCoral
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                         Spacer(Modifier.height(12.dp))
                         if (isAdminMode) {

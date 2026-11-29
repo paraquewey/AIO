@@ -16,6 +16,7 @@ import com.example.data.security.SshHostKeyStore
 import com.example.domain.repositories.ProfileRepository
 import com.example.domain.repositories.SettingsRepository
 import com.example.engines.adapter.EngineFactory
+import com.example.vpn.tun.DnsManager
 
 class AioTunnelApplication : Application() {
     lateinit var database: AioDatabase
@@ -55,8 +56,31 @@ class AioTunnelApplication : Application() {
         engineFactory = EngineFactory(sshHostKeyStore)
         connectionManager = ConnectionManager(this, settingsRepository)
         adaptiveNetworkTuner = AdaptiveNetworkTuner(this).also { it.startObserving() }
-        gitHubCatalogPublisher = GitHubCatalogPublisher(cloudAdminConfigStore)
-        catalogSyncRepository = CatalogSyncRepository(this, profileRepository, settingsRepository)
+        val catalogDnsManager = DnsManager()
+        val socksPortProvider: () -> Int? = { connectionManager.currentLocalSocksPort() }
+        val tunnelDnsResolver: (String) -> List<java.net.InetAddress>? = { hostname ->
+            val engine = connectionManager.activeEngine
+            val dnsCfg = connectionManager.activeDnsConfig
+            if (engine != null && dnsCfg != null) {
+                kotlinx.coroutines.runBlocking {
+                    catalogDnsManager.resolveHostnameAddressesThroughTunnel(hostname, dnsCfg, engine)
+                }
+            } else {
+                null
+            }
+        }
+        gitHubCatalogPublisher = GitHubCatalogPublisher(
+            configStore = cloudAdminConfigStore,
+            socksPortProvider = socksPortProvider,
+            tunnelDnsResolver = tunnelDnsResolver
+        )
+        catalogSyncRepository = CatalogSyncRepository(
+            context = this,
+            profileRepository = profileRepository,
+            settingsRepository = settingsRepository,
+            socksPortProvider = socksPortProvider,
+            tunnelDnsResolver = tunnelDnsResolver
+        )
         CatalogSyncWorker.schedulePeriodicSync(this)
 
         AppLogger.info("AioApp", "AIO Tunnel VPN inicializado (Keystore AES-GCM=${cryptoManager.isKeystoreHardwareAvailable()})")

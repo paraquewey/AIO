@@ -66,6 +66,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -923,5 +924,258 @@ class SpaceGlassV2NetworkTest {
             out.write(bodyBytes)
         }
         out.flush()
+    }
+
+    @Test
+    fun `catalog sync and publisher route traffic through active local SOCKS5 proxy when VPN is connected`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AioDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val testKey = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val crypto = KeystoreCryptoManager(context, object : SecretKeyProvider {
+            override fun getOrCreateSecretKey() = testKey
+        })
+        val profileRepo = ProfileRepository(db.tunnelProfileDao(), crypto)
+        val settingsRepo = SettingsRepository(SettingsDataStore(context))
+        settingsRepo.update { it.copy(catalogEtag = null, lastCatalogSyncMillis = 0L) }
+        val store = CloudAdminConfigStore(context, crypto)
+        store.save(
+            CloudAdminConfig(
+                githubPat = "ghp_socks_test_token",
+                repository = "paraquewey/AIO",
+                branch = "main",
+                catalogPath = "catalog/servers_catalog.json",
+                lastPublishedVersion = 4
+            )
+        )
+
+        val remoteSrv = TunnelProfile(
+            id = "socks-node-1",
+            name = "SOCKS5 Edge",
+            protocol = TunnelProtocol.SSH,
+            host = "socks.example.net",
+            port = 443,
+            username = "aio"
+        )
+        val doc = CatalogCryptoEngine.buildCatalogDocument(
+            catalogVersion = 8,
+            updatedAtIsoUtc = "2026-11-29T04:00:00Z",
+            announcement = "Publicado vía SOCKS5",
+            appUpdate = CatalogAppUpdate(),
+            servers = listOf(remoteSrv to ProfileSecrets(password = "socks-pw-8"))
+        )
+        val docJson = CatalogCryptoEngine.encodeDocumentToJson(doc)
+        val existingBase64 = Base64.encodeToString(docJson.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+
+        val targetServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val targetThread = thread(isDaemon = true) {
+            while (!targetServer.isClosed) {
+                val client = runCatching { targetServer.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    client.use { sock ->
+                        val input = BufferedInputStream(sock.getInputStream())
+                        val req = readHttpRequest(input)
+                        val out = sock.getOutputStream()
+                        when {
+                            req.method == "GET" && req.path.contains("/raw/") -> {
+                                writeHttpResponse(out, 200, "OK", docJson, mapOf("Content-Type" to "application/json"))
+                            }
+                            req.method == "GET" -> {
+                                val body = """{"sha":"sha_v8","content":"$existingBase64","encoding":"base64"}"""
+                                writeHttpResponse(out, 200, "OK", body, mapOf("Content-Type" to "application/json"))
+                            }
+                            req.method == "PUT" -> {
+                                val body = """{"commit":{"sha":"commit_socks_v9"}}"""
+                                writeHttpResponse(out, 200, "OK", body, mapOf("Content-Type" to "application/json"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val socksTunnelCount = AtomicInteger(0)
+        val socksProxy = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val socksThread = thread(isDaemon = true) {
+            while (!socksProxy.isClosed) {
+                val client = runCatching { socksProxy.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) {
+                    client.use { cSock ->
+                        val dis = java.io.DataInputStream(cSock.getInputStream())
+                        val out = cSock.getOutputStream()
+                        val ver = dis.readUnsignedByte()
+                        val nMethods = dis.readUnsignedByte()
+                        val methods = ByteArray(nMethods)
+                        dis.readFully(methods)
+                        if (ver != 0x05) return@use
+                        out.write(byteArrayOf(0x05, 0x00))
+                        out.flush()
+
+                        val reqVer = dis.readUnsignedByte()
+                        val cmd = dis.readUnsignedByte()
+                        dis.readUnsignedByte() // RSV
+                        val atyp = dis.readUnsignedByte()
+                        if (reqVer != 0x05 || cmd != 0x01) return@use
+                        val destHost = when (atyp) {
+                            0x01 -> {
+                                val b = ByteArray(4)
+                                dis.readFully(b)
+                                InetAddress.getByAddress(b).hostAddress
+                            }
+                            0x03 -> {
+                                val l = dis.readUnsignedByte()
+                                val b = ByteArray(l)
+                                dis.readFully(b)
+                                String(b, StandardCharsets.UTF_8)
+                            }
+                            else -> return@use
+                        }
+                        val destPort = (dis.readUnsignedByte() shl 8) or dis.readUnsignedByte()
+                        socksTunnelCount.incrementAndGet()
+                        val upstream = Socket(destHost, destPort)
+                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0))
+                        out.flush()
+
+                        val tUp = thread(isDaemon = true) {
+                            runCatching { cSock.getInputStream().copyTo(upstream.getOutputStream()) }
+                            runCatching { upstream.shutdownOutput() }
+                        }
+                        runCatching { upstream.getInputStream().copyTo(out) }
+                        runCatching { cSock.shutdownOutput() }
+                        tUp.join(1_000L)
+                        runCatching { upstream.close() }
+                    }
+                }
+            }
+        }
+
+        try {
+            val activeSocksPort = socksProxy.localPort
+            val syncRepo = CatalogSyncRepository(
+                context = context,
+                profileRepository = profileRepo,
+                settingsRepository = settingsRepo,
+                socksPortProvider = { activeSocksPort }
+            )
+            val syncOutcome = syncRepo.syncCatalog(
+                forceNetworkCheck = true,
+                overrideUrl = "http://127.0.0.1:${targetServer.localPort}/raw/servers_catalog.json"
+            ).getOrThrow()
+            assertTrue(syncOutcome is CatalogSyncOutcome.Updated)
+            assertEquals(8, (syncOutcome as CatalogSyncOutcome.Updated).catalogVersion)
+            assertTrue("El Sync debe haber usado el proxy SOCKS5 local", socksTunnelCount.get() >= 1)
+
+            val beforePubCount = socksTunnelCount.get()
+            val publisher = GitHubCatalogPublisher(
+                configStore = store,
+                apiBaseUrl = "http://127.0.0.1:${targetServer.localPort}",
+                socksPortProvider = { activeSocksPort }
+            )
+            val pubResult = publisher.publishCatalog(
+                servers = listOf(remoteSrv to ProfileSecrets(password = "socks-pw-8")),
+                request = PublishCatalogRequest(
+                    announcement = "Catálogo v9 vía SOCKS5",
+                    appUpdate = CatalogAppUpdate()
+                )
+            ).getOrThrow()
+            assertEquals(9, pubResult.catalogVersion)
+            assertEquals("commit_socks_v9", pubResult.commitSha)
+            assertTrue("El Publisher debe haber usado el proxy SOCKS5 local", socksTunnelCount.get() > beforePubCount)
+        } finally {
+            runCatching { socksProxy.close() }
+            runCatching { targetServer.close() }
+            socksThread.join(1_000L)
+            targetThread.join(1_000L)
+            db.close()
+        }
+    }
+
+    @Test
+    fun `catalog sync in direct NO_PROXY mode retries once after 400ms on socket reset and succeeds`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AioDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val testKey = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val crypto = KeystoreCryptoManager(context, object : SecretKeyProvider {
+            override fun getOrCreateSecretKey() = testKey
+        })
+        val profileRepo = ProfileRepository(db.tunnelProfileDao(), crypto)
+        val settingsRepo = SettingsRepository(SettingsDataStore(context))
+        settingsRepo.update { it.copy(catalogEtag = null, lastCatalogSyncMillis = 0L) }
+
+        val remoteSrv = TunnelProfile(
+            id = "retry-node-1",
+            name = "Retry OK",
+            protocol = TunnelProtocol.HTTP_PROXY,
+            host = "http.example.net",
+            port = 80
+        )
+        val docJson = CatalogCryptoEngine.encodeDocumentToJson(
+            CatalogCryptoEngine.buildCatalogDocument(
+                catalogVersion = 3,
+                updatedAtIsoUtc = "2026-11-29T04:05:00Z",
+                announcement = "Reintento exitoso",
+                appUpdate = CatalogAppUpdate(),
+                servers = listOf(remoteSrv to ProfileSecrets())
+            )
+        )
+
+        val attempts = AtomicInteger(0)
+        val serverSocket = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val serverThread = thread(isDaemon = true) {
+            repeat(2) {
+                val client = runCatching { serverSocket.accept() }.getOrNull() ?: return@repeat
+                val attempt = attempts.incrementAndGet()
+                if (attempt == 1) {
+                    // Simulate abrupt socket close / reset on first attempt
+                    runCatching { client.setSoLinger(true, 0) }
+                    runCatching { client.close() }
+                } else {
+                    client.use { sock ->
+                        val input = BufferedInputStream(sock.getInputStream())
+                        readHttpRequest(input)
+                        writeHttpResponse(sock.getOutputStream(), 200, "OK", docJson)
+                    }
+                }
+            }
+        }
+
+        try {
+            val syncRepo = CatalogSyncRepository(
+                context = context,
+                profileRepository = profileRepo,
+                settingsRepository = settingsRepo,
+                socksPortProvider = { null }
+            )
+            val outcome = syncRepo.syncCatalog(
+                forceNetworkCheck = true,
+                overrideUrl = "http://127.0.0.1:${serverSocket.localPort}/catalog.json"
+            ).getOrThrow()
+            assertEquals(2, attempts.get())
+            assertTrue(outcome is CatalogSyncOutcome.Updated)
+            assertEquals(3, (outcome as CatalogSyncOutcome.Updated).catalogVersion)
+        } finally {
+            runCatching { serverSocket.close() }
+            serverThread.join(1_000L)
+            db.close()
+        }
+    }
+
+    @Test
+    fun `dynamic bounded packet queue prioritizes urgent control packets ahead of bulk payload`() {
+        val queue = DynamicBoundedPacketQueue(initialCapacity = 32)
+        val bulk1 = byteArrayOf(1, 2, 3)
+        val bulk2 = byteArrayOf(4, 5, 6)
+        val synAckControl = byteArrayOf(99, 100)
+
+        queue.put(bulk1)
+        queue.put(bulk2)
+        queue.putUrgent(synAckControl)
+
+        assertTrue(queue.take().contentEquals(synAckControl))
+        assertTrue(queue.take().contentEquals(bulk1))
+        assertTrue(queue.take().contentEquals(bulk2))
     }
 }
