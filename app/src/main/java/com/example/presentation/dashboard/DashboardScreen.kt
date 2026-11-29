@@ -102,6 +102,7 @@ fun DashboardScreen(
     onOpenConsole: () -> Unit,
     onDismissError: () -> Unit,
     isAdminMode: Boolean = AppBuildMode.isAdminMode,
+    isInitialClientSyncing: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isConnected = connectionState is ConnectionState.Connected
@@ -117,7 +118,12 @@ fun DashboardScreen(
         is ConnectionState.Disconnected -> Triple(
             "DESCONECTADO",
             MaterialTheme.colorScheme.onSurfaceVariant,
-            selectedProfile?.let { "Listo · ${it.name}" } ?: "Selecciona o crea un perfil para conectar"
+            when {
+                selectedProfile != null -> "Listo · ${selectedProfile.name}"
+                !isAdminMode && isInitialClientSyncing -> "Descargando servidores disponibles..."
+                !isAdminMode -> "Sincroniza el catálogo para comenzar"
+                else -> "Selecciona o crea un perfil para conectar"
+            }
         )
         is ConnectionState.Preparing -> Triple("PREPARANDO", SpaceAmber, "Inicializando motor...")
         is ConnectionState.Connecting -> Triple(
@@ -500,6 +506,40 @@ fun DashboardScreen(
                         }
                     }
                 }
+            } else if (!isAdminMode && isInitialClientSyncing) {
+                GlassCard(
+                    borderColor = SpaceEmerald.copy(alpha = 0.50f),
+                    modifier = Modifier.testTag("dashboard_client_syncing_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            strokeWidth = 2.5.dp,
+                            color = SpaceEmerald
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Descargando servidores disponibles...",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Conectando con el catálogo cifrado para seleccionar el primer nodo activo.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             } else {
                 GlassCard {
                     Column(
@@ -578,9 +618,19 @@ fun DashboardScreen(
                 else -> "Consultando ubicación del servidor de salida..."
             }
             val nodeLabel = if (connected != null) {
-                "${connected.protocol.badgeCode} • ${connected.serverEndpoint}"
+                if (isAdminMode) {
+                    "${connected.protocol.badgeCode} • ${connected.serverEndpoint}"
+                } else {
+                    "${connected.protocol.badgeCode} • ${connected.profileName}"
+                }
             } else {
-                selectedProfile?.let { "${it.protocol.badgeCode} • Puerto ${it.port}" }
+                selectedProfile?.let {
+                    if (isAdminMode) {
+                        "${it.protocol.badgeCode} • Puerto ${it.port}"
+                    } else {
+                        "${it.protocol.badgeCode} • ${it.name}"
+                    }
+                }
             }
 
             GlassCard(

@@ -134,6 +134,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
     val keystoreAvailable by viewModel.keystoreHardwareAvailable.collectAsStateWithLifecycle()
     val cloudAdminConfig by viewModel.cloudAdminConfig.collectAsStateWithLifecycle()
     val isSyncingCatalog by viewModel.isSyncingCatalog.collectAsStateWithLifecycle()
+    val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
     val isPublishingCatalog by viewModel.isPublishingCatalog.collectAsStateWithLifecycle()
     val pendingAppUpdate by viewModel.pendingAppUpdate.collectAsStateWithLifecycle()
     val apkDownloadProgress by viewModel.apkDownloadProgress.collectAsStateWithLifecycle()
@@ -188,7 +189,13 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
         } else {
             val target = selectedProfile
             if (target == null) {
-                viewModel.postMessage("Crea o importa un perfil antes de conectar.")
+                viewModel.postMessage(
+                    if (AppBuildMode.isAdminMode) {
+                        "Crea o importa un perfil antes de conectar."
+                    } else {
+                        "Sincroniza el catálogo de servidores antes de conectar."
+                    }
+                )
             } else {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val granted = ContextCompat.checkSelfPermission(
@@ -400,10 +407,13 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onSelectProfile = { id -> viewModel.selectProfile(id) },
                                         onRefreshExitIp = { viewModel.refreshExitIp() },
                                         onOpenServers = { navigateTopLevel(AioRoute.Servers) },
-                                        onOpenCreateConfig = { navController.navigate(AioRoute.ProfileEditor(null)) },
+                                        onOpenCreateConfig = {
+                                            if (isAdminMode) navController.navigate(AioRoute.ProfileEditor(null))
+                                        },
                                         onOpenConsole = { navController.navigate(AioRoute.Diagnostics) },
                                         onDismissError = { viewModel.clearConnectionError() },
-                                        isAdminMode = isAdminMode
+                                        isAdminMode = isAdminMode,
+                                        isInitialClientSyncing = isInitialClientSyncing
                                     )
                                 }
                                 composable<AioRoute.Servers> {
@@ -420,7 +430,9 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                             viewModel.probeServersHealth(targetProfileIds = visibleIds, autoSelectBest = false)
                                         },
                                         onSelectBestServer = { viewModel.selectBestWorkingServer() },
-                                        onAddProfile = { navController.navigate(AioRoute.ProfileEditor(null)) },
+                                        onAddProfile = {
+                                            if (isAdminMode) navController.navigate(AioRoute.ProfileEditor(null))
+                                        },
                                         isAdminMode = isAdminMode,
                                         cloudAdminConfig = cloudAdminConfig,
                                         catalogVersion = settings.lastCatalogVersion,
@@ -438,18 +450,20 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onNotify = { viewModel.postMessage(it) }
                                     )
                                 }
-                                composable<AioRoute.Configs> {
-                                    ConfigsScreen(
-                                        profiles = profiles,
-                                        onCreateNew = { navController.navigate(AioRoute.ProfileEditor(null)) },
-                                        onEditProfile = { id -> navController.navigate(AioRoute.ProfileEditor(id)) },
-                                        onDuplicateProfile = { id -> viewModel.duplicateProfile(id) },
-                                        onDeleteProfile = { id -> viewModel.deleteProfile(id) },
-                                        onImportRawText = { text -> viewModel.importConfigurations(text) },
-                                        onBuildExportJson = { ids, inc -> viewModel.buildExportJson(ids, inc) },
-                                        onExportUri = { profile -> viewModel.exportProfileUri(profile) },
-                                        onShowMessage = { msg -> viewModel.postMessage(msg) }
-                                    )
+                                if (isAdminMode) {
+                                    composable<AioRoute.Configs> {
+                                        ConfigsScreen(
+                                            profiles = profiles,
+                                            onCreateNew = { navController.navigate(AioRoute.ProfileEditor(null)) },
+                                            onEditProfile = { id -> navController.navigate(AioRoute.ProfileEditor(id)) },
+                                            onDuplicateProfile = { id -> viewModel.duplicateProfile(id) },
+                                            onDeleteProfile = { id -> viewModel.deleteProfile(id) },
+                                            onImportRawText = { text -> viewModel.importConfigurations(text) },
+                                            onBuildExportJson = { ids, inc -> viewModel.buildExportJson(ids, inc) },
+                                            onExportUri = { profile -> viewModel.exportProfileUri(profile) },
+                                            onShowMessage = { msg -> viewModel.postMessage(msg) }
+                                        )
+                                    }
                                 }
                                 composable<AioRoute.Analysis> {
                                     AnalysisScreen(
@@ -462,7 +476,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onRunSpeedTest = { viewModel.runSpeedAndBurstTest() },
                                         onRunStabilityTest = { viewModel.runStabilityAndJitterTest(selectedProfile) },
                                         onRunPortScan = { rawHost -> viewModel.runBugHostPortScan(rawHost) },
-                                        onRunDnsAudit = { viewModel.runDnsLeakAndIpAudit(selectedProfile) }
+                                        onRunDnsAudit = { viewModel.runDnsLeakAndIpAudit(selectedProfile) },
+                                        isAdminMode = isAdminMode
                                     )
                                 }
                                 composable<AioRoute.Diagnostics> {
@@ -475,7 +490,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onClearLogs = { viewModel.clearLogs() },
                                         onRemoveKnownHost = { host, port -> viewModel.removeKnownHost(host, port) },
                                         onNotify = { viewModel.postMessage(it) },
-                                        onBack = { navController.popBackStack() }
+                                        onBack = { navController.popBackStack() },
+                                        isAdminMode = isAdminMode
                                     )
                                 }
                                 composable<AioRoute.Settings> {
@@ -533,7 +549,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onUpdateSettings = { viewModel.updateSettings(it) },
                                         onRemoveKnownHost = { host, port -> viewModel.removeKnownHost(host, port) },
                                         onClearKnownHosts = { viewModel.clearAllKnownHosts() },
-                                        onBack = { navController.popBackStack() }
+                                        onBack = { navController.popBackStack() },
+                                        isAdminMode = isAdminMode
                                     )
                                 }
                                 composable<AioRoute.AboutSettings> {
@@ -541,25 +558,27 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onBack = { navController.popBackStack() }
                                     )
                                 }
-                                composable<AioRoute.ProfileEditor> { entry ->
-                                    val args = entry.toRoute<AioRoute.ProfileEditor>()
-                                    val existing = profiles.firstOrNull { it.id == args.profileId }
-                                    val existingSecrets = remember(args.profileId) {
-                                        args.profileId?.let { viewModel.loadSecretsForEditor(it) }
-                                            ?: com.example.domain.models.ProfileSecrets()
+                                if (isAdminMode) {
+                                    composable<AioRoute.ProfileEditor> { entry ->
+                                        val args = entry.toRoute<AioRoute.ProfileEditor>()
+                                        val existing = profiles.firstOrNull { it.id == args.profileId }
+                                        val existingSecrets = remember(args.profileId) {
+                                            args.profileId?.let { viewModel.loadSecretsForEditor(it) }
+                                                ?: com.example.domain.models.ProfileSecrets()
+                                        }
+                                        ProfileEditorScreen(
+                                            existingProfile = existing,
+                                            existingSecrets = existingSecrets,
+                                            appSettings = settings,
+                                            installedApps = installedApps,
+                                            onLoadInstalledApps = { viewModel.loadInstalledLaunchableApps() },
+                                            onSave = { profile, secrets ->
+                                                viewModel.saveProfile(profile, secrets)
+                                                navController.popBackStack()
+                                            },
+                                            onBack = { navController.popBackStack() }
+                                        )
                                     }
-                                    ProfileEditorScreen(
-                                        existingProfile = existing,
-                                        existingSecrets = existingSecrets,
-                                        appSettings = settings,
-                                        installedApps = installedApps,
-                                        onLoadInstalledApps = { viewModel.loadInstalledLaunchableApps() },
-                                        onSave = { profile, secrets ->
-                                            viewModel.saveProfile(profile, secrets)
-                                            navController.popBackStack()
-                                        },
-                                        onBack = { navController.popBackStack() }
-                                    )
                                 }
                             }
                         }

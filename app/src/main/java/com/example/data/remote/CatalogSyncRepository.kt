@@ -8,6 +8,8 @@ import com.example.core.config.AppBuildMode
 import com.example.core.logger.AppLogger
 import com.example.data.security.CatalogAppUpdate
 import com.example.data.security.CatalogCryptoEngine
+import com.example.domain.models.ServerHealthStatus
+import com.example.domain.models.TunnelProfile
 import com.example.domain.repositories.ProfileRepository
 import com.example.domain.repositories.SettingsRepository
 import kotlinx.coroutines.Dispatchers
@@ -103,7 +105,7 @@ class CatalogSyncRepository(
 
                 val existingMap = localProfiles.associateBy { it.id }
                 val syncedIds = HashSet<String>(decryptedServers.size)
-                var firstSyncedId: String? = null
+                val syncedProfiles = ArrayList<TunnelProfile>(decryptedServers.size)
 
                 for (entry in decryptedServers) {
                     val existing = existingMap[entry.profile.id]
@@ -112,12 +114,12 @@ class CatalogSyncRepository(
                     val profileToSave = entry.profile.copy(
                         isFavorite = existing?.isFavorite ?: entry.profile.isFavorite,
                         lastLatencyMs = if (sameRevision) existing?.lastLatencyMs ?: entry.profile.lastLatencyMs else entry.profile.lastLatencyMs,
-                        healthStatus = if (sameRevision && existing != null && existing.healthStatus != com.example.domain.models.ServerHealthStatus.UNTESTED) {
+                        healthStatus = if (sameRevision && existing != null && existing.healthStatus != ServerHealthStatus.UNTESTED) {
                             existing.healthStatus
                         } else {
                             entry.profile.healthStatus
                         },
-                        healthFailureReason = if (sameRevision && existing != null && existing.healthStatus != com.example.domain.models.ServerHealthStatus.UNTESTED) {
+                        healthFailureReason = if (sameRevision && existing != null && existing.healthStatus != ServerHealthStatus.UNTESTED) {
                             existing.healthFailureReason
                         } else {
                             entry.profile.healthFailureReason
@@ -129,8 +131,12 @@ class CatalogSyncRepository(
                         secrets = entry.secrets.toProfileSecrets()
                     )
                     syncedIds.add(profileToSave.id)
-                    if (firstSyncedId == null) firstSyncedId = profileToSave.id
+                    syncedProfiles.add(profileToSave)
                 }
+
+                val preferredActiveId = syncedProfiles.firstOrNull {
+                    it.effectiveHealthStatus(now) == ServerHealthStatus.WORKING
+                }?.id ?: syncedProfiles.firstOrNull { !it.isExpired(now) }?.id ?: syncedProfiles.firstOrNull()?.id
 
                 // In Client mode, prune stale cloud-catalog servers removed remotely
                 val prunedIds = HashSet<String>()
@@ -145,12 +151,13 @@ class CatalogSyncRepository(
 
                 settingsRepository.update { current ->
                     val currentSelectedValid = current.selectedProfileId != null &&
-                        current.selectedProfileId !in prunedIds
+                        current.selectedProfileId !in prunedIds &&
+                        (AppBuildMode.isAdminMode || current.selectedProfileId in syncedIds)
                     current.copy(
                         selectedProfileId = if (currentSelectedValid) {
                             current.selectedProfileId
                         } else {
-                            firstSyncedId ?: current.selectedProfileId
+                            preferredActiveId ?: current.selectedProfileId
                         },
                         catalogEtag = newEtag ?: current.catalogEtag,
                         lastCatalogSyncMillis = now,

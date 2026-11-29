@@ -1,5 +1,4 @@
 <resources>
-    <string name="app_name">AIO Tunnel VPN</string>
     <string name="nav_home">Inicio</string>
     <string name="nav_servers">Servidores</string>
     <string name="nav_configs">Perfiles</string>

@@ -79,6 +79,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.BuildConfig
 import com.example.R
+import com.example.core.config.AppBuildMode
+import com.example.core.logger.ClientLogSanitizer
 import com.example.core.network.LocalNetworkHelper
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.AppSettings
@@ -645,6 +647,7 @@ fun SecuritySettingsScreen(
     onRemoveKnownHost: (String, Int) -> Unit,
     onClearKnownHosts: () -> Unit,
     onBack: () -> Unit,
+    isAdminMode: Boolean = AppBuildMode.isAdminMode,
     modifier: Modifier = Modifier
 ) {
     val uiStyle = LocalAioUiStyle.current
@@ -771,9 +774,14 @@ fun SecuritySettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
+                                val visibleEndpoint = if (isAdminMode) {
+                                    hostRecord.endpoint
+                                } else {
+                                    ClientLogSanitizer.sanitizeKnownHostEndpoint(hostRecord.endpoint)
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${hostRecord.endpoint} (${hostRecord.keyType})",
+                                        text = "$visibleEndpoint (${hostRecord.keyType})",
                                         style = MaterialTheme.typography.labelLarge,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
@@ -798,7 +806,7 @@ fun SecuritySettingsScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.DeleteOutline,
-                                        contentDescription = "Revocar huella de ${hostRecord.endpoint}",
+                                        contentDescription = "Revocar huella de $visibleEndpoint",
                                         tint = SpaceCoral
                                     )
                                 }

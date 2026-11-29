@@ -23,6 +23,7 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import android.graphics.Bitmap
 import android.net.Uri
+import com.example.core.config.AppBuildMode
 import com.example.data.database.AioDatabase
 import com.example.data.database.toDomain
 import com.example.data.database.toEntity
@@ -41,6 +42,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -78,10 +80,18 @@ class AioRobolectricUiTest {
 
         composeRule.onNodeWithTag("nav_servers").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("servers_cloud_settings_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("servers_publish_catalog_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("servers_sync_catalog_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("servers_export_local_json_button").assertIsDisplayed()
+        if (AppBuildMode.isAdminMode) {
+            composeRule.onNodeWithTag("servers_cloud_settings_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("servers_publish_catalog_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("servers_sync_catalog_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("servers_export_local_json_button").assertIsDisplayed()
+        } else {
+            assertTrue(composeRule.onAllNodesWithTag("servers_cloud_settings_button").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeRule.onAllNodesWithTag("servers_publish_catalog_button").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeRule.onAllNodesWithTag("servers_export_local_json_button").fetchSemanticsNodes().isEmpty())
+            assertTrue(composeRule.onAllNodesWithTag("servers_add_button").fetchSemanticsNodes().isEmpty())
+            composeRule.onNodeWithTag("servers_sync_catalog_button").assertIsDisplayed()
+        }
         composeRule.onNodeWithTag("servers_filter_all").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("servers_filter_working").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("servers_filter_failed").performScrollTo().assertIsDisplayed()
@@ -92,35 +102,43 @@ class AioRobolectricUiTest {
         assertTrue(composeRule.onAllNodesWithText("Integrados").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("Núcleo nativo").fetchSemanticsNodes().isEmpty())
 
-        // Open GitHub Cloud Config dialog & cancel
-        composeRule.onNodeWithTag("servers_cloud_settings_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("cloud_config_pat_input").assertIsDisplayed()
-        composeRule.onNodeWithTag("cloud_config_repo_input").assertIsDisplayed()
-        composeRule.onNodeWithTag("cloud_config_save_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("cloud_config_cancel_button").performClick()
-        composeRule.waitForIdle()
+        if (AppBuildMode.isAdminMode) {
+            // Open GitHub Cloud Config dialog & cancel
+            composeRule.onNodeWithTag("servers_cloud_settings_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("cloud_config_pat_input").assertIsDisplayed()
+            composeRule.onNodeWithTag("cloud_config_repo_input").assertIsDisplayed()
+            composeRule.onNodeWithTag("cloud_config_save_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("cloud_config_cancel_button").performClick()
+            composeRule.waitForIdle()
 
-        // Open One-Tap Publish Catalog dialog & cancel
-        composeRule.onNodeWithTag("servers_lazy_column").performScrollToIndex(0)
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("servers_publish_catalog_button").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("publish_announcement_input").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("publish_version_code_input").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("publish_confirm_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("publish_cancel_button").performClick()
-        composeRule.waitForIdle()
+            // Open One-Tap Publish Catalog dialog & cancel
+            composeRule.onNodeWithTag("servers_lazy_column").performScrollToIndex(0)
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("servers_publish_catalog_button").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("publish_announcement_input").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("publish_version_code_input").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("publish_confirm_button").assertIsDisplayed()
+            composeRule.onNodeWithTag("publish_cancel_button").performClick()
+            composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("nav_configs").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("Gestor de perfiles").assertIsDisplayed()
+            composeRule.onNodeWithTag("nav_configs").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Gestor de perfiles").assertIsDisplayed()
+        } else {
+            assertTrue(composeRule.onAllNodesWithTag("nav_configs").fetchSemanticsNodes().isEmpty())
+        }
 
         composeRule.onNodeWithTag("nav_analysis").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("analysis_speed_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("analysis_stability_button").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("analysis_port_scan_button").performScrollTo().assertIsDisplayed()
+        if (AppBuildMode.isAdminMode) {
+            composeRule.onNodeWithTag("analysis_port_scan_button").performScrollTo().assertIsDisplayed()
+        } else {
+            assertTrue(composeRule.onAllNodesWithTag("analysis_port_scan_button").fetchSemanticsNodes().isEmpty())
+        }
         composeRule.onNodeWithTag("analysis_dns_audit_button").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_settings").performClick()
@@ -431,6 +449,7 @@ class AioRobolectricUiTest {
 
     @Test
     fun `create profile via editor updates configs list and persists`() {
+        assumeTrue(AppBuildMode.isAdminMode)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("nav_configs").performClick()
         composeRule.waitForIdle()
@@ -497,6 +516,7 @@ class AioRobolectricUiTest {
 
     @Test
     fun `creating profile with expiry updates dashboard audit card and servers catalog`() {
+        assumeTrue(AppBuildMode.isAdminMode)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("nav_configs").performClick()
         composeRule.waitForIdle()

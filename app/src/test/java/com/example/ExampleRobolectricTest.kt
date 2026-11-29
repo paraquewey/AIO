@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.config.AppBuildMode
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,6 +17,7 @@ class ExampleRobolectricTest {
   fun `read string from context`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("AIO Tunnel VPN", appName)
+    val expected = if (AppBuildMode.isAdminMode) "AIO Tunnel Admin" else "AIO Tunnel VPN"
+    assertEquals(expected, appName)
   }
 }

@@ -20,9 +20,23 @@ android {
     versionCode = 1
     versionName = "1.0"
 
-    buildConfigField("Boolean", "IS_ADMIN_MODE", "true")
-
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  flavorDimensions += "edition"
+  productFlavors {
+    create("admin") {
+      dimension = "edition"
+      isDefault = true
+      applicationIdSuffix = ".admin"
+      buildConfigField("Boolean", "IS_ADMIN_MODE", "true")
+      resValue("string", "app_name", "AIO Tunnel Admin")
+    }
+    create("client") {
+      dimension = "edition"
+      buildConfigField("Boolean", "IS_ADMIN_MODE", "false")
+      resValue("string", "app_name", "AIO Tunnel VPN")
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -46,7 +60,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -65,6 +80,7 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+    resValues = true
   }
   testOptions {
     unitTests {

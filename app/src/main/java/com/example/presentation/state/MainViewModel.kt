@@ -12,6 +12,7 @@ import com.example.AioTunnelApplication
 import com.example.ui.theme.FontSlot
 import com.example.ui.theme.TextureSlot
 import com.example.ui.theme.ThemePackManager
+import com.example.core.config.AppBuildMode
 import com.example.core.logger.AppLogger
 import com.example.core.network.AdaptiveNetworkTuner
 import com.example.core.network.AdaptiveTuningResult
@@ -155,6 +156,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSyncingCatalog = MutableStateFlow(false)
     val isSyncingCatalog: StateFlow<Boolean> = _isSyncingCatalog.asStateFlow()
 
+    private val _isInitialClientSyncing = MutableStateFlow(false)
+    val isInitialClientSyncing: StateFlow<Boolean> = _isInitialClientSyncing.asStateFlow()
+
     private val _isPublishingCatalog = MutableStateFlow(false)
     val isPublishingCatalog: StateFlow<Boolean> = _isPublishingCatalog.asStateFlow()
 
@@ -183,13 +187,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _keystoreHardwareAvailable.value = app.cryptoManager.isKeystoreHardwareAvailable()
             _cloudAdminConfig.value = cloudAdminStore.load()
             profileRepo.backfillMissingServerNumbers()
+            val localEmpty = profileRepo.getAllProfiles().isEmpty()
+            if (!AppBuildMode.isAdminMode && localEmpty) {
+                performInitialClientAutoSync()
+            } else {
+                syncRemoteCatalog(forceNetworkCheck = false)
+            }
         }
         viewModelScope.launch {
             settings.collect { current ->
                 AppLogger.verboseEnabled = current.verboseDebugLogs
             }
         }
-        syncRemoteCatalog(forceNetworkCheck = false)
+    }
+
+    private suspend fun performInitialClientAutoSync() {
+        _isInitialClientSyncing.value = true
+        _isSyncingCatalog.value = true
+        try {
+            val result = catalogSyncRepo.syncCatalog(forceNetworkCheck = true)
+            result.onSuccess { outcome ->
+                val all = profileRepo.getAllProfiles()
+                val now = System.currentTimeMillis()
+                val firstActive = all.firstOrNull {
+                    it.effectiveHealthStatus(now) == ServerHealthStatus.WORKING
+                } ?: all.firstOrNull { !it.isExpired(now) } ?: all.firstOrNull()
+                if (firstActive != null) {
+                    settingsRepo.selectProfile(firstActive.id)
+                }
+                if (outcome is CatalogSyncOutcome.Updated) {
+                    outcome.pendingAppUpdate?.let { _pendingAppUpdate.value = it }
+                }
+            }
+        } finally {
+            _isSyncingCatalog.value = false
+            _isInitialClientSyncing.value = false
+        }
     }
 
     fun consumeMessage() {
@@ -366,6 +399,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onReady(version, jsonText)
         }
     }
+
+    fun syncNow(force: Boolean = true) = syncRemoteCatalog(forceNetworkCheck = force)
 
     fun syncRemoteCatalog(forceNetworkCheck: Boolean = true) {
         if (_isSyncingCatalog.value) return

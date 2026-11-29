@@ -58,6 +58,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.core.config.AppBuildMode
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.DnsLeakReport
 import com.example.domain.models.LatencyStabilityState
@@ -88,14 +89,19 @@ fun AnalysisScreen(
     onRunStabilityTest: () -> Unit,
     onRunPortScan: (String) -> Unit,
     onRunDnsAudit: () -> Unit,
+    isAdminMode: Boolean = AppBuildMode.isAdminMode,
     modifier: Modifier = Modifier
 ) {
     val isConnected = connectionState is ConnectionState.Connected
-    var portHostInput by remember { mutableStateOf(selectedProfile?.host.orEmpty()) }
-    LaunchedEffect(selectedProfile?.id) {
-        val host = selectedProfile?.host
-        if (portHostInput.isBlank() && !host.isNullOrBlank()) {
-            portHostInput = host
+    var portHostInput by remember { mutableStateOf(if (isAdminMode) selectedProfile?.host.orEmpty() else "") }
+    LaunchedEffect(selectedProfile?.id, isAdminMode) {
+        if (isAdminMode) {
+            val host = selectedProfile?.host
+            if (portHostInput.isBlank() && !host.isNullOrBlank()) {
+                portHostInput = host
+            }
+        } else {
+            portHostInput = ""
         }
     }
 
@@ -334,90 +340,92 @@ fun AnalysisScreen(
                 }
             }
 
-            // 3. Bug Host & SNI Port Scanner
-            GlassCard(borderColor = SpaceCyan.copy(alpha = 0.40f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Radar, contentDescription = null, tint = SpaceAmber)
-                    Spacer(Modifier.width(8.dp))
-                    Column {
-                        Text("Escáner Bug Host y puertos SNI", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = "Comprueba TCP + TLS/SNI y código HTTP en 80, 443, 8080, 8443, 2052 y 2082",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = portHostInput,
-                    onValueChange = { portHostInput = it },
-                    label = { Text("Host, dominio SNI o IP objetivo") },
-                    placeholder = { Text("ej. m.cloudflare.com o 198.51.100.10") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("analysis_porthost_input")
-                )
-                portScannerState.errorMessage?.let { err ->
-                    Spacer(Modifier.height(6.dp))
-                    Text(text = err, style = MaterialTheme.typography.labelSmall, color = SpaceCoral)
-                }
-                Spacer(Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = { onRunPortScan(portHostInput) },
-                    enabled = !portScannerState.isRunning,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("analysis_port_scan_button")
-                ) {
-                    if (portScannerState.isRunning) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            // 3. Bug Host & SNI Port Scanner (Admin-only technical tooling)
+            if (isAdminMode) {
+                GlassCard(borderColor = SpaceCyan.copy(alpha = 0.40f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Radar, contentDescription = null, tint = SpaceAmber)
                         Spacer(Modifier.width(8.dp))
-                        Text("Escaneando puertos...")
-                    } else {
-                        Text("Escanear Puertos")
+                        Column {
+                            Text("Escáner Bug Host y puertos SNI", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Comprueba TCP + TLS/SNI y código HTTP en 80, 443, 8080, 8443, 2052 y 2082",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                }
-
-                if (portScannerState.results.isNotEmpty()) {
-                    Spacer(Modifier.height(12.dp))
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = portHostInput,
+                        onValueChange = { portHostInput = it },
+                        label = { Text("Host, dominio SNI o IP objetivo") },
+                        placeholder = { Text("ej. m.cloudflare.com o 198.51.100.10") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("analysis_porthost_input")
+                    )
+                    portScannerState.errorMessage?.let { err ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(text = err, style = MaterialTheme.typography.labelSmall, color = SpaceCoral)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = { onRunPortScan(portHostInput) },
+                        enabled = !portScannerState.isRunning,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("analysis_port_scan_button")
                     ) {
-                        portScannerState.results.forEach { entry ->
-                            val portColor = if (entry.isOpen) SpaceEmerald else SpaceCoral
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = portColor.copy(alpha = 0.12f),
-                                border = BorderStroke(1.dp, portColor.copy(alpha = 0.45f))
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                    Text(
-                                        text = "Puerto ${entry.port} · ${if (entry.isOpen) "ABIERTO" else "CERRADO"}",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = portColor
-                                    )
-                                    val detail = buildString {
-                                        entry.httpCode?.let { append("HTTP $it") }
-                                        entry.tlsOk?.let { ok ->
-                                            if (isNotEmpty()) append(" · ")
-                                            append(if (ok) "SNI OK" else "TLS fallo")
-                                        }
-                                        entry.latencyMs?.let { ms ->
-                                            if (isNotEmpty()) append(" · ")
-                                            append("${ms}ms")
-                                        }
-                                    }.ifBlank { entry.note }
-                                    Text(
-                                        text = detail,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                        if (portScannerState.isRunning) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Escaneando puertos...")
+                        } else {
+                            Text("Escanear Puertos")
+                        }
+                    }
+
+                    if (portScannerState.results.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            portScannerState.results.forEach { entry ->
+                                val portColor = if (entry.isOpen) SpaceEmerald else SpaceCoral
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = portColor.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, portColor.copy(alpha = 0.45f))
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                        Text(
+                                            text = "Puerto ${entry.port} · ${if (entry.isOpen) "ABIERTO" else "CERRADO"}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = portColor
+                                        )
+                                        val detail = buildString {
+                                            entry.httpCode?.let { append("HTTP $it") }
+                                            entry.tlsOk?.let { ok ->
+                                                if (isNotEmpty()) append(" · ")
+                                                append(if (ok) "SNI OK" else "TLS fallo")
+                                            }
+                                            entry.latencyMs?.let { ms ->
+                                                if (isNotEmpty()) append(" · ")
+                                                append("${ms}ms")
+                                            }
+                                        }.ifBlank { entry.note }
+                                        Text(
+                                            text = detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }

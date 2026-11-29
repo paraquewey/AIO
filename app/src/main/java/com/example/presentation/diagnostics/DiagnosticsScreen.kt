@@ -76,6 +76,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.config.AppBuildMode
+import com.example.core.logger.ClientLogSanitizer
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.DiagnosticCheckResult
@@ -116,6 +118,7 @@ fun DiagnosticsScreen(
     onRemoveKnownHost: (String, Int) -> Unit,
     onNotify: (String) -> Unit,
     onBack: (() -> Unit)? = null,
+    isAdminMode: Boolean = AppBuildMode.isAdminMode,
     modifier: Modifier = Modifier
 ) {
     if (onBack != null) {
@@ -128,6 +131,13 @@ fun DiagnosticsScreen(
 
     var autoScrollEnabled by rememberSaveable { mutableStateOf(true) }
     var menuSheetOpen by rememberSaveable { mutableStateOf(false) }
+
+    val displayLogs = remember(logs, isAdminMode) {
+        if (isAdminMode) logs else ClientLogSanitizer.sanitizeLogs(logs)
+    }
+    val displayChecks = remember(checks, isAdminMode) {
+        if (isAdminMode) checks else checks.map(ClientLogSanitizer::sanitizeCheck)
+    }
 
     val connectedState = connectionState as? ConnectionState.Connected
     val serverBannerHtml = remember(connectedState) {
@@ -145,18 +155,20 @@ fun DiagnosticsScreen(
     }
 
     // Locate the SSH establishment log so the server banner renders chronologically right after it
-    val bannerAnchorIndex = remember(logs, serverBannerHtml) {
-        if (serverBannerHtml == null || logs.isEmpty()) {
+    val bannerAnchorIndex = remember(displayLogs, serverBannerHtml) {
+        if (serverBannerHtml == null || displayLogs.isEmpty()) {
             -1
         } else {
-            logs.indexOfLast {
+            displayLogs.indexOfLast {
                 it.message.contains("Sesión SSH establecida", ignoreCase = true) ||
-                    it.message.contains("Túnel activo", ignoreCase = true)
+                    it.message.contains("Sesión SSH activa", ignoreCase = true) ||
+                    it.message.contains("Túnel activo", ignoreCase = true) ||
+                    it.message.contains("Túnel protegido", ignoreCase = true)
             }
         }
     }
 
-    val totalTerminalItems = logs.size + if (serverBannerHtml != null) 1 else 0
+    val totalTerminalItems = displayLogs.size + if (serverBannerHtml != null) 1 else 0
 
     // Pause auto-scroll only on user drag upward; resume automatically when scrolled back to bottom
     LaunchedEffect(listState) {
@@ -176,8 +188,8 @@ fun DiagnosticsScreen(
             }
     }
 
-    val lastLogId = logs.lastOrNull()?.id ?: 0L
-    LaunchedEffect(lastLogId, logs.size, serverBannerHtml, autoScrollEnabled) {
+    val lastLogId = displayLogs.lastOrNull()?.id ?: 0L
+    LaunchedEffect(lastLogId, displayLogs.size, serverBannerHtml, autoScrollEnabled) {
         if (autoScrollEnabled && totalTerminalItems > 0) {
             listState.animateScrollToItem(totalTerminalItems - 1)
         }
@@ -257,7 +269,7 @@ fun DiagnosticsScreen(
                                         .background(statusDotColor, CircleShape)
                                 )
                                 Text(
-                                    text = "$statusLabel · ${logs.size}",
+                                    text = "$statusLabel · ${displayLogs.size}",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = uiStyle.terminalFontFamily,
                                         fontSize = (10.5f * uiStyle.terminalFontScale).coerceIn(9f, 15f).sp,
@@ -272,7 +284,7 @@ fun DiagnosticsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
                             onClick = {
-                                val text = logs.joinToString("\n") { entry ->
+                                val text = displayLogs.joinToString("\n") { entry ->
                                     "[${timeFormat.format(Date(entry.timestampMillis))}] ${entry.level}/${entry.tag}: ${entry.message}"
                                 }
                                 clipboard.setText(AnnotatedString(text))
@@ -324,7 +336,7 @@ fun DiagnosticsScreen(
                 .fillMaxWidth()
                 .background(TerminalBg)
         ) {
-            if (logs.isEmpty() && serverBannerHtml == null) {
+            if (displayLogs.isEmpty() && serverBannerHtml == null) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -357,14 +369,14 @@ fun DiagnosticsScreen(
                         .testTag("console_terminal_list"),
                     contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp)
                 ) {
-                    if (serverBannerHtml != null && logs.isEmpty()) {
+                    if (serverBannerHtml != null && displayLogs.isEmpty()) {
                         item(key = "server_message_banner_only") {
                             TerminalServerBannerItem(serverBannerHtml)
                         }
                     }
 
                     itemsIndexed(
-                        items = logs,
+                        items = displayLogs,
                         key = { _, entry -> entry.id }
                     ) { index, entry ->
                         TerminalLogRow(
@@ -379,7 +391,7 @@ fun DiagnosticsScreen(
                     }
 
                     // If connected with banner but anchor wasn't matched (e.g. user cleared logs while connected)
-                    if (serverBannerHtml != null && logs.isNotEmpty() && bannerAnchorIndex < 0) {
+                    if (serverBannerHtml != null && displayLogs.isNotEmpty() && bannerAnchorIndex < 0) {
                         item(key = "server_message_banner_tail") {
                             TerminalServerBannerItem(serverBannerHtml)
                         }
@@ -427,8 +439,9 @@ fun DiagnosticsScreen(
             contentColor = TerminalTextInfo
         ) {
             ConsoleToolsBottomSheetContent(
-                checks = checks,
+                checks = displayChecks,
                 knownHosts = knownHosts,
+                isAdminMode = isAdminMode,
                 isTunnelConnected = connectionState is ConnectionState.Connected,
                 autoScrollEnabled = autoScrollEnabled,
                 onToggleAutoScroll = { enabled ->
@@ -527,6 +540,7 @@ private fun TerminalServerBannerItem(serverBannerHtml: String) {
 private fun ConsoleToolsBottomSheetContent(
     checks: List<DiagnosticCheckResult>,
     knownHosts: List<SshHostKeyStore.KnownHostRecord>,
+    isAdminMode: Boolean,
     isTunnelConnected: Boolean,
     autoScrollEnabled: Boolean,
     onToggleAutoScroll: (Boolean) -> Unit,
@@ -744,8 +758,13 @@ private fun ConsoleToolsBottomSheetContent(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
+                                val displayedEndpoint = if (isAdminMode) {
+                                    rec.endpoint
+                                } else {
+                                    ClientLogSanitizer.sanitizeKnownHostEndpoint(rec.endpoint)
+                                }
                                 Text(
-                                    text = "${rec.endpoint} (${rec.keyType})",
+                                    text = "$displayedEndpoint (${rec.keyType})",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = TerminalTextInfo
                                 )
@@ -789,10 +808,14 @@ private fun classifyTerminalLogColor(entry: LogEntry): Color {
         msg.contains("HTTP/1.1 101", ignoreCase = true) ||
             msg.contains("200 OK", ignoreCase = true) ||
             msg.contains("Sesión SSH establecida", ignoreCase = true) ||
+            msg.contains("Sesión SSH activa", ignoreCase = true) ||
+            msg.contains("Handshake completado", ignoreCase = true) ||
             msg.contains("Túnel activo", ignoreCase = true) ||
+            msg.contains("Túnel protegido", ignoreCase = true) ||
             msg.contains("Auto-Replace", ignoreCase = true) ||
             msg.contains("Payload SSH/WS aceptado", ignoreCase = true) ||
             msg.contains("WakeLock acquire", ignoreCase = true) ||
+            msg.contains("Protección WakeLock activa", ignoreCase = true) ||
             msg.contains("UDPGW conectado", ignoreCase = true) -> TerminalSuccess
 
         entry.level == LogLevel.DEBUG -> TerminalTimestamp
