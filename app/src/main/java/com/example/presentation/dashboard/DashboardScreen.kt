@@ -69,11 +69,13 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.config.AppBuildMode
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.TextureScaleMode
 import com.example.domain.models.TunnelProfile
 import com.example.presentation.components.AioActionButton
 import com.example.presentation.components.GlassCard
 import com.example.presentation.components.ProtocolBadge
+import com.example.presentation.components.ServerAuditFormatters
 import com.example.presentation.components.formatDuration
 import com.example.presentation.components.inferCountryFlagForProfile
 import com.example.ui.theme.LocalAioUiStyle
@@ -546,6 +548,13 @@ fun DashboardScreen(
                 }
             }
 
+            if (selectedProfile != null) {
+                DashboardServerAuditCard(
+                    profile = selectedProfile,
+                    modifier = Modifier.testTag("dashboard_server_audit_card")
+                )
+            }
+
             // Glass Exit IP Card (Country Flag as Primary Circular Icon when Connected)
             val connected = connectionState as? ConnectionState.Connected
             val exitFlag = if (connected != null) {
@@ -691,3 +700,197 @@ fun DashboardScreen(
         }
     }
 }
+
+@Composable
+private fun DashboardServerAuditCard(
+    profile: TunnelProfile,
+    modifier: Modifier = Modifier
+) {
+    val uiStyle = LocalAioUiStyle.current
+    val nowMillis = System.currentTimeMillis()
+    val effHealth = profile.effectiveHealthStatus(nowMillis)
+    val effReason = profile.effectiveHealthReason(nowMillis)
+    val categoryLabel = profile.category.trim().ifBlank { "General" }
+    val flagEmoji = inferCountryFlagForProfile(profile) ?: "🌐"
+    val expInfo = ServerAuditFormatters.formatExpiration(profile.expiresAtMillis, nowMillis)
+
+    val (healthColor, healthLabel) = when (effHealth) {
+        ServerHealthStatus.WORKING -> {
+            val msPart = profile.lastLatencyMs?.let { " • $it ms" } ?: ""
+            SpaceEmerald to "Sirve$msPart"
+        }
+        ServerHealthStatus.FAILED -> {
+            val reasonPart = effReason?.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
+            SpaceCoral to "No sirve$reasonPart"
+        }
+        ServerHealthStatus.UNTESTED -> {
+            MaterialTheme.colorScheme.onSurfaceVariant to "Sin probar"
+        }
+    }
+
+    GlassCard(
+        contentPadding = 14.dp,
+        modifier = modifier
+    ) {
+        // Header row: #XX, Flag + Name, Category Pill, Health Status Pill
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color(profile.colorTagHex).copy(alpha = 0.18f),
+                border = BorderStroke(1.dp, Color(profile.colorTagHex).copy(alpha = 0.48f))
+            ) {
+                Text(
+                    text = profile.formattedServerNumber(),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+
+            Text(text = flagEmoji, fontSize = 16.sp)
+
+            Text(
+                text = profile.name,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+                border = BorderStroke(1.dp, uiStyle.cardBorderColor)
+            ) {
+                Text(
+                    text = categoryLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = healthColor.copy(alpha = 0.15f),
+                border = BorderStroke(1.dp, healthColor.copy(alpha = 0.45f))
+            ) {
+                Text(
+                    text = healthLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = uiStyle.terminalFontFamily,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = healthColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // 3 compact audit columns: Creado / Modificado / Ediciones
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.42f))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AuditColumn(
+                label = "Creado",
+                value = ServerAuditFormatters.formatTimestamp(profile.createdAtMillis),
+                modifier = Modifier.weight(1f)
+            )
+            AuditColumn(
+                label = "Modificado",
+                value = ServerAuditFormatters.formatModifiedOrUnchanged(
+                    createdAtMillis = profile.createdAtMillis,
+                    updatedAtMillis = profile.updatedAtMillis,
+                    editCount = profile.editCount
+                ),
+                modifier = Modifier.weight(1f)
+            )
+            AuditColumn(
+                label = "Ediciones",
+                value = ServerAuditFormatters.formatEditCount(profile.editCount),
+                modifier = Modifier.weight(0.78f)
+            )
+        }
+
+        if (expInfo != null) {
+            val expColor = when {
+                expInfo.isExpired -> SpaceCoral
+                expInfo.isUrgent -> SpaceAmber
+                else -> SpaceEmerald
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Vigencia SSH",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = expColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, expColor.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = expInfo.label,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = expColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuditColumn(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    val uiStyle = LocalAioUiStyle.current
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontFamily = uiStyle.terminalFontFamily,
+                fontWeight = FontWeight.Medium
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+

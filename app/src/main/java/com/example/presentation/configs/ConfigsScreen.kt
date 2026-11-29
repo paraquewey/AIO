@@ -259,6 +259,7 @@ fun ConfigsScreen(
                 }
             } else {
                 LazyColumn(
+                    modifier = Modifier.testTag("configs_lazy_column"),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {

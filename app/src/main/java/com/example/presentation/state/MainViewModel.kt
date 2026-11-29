@@ -31,6 +31,7 @@ import com.example.domain.models.LogEntry
 import com.example.domain.models.PortProbeEntry
 import com.example.domain.models.PortScannerState
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.SpeedSample
 import com.example.domain.models.SpeedTestState
 import com.example.domain.models.SshHostKeyChallenge
@@ -50,6 +51,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -61,14 +64,18 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.math.abs
@@ -175,6 +182,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _keystoreHardwareAvailable.value = app.cryptoManager.isKeystoreHardwareAvailable()
             _cloudAdminConfig.value = cloudAdminStore.load()
+            profileRepo.backfillMissingServerNumbers()
         }
         viewModelScope.launch {
             settings.collect { current ->
@@ -290,16 +298,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun publishCatalogToGitHub(announcement: String, appUpdate: CatalogAppUpdate) {
+    fun publishCatalogToGitHub(
+        announcement: String,
+        appUpdate: CatalogAppUpdate,
+        onlyWorkingServers: Boolean = false
+    ) {
         if (_isPublishingCatalog.value) return
         viewModelScope.launch {
             _isPublishingCatalog.value = true
             try {
-                val serversWithSecrets = withContext(Dispatchers.IO) {
+                val allServers = withContext(Dispatchers.IO) {
                     profileRepo.getAllProfiles().map { p -> p to profileRepo.getSecrets(p.id) }
                 }
+                val filteredServers = if (onlyWorkingServers) {
+                    allServers.filter { it.first.effectiveHealthStatus() == ServerHealthStatus.WORKING }
+                } else {
+                    allServers
+                }
+                if (onlyWorkingServers && allServers.isNotEmpty() && filteredServers.isEmpty()) {
+                    _userMessage.value = "No hay servidores en estado 'Sirve' para publicar. Ejecuta 'Probar Todos' primero."
+                    return@launch
+                }
                 val result = gitHubPublisher.publishCatalog(
-                    servers = serversWithSecrets,
+                    servers = filteredServers,
                     request = PublishCatalogRequest(
                         announcement = announcement,
                         appUpdate = appUpdate
@@ -313,7 +334,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             lastCatalogAnnouncement = announcement.trim()
                         )
                     }
-                    _userMessage.value = "Catálogo v${pub.catalogVersion} publicado en GitHub"
+                    _userMessage.value = "Catálogo v${pub.catalogVersion} publicado (${pub.serverCount} servidores)"
                 }.onFailure { err ->
                     _userMessage.value = err.message ?: "Error al publicar el catálogo en GitHub."
                 }
@@ -326,11 +347,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun buildOfflineCatalogJson(
         announcement: String,
         appUpdate: CatalogAppUpdate,
+        onlyWorkingServers: Boolean = false,
         onReady: (Int, String) -> Unit
     ) {
         viewModelScope.launch {
             val (version, jsonText) = withContext(Dispatchers.IO) {
-                val servers = profileRepo.getAllProfiles().map { p -> p to profileRepo.getSecrets(p.id) }
+                val all = profileRepo.getAllProfiles().map { p -> p to profileRepo.getSecrets(p.id) }
+                val servers = if (onlyWorkingServers) {
+                    all.filter { it.first.effectiveHealthStatus() == ServerHealthStatus.WORKING }
+                } else {
+                    all
+                }
                 gitHubPublisher.buildOfflineCatalogJson(
                     servers = servers,
                     request = PublishCatalogRequest(announcement = announcement, appUpdate = appUpdate)
@@ -871,36 +898,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else -> "Inestable"
     }
 
-    fun measureAllServersLatency(autoSelectFastest: Boolean = false) {
+    fun selectBestWorkingServer() {
+        if (_isMeasuringLatency.value) return
+        viewModelScope.launch {
+            val all = withContext(Dispatchers.IO) { profileRepo.getAllProfiles() }
+            if (all.isEmpty()) {
+                _userMessage.value = "No hay servidores disponibles para seleccionar."
+                return@launch
+            }
+            val now = System.currentTimeMillis()
+            val bestWorking = all
+                .filter {
+                    it.protocol.isBuiltInEngine &&
+                        it.effectiveHealthStatus(now) == ServerHealthStatus.WORKING &&
+                        it.lastLatencyMs != null
+                }
+                .minByOrNull { it.lastLatencyMs ?: Long.MAX_VALUE }
+
+            if (bestWorking != null) {
+                settingsRepo.selectProfile(bestWorking.id)
+                _userMessage.value =
+                    "Mejor servidor: ${bestWorking.formattedServerNumber()} ${bestWorking.name} (${bestWorking.lastLatencyMs} ms)."
+            } else {
+                probeServersHealth(targetProfileIds = null, autoSelectBest = true)
+            }
+        }
+    }
+
+    fun probeServersHealth(
+        targetProfileIds: List<String>? = null,
+        autoSelectBest: Boolean = false
+    ) {
         if (_isMeasuringLatency.value) return
         viewModelScope.launch {
             _isMeasuringLatency.value = true
             try {
-                val list = profileRepo.getAllProfiles()
-                if (list.isEmpty()) {
-                    _userMessage.value = "No hay servidores configurados para medir."
+                val all = profileRepo.getAllProfiles()
+                val targets = if (targetProfileIds == null) {
+                    all
+                } else {
+                    val idSet = targetProfileIds.toSet()
+                    all.filter { it.id in idSet }
+                }
+                if (targets.isEmpty()) {
+                    _userMessage.value = "No hay servidores visibles para probar."
                     return@launch
                 }
-                val measured = withContext(Dispatchers.IO) {
-                    list.map { profile ->
+
+                val semaphore = Semaphore(4)
+                val now = System.currentTimeMillis()
+                val outcomes = withContext(Dispatchers.IO) {
+                    targets.map { profile ->
                         async {
-                            val latency = probeTcpHandshakeMs(profile)
-                            profileRepo.updateLatency(profile.id, latency)
-                            profile to latency
+                            semaphore.withPermit {
+                                val probe = probeSingleServerHealth(profile, now)
+                                profileRepo.updateHealth(
+                                    profileId = profile.id,
+                                    status = probe.status,
+                                    latencyMs = probe.latencyMs,
+                                    failureReason = probe.reason
+                                )
+                                profile to probe
+                            }
                         }
                     }.awaitAll()
                 }
-                val reachable = measured.filter { it.second != null && it.first.protocol.isBuiltInEngine }
-                if (autoSelectFastest) {
-                    val fastest = reachable.minByOrNull { it.second ?: Long.MAX_VALUE }
-                    if (fastest != null) {
-                        settingsRepo.selectProfile(fastest.first.id)
-                        _userMessage.value = "Seleccionado '${fastest.first.name}' (${fastest.second} ms)."
+
+                val workingList = outcomes.filter { it.second.status == ServerHealthStatus.WORKING }
+                val failedCount = outcomes.size - workingList.size
+
+                if (autoSelectBest) {
+                    val best = workingList
+                        .filter { it.first.protocol.isBuiltInEngine && it.second.latencyMs != null }
+                        .minByOrNull { it.second.latencyMs ?: Long.MAX_VALUE }
+                    if (best != null) {
+                        settingsRepo.selectProfile(best.first.id)
+                        _userMessage.value =
+                            "Mejor servidor: ${best.first.formattedServerNumber()} ${best.first.name} (${best.second.latencyMs} ms)."
                     } else {
-                        _userMessage.value = "Ningún servidor integrado respondió al sondeo TCP."
+                        _userMessage.value = "Ningún servidor respondió en estado 'Sirve'."
                     }
                 } else {
-                    _userMessage.value = "Latencia medida en ${reachable.size}/${list.size} servidores."
+                    _userMessage.value =
+                        "Prueba completada: ${workingList.size} sirven · $failedCount no sirven."
                 }
             } finally {
                 _isMeasuringLatency.value = false
@@ -908,10 +988,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun probeTcpHandshakeMs(profile: TunnelProfile): Long? {
+    private data class HealthProbeOutcome(
+        val status: ServerHealthStatus,
+        val latencyMs: Long?,
+        val reason: String?
+    )
+
+    private fun probeSingleServerHealth(profile: TunnelProfile, nowMillis: Long): HealthProbeOutcome {
+        if (profile.isExpired(nowMillis)) {
+            return HealthProbeOutcome(ServerHealthStatus.FAILED, null, "Vencido")
+        }
         return runCatching {
             val start = System.currentTimeMillis()
             Socket().use { socket ->
+                socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(profile.host, profile.port), 4_000)
                 if (profile.protocol == TunnelProtocol.HTTPS_PROXY || profile.tlsEnabled) {
                     val sni = profile.tlsServerName.ifBlank { profile.host }
@@ -926,9 +1016,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ssl.close()
                 }
             }
-            (System.currentTimeMillis() - start).coerceAtLeast(1L)
-        }.getOrNull()
+            val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+            HealthProbeOutcome(ServerHealthStatus.WORKING, latency, null)
+        }.getOrElse { err ->
+            val reason = when (err) {
+                is SocketTimeoutException -> "Timeout"
+                is UnknownHostException -> "DNS fallido"
+                is ConnectException -> "Rechazado"
+                is SSLException, is SecurityException -> "Error TLS"
+                else -> "Error red"
+            }
+            HealthProbeOutcome(ServerHealthStatus.FAILED, null, reason)
+        }
     }
+
+    private fun probeTcpHandshakeMs(profile: TunnelProfile): Long? = runCatching {
+        val start = System.currentTimeMillis()
+        Socket().use { socket ->
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(profile.host, profile.port), 4_000)
+            if (profile.protocol == TunnelProtocol.HTTPS_PROXY || profile.tlsEnabled) {
+                val sni = profile.tlsServerName.ifBlank { profile.host }
+                val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                    .createSocket(socket, sni, profile.port, true) as SSLSocket
+                ssl.soTimeout = 4_000
+                ssl.startHandshake()
+                if (profile.verifyTlsCertificate) {
+                    val ok = HttpsURLConnection.getDefaultHostnameVerifier().verify(sni, ssl.session)
+                    if (!ok) throw SecurityException("Hostname TLS inválido")
+                }
+                ssl.close()
+            }
+        }
+        (System.currentTimeMillis() - start).coerceAtLeast(1L)
+    }.getOrNull()
 
     fun runFullDiagnostics(activeProfile: TunnelProfile?) {
         viewModelScope.launch {

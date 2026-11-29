@@ -3,6 +3,7 @@ package com.example.data.database
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.example.domain.models.DnsMode
+import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.SplitTunnelMode
 import com.example.domain.models.SshAuthMethod
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.Json
 @Entity(tableName = "tunnel_profiles")
 data class TunnelProfileEntity(
     @PrimaryKey val id: String,
+    val serverNumber: Int = 0,
     val name: String,
     val protocolName: String,
     val host: String,
@@ -52,6 +54,10 @@ data class TunnelProfileEntity(
     val lastLatencyMs: Long?,
     val createdAtMillis: Long,
     val updatedAtMillis: Long,
+    val editCount: Int = 0,
+    val expiresAtMillis: Long? = null,
+    val healthStatusName: String = ServerHealthStatus.UNTESTED.name,
+    val healthFailureReason: String? = null,
     val rawNativeConfigJson: String?
 )
 
@@ -59,6 +65,7 @@ private val dbJson = Json { ignoreUnknownKeys = true }
 
 fun TunnelProfileEntity.toDomain(): TunnelProfile = TunnelProfile(
     id = id,
+    serverNumber = serverNumber,
     name = name,
     protocol = runCatching { TunnelProtocol.valueOf(protocolName) }.getOrDefault(TunnelProtocol.HTTPS_PROXY),
     host = host,
@@ -103,11 +110,16 @@ fun TunnelProfileEntity.toDomain(): TunnelProfile = TunnelProfile(
     lastLatencyMs = lastLatencyMs,
     createdAtMillis = createdAtMillis,
     updatedAtMillis = updatedAtMillis,
+    editCount = editCount,
+    expiresAtMillis = expiresAtMillis,
+    healthStatus = runCatching { ServerHealthStatus.valueOf(healthStatusName) }.getOrDefault(ServerHealthStatus.UNTESTED),
+    healthFailureReason = healthFailureReason,
     rawNativeConfigJson = rawNativeConfigJson
 )
 
 fun TunnelProfile.toEntity(): TunnelProfileEntity = TunnelProfileEntity(
     id = id,
+    serverNumber = serverNumber,
     name = name,
     protocolName = protocol.name,
     host = host,
@@ -145,5 +157,9 @@ fun TunnelProfile.toEntity(): TunnelProfileEntity = TunnelProfileEntity(
     lastLatencyMs = lastLatencyMs,
     createdAtMillis = createdAtMillis,
     updatedAtMillis = updatedAtMillis,
+    editCount = editCount,
+    expiresAtMillis = expiresAtMillis,
+    healthStatusName = healthStatus.name,
+    healthFailureReason = healthFailureReason,
     rawNativeConfigJson = rawNativeConfigJson
 )

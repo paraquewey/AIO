@@ -27,6 +27,7 @@ import com.example.domain.models.EngineFamily
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.NetworkPreset
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.SshAuthMethod
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
@@ -724,6 +725,129 @@ class SpaceGlassV2NetworkTest {
             serverThread.join(1_000L)
             db.close()
         }
+    }
+
+    @Test
+    fun `immutable server numbering never reuses deleted numbers and preserves audit metadata on edit`() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, AioDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val testKey = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val crypto = KeystoreCryptoManager(context, object : SecretKeyProvider {
+            override fun getOrCreateSecretKey() = testKey
+        })
+        val settingsRepo = SettingsRepository(SettingsDataStore(context))
+        settingsRepo.update { it.copy(lastAssignedServerNumber = 0) }
+        val repo = ProfileRepository(db.tunnelProfileDao(), crypto, settingsRepo)
+
+        val ids = mutableListOf<String>()
+        val baseTime = 1_700_000_000_000L
+        for (i in 1..5) {
+            val p = TunnelProfile(
+                id = "srv-$i",
+                name = "Nodo $i",
+                protocol = TunnelProtocol.SSH,
+                host = "n$i.example.com",
+                port = 22,
+                createdAtMillis = baseTime + i * 1_000L,
+                updatedAtMillis = baseTime + i * 1_000L
+            )
+            ids += p.id
+            repo.saveProfile(p, ProfileSecrets(password = "pw-$i"))
+        }
+
+        val initialNumbers = repo.getAllProfiles().associate { it.id to it.serverNumber }
+        assertEquals(mapOf("srv-1" to 1, "srv-2" to 2, "srv-3" to 3, "srv-4" to 4, "srv-5" to 5), initialNumbers)
+        assertEquals(5, settingsRepo.settings.first().lastAssignedServerNumber)
+
+        // Delete #2 and #4 -> remaining keep #1, #3, #5 untouched
+        repo.deleteProfile("srv-2")
+        repo.deleteProfile("srv-4")
+        val afterDelete = repo.getAllProfiles().associate { it.id to it.serverNumber }
+        assertEquals(mapOf("srv-1" to 1, "srv-3" to 3, "srv-5" to 5), afterDelete)
+        assertEquals(5, settingsRepo.settings.first().lastAssignedServerNumber)
+
+        // New profile must receive #6, never reusing #2 or #4
+        val srv6 = TunnelProfile(
+            id = "srv-6",
+            name = "Nodo 6",
+            protocol = TunnelProtocol.SSH,
+            host = "n6.example.com",
+            port = 22,
+            createdAtMillis = baseTime + 10_000L,
+            updatedAtMillis = baseTime + 10_000L
+        )
+        repo.saveProfile(srv6, ProfileSecrets(password = "pw-6"))
+        assertEquals(6, repo.getProfile("srv-6")?.serverNumber)
+        assertEquals(6, settingsRepo.settings.first().lastAssignedServerNumber)
+
+        // Editing srv-3 preserves #3 and original createdAtMillis while updating editCount
+        val existing3 = repo.getProfile("srv-3")!!
+        repo.saveProfile(
+            existing3.copy(
+                name = "Nodo 3 Editado",
+                updatedAtMillis = baseTime + 99_000L,
+                editCount = existing3.editCount + 1
+            ),
+            null
+        )
+        val edited3 = repo.getProfile("srv-3")!!
+        assertEquals(3, edited3.serverNumber)
+        assertEquals(existing3.createdAtMillis, edited3.createdAtMillis)
+        assertEquals(baseTime + 99_000L, edited3.updatedAtMillis)
+        assertEquals(1, edited3.editCount)
+
+        db.close()
+    }
+
+    @Test
+    fun `catalog crypto engine preserves serverNumber, audit timestamps, editCount, and expiration health`() {
+        val now = 1_800_000_000_000L
+        val workingProfile = TunnelProfile(
+            id = "srv-18",
+            serverNumber = 18,
+            name = "Gaming 18",
+            protocol = TunnelProtocol.SSH,
+            host = "gaming.example.com",
+            port = 443,
+            category = "Gaming",
+            createdAtMillis = now - 3600_000L,
+            updatedAtMillis = now - 600_000L,
+            editCount = 4,
+            expiresAtMillis = now + 7 * 86_400_000L,
+            healthStatus = ServerHealthStatus.WORKING,
+            lastLatencyMs = 84L
+        )
+        val expiredProfile = TunnelProfile(
+            id = "srv-19",
+            serverNumber = 19,
+            name = "Expired 19",
+            protocol = TunnelProtocol.SSH,
+            host = "expired.example.com",
+            port = 443,
+            expiresAtMillis = now - 10_000L,
+            healthStatus = ServerHealthStatus.WORKING,
+            lastLatencyMs = 55L
+        )
+
+        assertEquals(ServerHealthStatus.FAILED, expiredProfile.effectiveHealthStatus(now))
+        assertEquals("Vencido", expiredProfile.effectiveHealthReason(now))
+        assertEquals("#18", workingProfile.formattedServerNumber())
+
+        val encrypted = CatalogCryptoEngine.encryptServers(
+            listOf(workingProfile to ProfileSecrets(password = "secret-18"))
+        )
+        val decrypted = CatalogCryptoEngine.decryptServers(encrypted).getOrThrow()
+        assertEquals(1, decrypted.size)
+        val restored = decrypted.first().profile
+        assertEquals(18, restored.serverNumber)
+        assertEquals(now - 3600_000L, restored.createdAtMillis)
+        assertEquals(now - 600_000L, restored.updatedAtMillis)
+        assertEquals(4, restored.editCount)
+        assertEquals(now + 7 * 86_400_000L, restored.expiresAtMillis)
+        assertEquals(ServerHealthStatus.WORKING, restored.healthStatus)
+        assertEquals(84L, restored.lastLatencyMs)
     }
 
     private data class StubHttpRequest(

@@ -2,6 +2,7 @@ package com.example.data.preferences
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -9,7 +10,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.core.config.AppBuildMode
 import com.example.domain.models.AppLanguage
 import com.example.domain.models.AppSettings
@@ -19,10 +20,22 @@ import com.example.domain.models.NetworkPreset
 import com.example.domain.models.TextureScaleMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.util.WeakHashMap
 
-private val Context.aioSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "aio_tunnel_settings"
-)
+private object AioSettingsStoreRegistry {
+    private val stores = WeakHashMap<Context, DataStore<Preferences>>()
+
+    fun get(context: Context): DataStore<Preferences> {
+        val appCtx = context.applicationContext ?: context
+        return synchronized(this) {
+            stores.getOrPut(appCtx) {
+                PreferenceDataStoreFactory.create(
+                    produceFile = { appCtx.preferencesDataStoreFile("aio_tunnel_settings") }
+                )
+            }
+        }
+    }
+}
 
 class SettingsDataStore(private val context: Context) {
     private object Keys {
@@ -95,6 +108,7 @@ class SettingsDataStore(private val context: Context) {
         val SMART_DNS_CACHE_ENABLED = booleanPreferencesKey("smart_dns_cache_enabled")
 
         // Remote Catalog Sync & Auto-Update
+        val LAST_ASSIGNED_SERVER_NUMBER = intPreferencesKey("last_assigned_server_number")
         val CATALOG_SYNC_URL = stringPreferencesKey("catalog_sync_url")
         val CATALOG_ETAG = stringPreferencesKey("catalog_etag")
         val LAST_CATALOG_SYNC_MILLIS = longPreferencesKey("last_catalog_sync_millis")
@@ -173,6 +187,7 @@ class SettingsDataStore(private val context: Context) {
         strictKillSwitch = prefs[Keys.STRICT_KILL_SWITCH] ?: false,
         tunQueueCapacity = (prefs[Keys.TUN_QUEUE_CAPACITY] ?: 64).coerceIn(32, 256),
         smartDnsCacheEnabled = prefs[Keys.SMART_DNS_CACHE_ENABLED] ?: true,
+        lastAssignedServerNumber = (prefs[Keys.LAST_ASSIGNED_SERVER_NUMBER] ?: 0).coerceAtLeast(0),
         catalogSyncUrl = prefs[Keys.CATALOG_SYNC_URL]?.takeIf { it.isNotBlank() } ?: AppBuildMode.DEFAULT_RAW_CATALOG_URL,
         catalogEtag = prefs[Keys.CATALOG_ETAG]?.takeIf { it.isNotBlank() },
         lastCatalogSyncMillis = prefs[Keys.LAST_CATALOG_SYNC_MILLIS] ?: 0L,
@@ -181,19 +196,22 @@ class SettingsDataStore(private val context: Context) {
         dismissedUpdateVersionCode = prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
     )
 
-    val settingsFlow: Flow<AppSettings> = context.aioSettingsDataStore.data.map { prefs ->
+    private val dataStore: DataStore<Preferences>
+        get() = AioSettingsStoreRegistry.get(context)
+
+    val settingsFlow: Flow<AppSettings> = dataStore.data.map { prefs ->
         decodeSettings(prefs)
     }
 
     suspend fun updateSelectedProfileId(id: String?) {
-        context.aioSettingsDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             if (id == null) prefs.remove(Keys.SELECTED_PROFILE_ID)
             else prefs[Keys.SELECTED_PROFILE_ID] = id
         }
     }
 
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        context.aioSettingsDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             val current = decodeSettings(prefs)
             val rawUpdated = transform(current)
             val updated = rawUpdated.copy(
@@ -281,6 +299,7 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.TUN_QUEUE_CAPACITY] = updated.tunQueueCapacity
             prefs[Keys.SMART_DNS_CACHE_ENABLED] = updated.smartDnsCacheEnabled
 
+            prefs[Keys.LAST_ASSIGNED_SERVER_NUMBER] = updated.lastAssignedServerNumber.coerceAtLeast(0)
             prefs[Keys.CATALOG_SYNC_URL] = updated.catalogSyncUrl.ifBlank { AppBuildMode.DEFAULT_RAW_CATALOG_URL }
             setOptionalPath(prefs, Keys.CATALOG_ETAG, updated.catalogEtag)
             prefs[Keys.LAST_CATALOG_SYNC_MILLIS] = updated.lastCatalogSyncMillis

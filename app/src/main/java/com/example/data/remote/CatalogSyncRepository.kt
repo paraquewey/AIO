@@ -108,9 +108,20 @@ class CatalogSyncRepository(
                 for (entry in decryptedServers) {
                     val existing = existingMap[entry.profile.id]
                     val mergedTags = (entry.profile.tags + CLOUD_CATALOG_TAG).distinct()
+                    val sameRevision = existing != null && existing.updatedAtMillis == entry.profile.updatedAtMillis
                     val profileToSave = entry.profile.copy(
                         isFavorite = existing?.isFavorite ?: entry.profile.isFavorite,
-                        lastLatencyMs = existing?.lastLatencyMs,
+                        lastLatencyMs = if (sameRevision) existing?.lastLatencyMs ?: entry.profile.lastLatencyMs else entry.profile.lastLatencyMs,
+                        healthStatus = if (sameRevision && existing != null && existing.healthStatus != com.example.domain.models.ServerHealthStatus.UNTESTED) {
+                            existing.healthStatus
+                        } else {
+                            entry.profile.healthStatus
+                        },
+                        healthFailureReason = if (sameRevision && existing != null && existing.healthStatus != com.example.domain.models.ServerHealthStatus.UNTESTED) {
+                            existing.healthFailureReason
+                        } else {
+                            entry.profile.healthFailureReason
+                        },
                         tags = mergedTags
                     )
                     profileRepository.saveProfile(
@@ -122,20 +133,25 @@ class CatalogSyncRepository(
                 }
 
                 // In Client mode, prune stale cloud-catalog servers removed remotely
+                val prunedIds = HashSet<String>()
                 if (!AppBuildMode.isAdminMode) {
                     for (local in localProfiles) {
                         if (CLOUD_CATALOG_TAG in local.tags && local.id !in syncedIds) {
                             profileRepository.deleteProfile(local.id)
+                            prunedIds.add(local.id)
                         }
                     }
                 }
 
-                val selectedStillExists = settings.selectedProfileId != null &&
-                    (settings.selectedProfileId in syncedIds || existingMap.containsKey(settings.selectedProfileId))
-
                 settingsRepository.update { current ->
+                    val currentSelectedValid = current.selectedProfileId != null &&
+                        current.selectedProfileId !in prunedIds
                     current.copy(
-                        selectedProfileId = if (selectedStillExists) current.selectedProfileId else firstSyncedId ?: current.selectedProfileId,
+                        selectedProfileId = if (currentSelectedValid) {
+                            current.selectedProfileId
+                        } else {
+                            firstSyncedId ?: current.selectedProfileId
+                        },
                         catalogEtag = newEtag ?: current.catalogEtag,
                         lastCatalogSyncMillis = now,
                         lastCatalogVersion = doc.catalogVersion,

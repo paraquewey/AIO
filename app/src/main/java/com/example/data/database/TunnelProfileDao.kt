@@ -26,6 +26,16 @@ interface TunnelProfileDao {
     @Query("UPDATE tunnel_profiles SET lastLatencyMs = :latencyMs WHERE id = :id")
     suspend fun updateLatency(id: String, latencyMs: Long?)
 
+    @Query(
+        "UPDATE tunnel_profiles SET healthStatusName = :healthStatusName, lastLatencyMs = :latencyMs, healthFailureReason = :healthFailureReason WHERE id = :id"
+    )
+    suspend fun updateHealth(
+        id: String,
+        healthStatusName: String,
+        latencyMs: Long?,
+        healthFailureReason: String?
+    )
+
     @Query("UPDATE tunnel_profiles SET isFavorite = :favorite WHERE id = :id")
     suspend fun setFavorite(id: String, favorite: Boolean)
 }

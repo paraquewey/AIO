@@ -3,6 +3,7 @@ package com.example.data.import_export
 import android.util.Base64
 import com.example.domain.models.DnsMode
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.SplitTunnelMode
 import com.example.domain.models.SshAuthMethod
 import com.example.domain.models.TransportType
@@ -178,11 +179,17 @@ object ConfigParserAndExporter {
                             jumpPrivateKeyPem = it.jumpPrivateKeyPem
                         )
                     } ?: ProfileSecrets()
+                    val now = System.currentTimeMillis()
                     ImportedProfileEntry(
                         profile = item.profile.copy(
                             id = freshId,
-                            createdAtMillis = System.currentTimeMillis(),
-                            updatedAtMillis = System.currentTimeMillis()
+                            serverNumber = 0,
+                            createdAtMillis = now,
+                            updatedAtMillis = now,
+                            editCount = 0,
+                            healthStatus = ServerHealthStatus.UNTESTED,
+                            healthFailureReason = null,
+                            lastLatencyMs = null
                         ),
                         secrets = sec
                     )
@@ -206,11 +213,17 @@ object ConfigParserAndExporter {
         // Check single TunnelProfile JSON
         runCatching {
             val single = json.decodeFromString<TunnelProfile>(rawJson)
+            val now = System.currentTimeMillis()
             val entry = ImportedProfileEntry(
                 profile = single.copy(
                     id = UUID.randomUUID().toString(),
-                    createdAtMillis = System.currentTimeMillis(),
-                    updatedAtMillis = System.currentTimeMillis()
+                    serverNumber = 0,
+                    createdAtMillis = now,
+                    updatedAtMillis = now,
+                    editCount = 0,
+                    healthStatus = ServerHealthStatus.UNTESTED,
+                    healthFailureReason = null,
+                    lastLatencyMs = null
                 ),
                 secrets = ProfileSecrets()
             )

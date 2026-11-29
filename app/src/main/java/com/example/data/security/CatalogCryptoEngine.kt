@@ -148,13 +148,16 @@ object CatalogCryptoEngine {
         masterKey: String = DEFAULT_MASTER_KEY
     ): String {
         val sanitizedEntries = servers.map { (profile, secrets) ->
+            val effectiveHealth = profile.effectiveHealthStatus()
+            val effectiveReason = profile.effectiveHealthReason()
             val cleanProfile = profile.copy(
                 passwordSecretId = null,
                 privateKeySecretId = null,
                 passphraseSecretId = null,
                 jumpPasswordSecretId = null,
                 jumpPrivateKeySecretId = null,
-                lastLatencyMs = null
+                healthStatus = effectiveHealth,
+                healthFailureReason = effectiveReason
             )
             CatalogServerEntry(
                 profile = cleanProfile,

@@ -416,8 +416,10 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                             navigateTopLevel(AioRoute.Home)
                                         },
                                         onToggleFavorite = { viewModel.toggleFavorite(it) },
-                                        onMeasureAllLatency = { viewModel.measureAllServersLatency(autoSelectFastest = false) },
-                                        onAutoSelectFastest = { viewModel.measureAllServersLatency(autoSelectFastest = true) },
+                                        onProbeAllVisible = { visibleIds ->
+                                            viewModel.probeServersHealth(targetProfileIds = visibleIds, autoSelectBest = false)
+                                        },
+                                        onSelectBestServer = { viewModel.selectBestWorkingServer() },
                                         onAddProfile = { navController.navigate(AioRoute.ProfileEditor(null)) },
                                         isAdminMode = isAdminMode,
                                         cloudAdminConfig = cloudAdminConfig,
@@ -426,11 +428,11 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         isSyncingCatalog = isSyncingCatalog,
                                         isPublishingCatalog = isPublishingCatalog,
                                         onSaveCloudConfig = { viewModel.saveCloudAdminConfig(it) },
-                                        onPublishCatalog = { announcement, update ->
-                                            viewModel.publishCatalogToGitHub(announcement, update)
+                                        onPublishCatalog = { announcement, update, onlyWorking ->
+                                            viewModel.publishCatalogToGitHub(announcement, update, onlyWorking)
                                         },
-                                        onBuildOfflineCatalogJson = { announcement, update, onReady ->
-                                            viewModel.buildOfflineCatalogJson(announcement, update, onReady)
+                                        onBuildOfflineCatalogJson = { announcement, update, onlyWorking, onReady ->
+                                            viewModel.buildOfflineCatalogJson(announcement, update, onlyWorking, onReady)
                                         },
                                         onSyncCatalog = { viewModel.syncRemoteCatalog(forceNetworkCheck = true) },
                                         onNotify = { viewModel.postMessage(it) }

@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [TunnelProfileEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AioDatabase : RoomDatabase() {
@@ -110,16 +110,49 @@ abstract class AioDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN serverNumber INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN editCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN expiresAtMillis INTEGER")
+                db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN healthStatusName TEXT NOT NULL DEFAULT 'UNTESTED'")
+                db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN healthFailureReason TEXT")
+            }
+        }
+
         @Volatile
         private var instance: AioDatabase? = null
 
-        fun getInstance(context: Context): AioDatabase =
-            instance ?: synchronized(this) {
-                instance ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    AioDatabase::class.java,
-                    "aio_tunnel_vpn.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { instance = it }
+        @Volatile
+        private var instanceAppContext: java.lang.ref.WeakReference<Context>? = null
+
+        fun getInstance(context: Context): AioDatabase {
+            val appCtx = context.applicationContext
+            val existing = instance
+            if (existing != null && instanceAppContext?.get() === appCtx) {
+                return existing
             }
+            return synchronized(this) {
+                val rechecked = instance
+                if (rechecked != null && instanceAppContext?.get() === appCtx) {
+                    rechecked
+                } else {
+                    Room.databaseBuilder(
+                        appCtx,
+                        AioDatabase::class.java,
+                        "aio_tunnel_vpn.db"
+                    ).addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6
+                    ).build().also {
+                        instance = it
+                        instanceAppContext = java.lang.ref.WeakReference(appCtx)
+                    }
+                }
+            }
+        }
     }
 }

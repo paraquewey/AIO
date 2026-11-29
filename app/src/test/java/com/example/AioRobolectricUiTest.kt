@@ -4,6 +4,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -11,6 +12,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
@@ -79,7 +82,15 @@ class AioRobolectricUiTest {
         composeRule.onNodeWithTag("servers_publish_catalog_button").assertIsDisplayed()
         composeRule.onNodeWithTag("servers_sync_catalog_button").assertIsDisplayed()
         composeRule.onNodeWithTag("servers_export_local_json_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("servers_measure_latency_button").assertExists()
+        composeRule.onNodeWithTag("servers_filter_all").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_filter_working").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_filter_failed").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_filter_favorites").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_sort_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("servers_test_all_button").performScrollTo().assertExists()
+        composeRule.onNodeWithTag("servers_best_server_button").performScrollTo().assertExists()
+        assertTrue(composeRule.onAllNodesWithText("Integrados").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Núcleo nativo").fetchSemanticsNodes().isEmpty())
 
         // Open GitHub Cloud Config dialog & cancel
         composeRule.onNodeWithTag("servers_cloud_settings_button").performClick()
@@ -91,10 +102,12 @@ class AioRobolectricUiTest {
         composeRule.waitForIdle()
 
         // Open One-Tap Publish Catalog dialog & cancel
+        composeRule.onNodeWithTag("servers_lazy_column").performScrollToIndex(0)
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("servers_publish_catalog_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("publish_announcement_input").assertIsDisplayed()
-        composeRule.onNodeWithTag("publish_version_code_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("publish_announcement_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("publish_version_code_input").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("publish_confirm_button").assertIsDisplayed()
         composeRule.onNodeWithTag("publish_cancel_button").performClick()
         composeRule.waitForIdle()
@@ -438,11 +451,13 @@ class AioRobolectricUiTest {
         composeRule.waitForIdle()
 
         composeRule.waitUntil(timeoutMillis = 5_000L) {
-            composeRule.onAllNodesWithTag("configs_create_button").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag("configs_lazy_column").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.waitUntil(timeoutMillis = 5_000L) {
-            composeRule.onAllNodesWithText("Test Proxy").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("Test Proxy").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithText("Perfil 'Test Proxy' guardado.").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithTag("configs_lazy_column").performScrollToNode(hasText("Test Proxy"))
         composeRule.onNodeWithText("Test Proxy").assertIsDisplayed()
     }
 
@@ -481,7 +496,53 @@ class AioRobolectricUiTest {
     }
 
     @Test
-    fun `room migration 1 to 5 preserves profiles and adds server message columns`() {
+    fun `creating profile with expiry updates dashboard audit card and servers catalog`() {
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("nav_configs").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("configs_create_button").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("editor_name_input").performTextInput("MX Premium")
+        composeRule.onNodeWithTag("editor_host_input").performTextInput("mx.example.org")
+        composeRule.onNodeWithTag("editor_expiry_days_input").performScrollTo().performTextInput("7")
+        composeRule.onNodeWithTag("editor_save_button").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag("configs_lazy_column").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithText("MX Premium").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithText("Perfil 'MX Premium' guardado.").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("configs_lazy_column").performScrollToNode(hasText("MX Premium"))
+        composeRule.onNodeWithText("MX Premium").assertIsDisplayed()
+
+        // Verify Dashboard audit card for selected newly-created profile
+        composeRule.onNodeWithTag("nav_home").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("dashboard_server_audit_card").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("#", substring = true).fetchSemanticsNodes().let { assertTrue(it.isNotEmpty()) }
+        composeRule.onAllNodesWithText("MX Premium", substring = true).fetchSemanticsNodes().let { assertTrue(it.isNotEmpty()) }
+        composeRule.onAllNodesWithText("Sin cambios").fetchSemanticsNodes().let { assertTrue(it.isNotEmpty()) }
+        composeRule.onAllNodesWithText("0 veces").fetchSemanticsNodes().let { assertTrue(it.isNotEmpty()) }
+        composeRule.onAllNodesWithText("Vence en 7 días", substring = true).fetchSemanticsNodes()
+            .let { assertTrue(it.isNotEmpty()) }
+
+        // Verify Servers tab displays #XX, health state, and expiry badge
+        composeRule.onNodeWithTag("nav_servers").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("servers_lazy_column").performScrollToNode(hasText("MX Premium"))
+        composeRule.onNodeWithText("MX Premium").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Sin probar").fetchSemanticsNodes().let { assertTrue(it.isNotEmpty()) }
+        composeRule.onAllNodesWithText("Vence en 7 días", substring = true).fetchSemanticsNodes()
+            .let { assertTrue(it.isNotEmpty()) }
+    }
+
+    @Test
+    fun `room migration 1 to 6 preserves profiles and adds audit and health columns`() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val dbName = "migration_test_${System.nanoTime()}.db"
         val factory = FrameworkSQLiteOpenHelperFactory()
@@ -551,8 +612,9 @@ class AioRobolectricUiTest {
             AioDatabase.MIGRATION_2_3.migrate(v1Db)
             AioDatabase.MIGRATION_3_4.migrate(v1Db)
             AioDatabase.MIGRATION_4_5.migrate(v1Db)
+            AioDatabase.MIGRATION_5_6.migrate(v1Db)
             v1Db.query(
-                "SELECT dnsServer, dnsServerSecondary, rawHttpPayload, udpgwPort, serverMessageModeName, customServerMessageHtml FROM tunnel_profiles WHERE id = 'legacy-1'"
+                "SELECT dnsServer, dnsServerSecondary, rawHttpPayload, udpgwPort, serverMessageModeName, customServerMessageHtml, serverNumber, editCount, expiresAtMillis, healthStatusName, healthFailureReason FROM tunnel_profiles WHERE id = 'legacy-1'"
             ).use { cursor ->
                 assertEquals(true, cursor.moveToFirst())
                 assertEquals("94.140.14.15", cursor.getString(0))
@@ -561,6 +623,11 @@ class AioRobolectricUiTest {
                 assertEquals(7300, cursor.getInt(3))
                 assertEquals("ORIGINAL", cursor.getString(4))
                 assertEquals("", cursor.getString(5))
+                assertEquals(0, cursor.getInt(6))
+                assertEquals(0, cursor.getInt(7))
+                assertTrue(cursor.isNull(8))
+                assertEquals("UNTESTED", cursor.getString(9))
+                assertTrue(cursor.isNull(10))
             }
         }
         context.deleteDatabase(dbName)

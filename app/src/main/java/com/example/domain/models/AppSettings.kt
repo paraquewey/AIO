@@ -119,6 +119,7 @@ data class AppSettings(
     val tunQueueCapacity: Int = 64,
     val smartDnsCacheEnabled: Boolean = true,
     // Remote Encrypted Catalog Sync & Auto-Update State
+    val lastAssignedServerNumber: Int = 0,
     val catalogSyncUrl: String = AppBuildMode.DEFAULT_RAW_CATALOG_URL,
     val catalogEtag: String? = null,
     val lastCatalogSyncMillis: Long = 0L,

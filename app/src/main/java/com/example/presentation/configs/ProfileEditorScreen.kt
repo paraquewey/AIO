@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.SplitTunnelMode
 import com.example.domain.models.SshAuthMethod
@@ -70,6 +71,7 @@ import com.example.domain.models.TransportType
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
 import com.example.presentation.components.GlassCard
+import com.example.presentation.components.ServerAuditFormatters
 import com.example.presentation.state.InstalledAppInfo
 import com.example.vpn.tun.DnsManager
 import com.example.ui.theme.SpaceAmber
@@ -165,6 +167,8 @@ fun ProfileEditorScreen(
     var customServerMessageHtml by remember {
         mutableStateOf(existingProfile?.customServerMessageHtml ?: "")
     }
+    var expiresAtMillis by remember { mutableStateOf(existingProfile?.expiresAtMillis) }
+    var expiryDaysText by remember { mutableStateOf("") }
     var showAppPicker by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
@@ -222,8 +226,34 @@ fun ProfileEditorScreen(
                                 cleanDoh != appSettings.defaultDohUrl
                             val hasWebSocketUpgrade = rawHttpPayload.contains("upgrade:", ignoreCase = true) &&
                                 rawHttpPayload.contains("websocket", ignoreCase = true)
+                            val nowMillis = System.currentTimeMillis()
+                            val createdAt = existingProfile?.createdAtMillis ?: nowMillis
+                            val updatedAt = if (existingProfile == null) createdAt else nowMillis
+                            val nextEditCount = if (existingProfile == null) 0 else existingProfile.editCount + 1
+                            val resolvedExpiry = expiresAtMillis
+                            val isExpiredNow = resolvedExpiry != null && nowMillis > resolvedExpiry
+                            val resolvedHealthStatus = when {
+                                isExpiredNow -> ServerHealthStatus.FAILED
+                                existingProfile != null -> {
+                                    if (existingProfile.healthStatus == ServerHealthStatus.FAILED &&
+                                        existingProfile.healthFailureReason == "Vencido"
+                                    ) {
+                                        ServerHealthStatus.UNTESTED
+                                    } else {
+                                        existingProfile.healthStatus
+                                    }
+                                }
+                                else -> ServerHealthStatus.UNTESTED
+                            }
+                            val resolvedHealthReason = when {
+                                isExpiredNow -> "Vencido"
+                                existingProfile != null && resolvedHealthStatus == existingProfile.healthStatus ->
+                                    existingProfile.healthFailureReason
+                                else -> null
+                            }
                             val profile = TunnelProfile(
                                 id = existingProfile?.id ?: UUID.randomUUID().toString(),
+                                serverNumber = existingProfile?.serverNumber ?: 0,
                                 name = name.trim(),
                                 protocol = protocol,
                                 host = host.trim(),
@@ -258,7 +288,12 @@ fun ProfileEditorScreen(
                                 tags = tags,
                                 isFavorite = existingProfile?.isFavorite ?: false,
                                 lastLatencyMs = existingProfile?.lastLatencyMs,
-                                createdAtMillis = existingProfile?.createdAtMillis ?: System.currentTimeMillis()
+                                createdAtMillis = createdAt,
+                                updatedAtMillis = updatedAt,
+                                editCount = nextEditCount,
+                                expiresAtMillis = resolvedExpiry,
+                                healthStatus = resolvedHealthStatus,
+                                healthFailureReason = resolvedHealthReason
                             )
                             val secrets = ProfileSecrets(
                                 password = password,
@@ -312,7 +347,28 @@ fun ProfileEditorScreen(
 
                 // Identity & Category
                 GlassCard {
-                    Text("Identificación", style = MaterialTheme.typography.titleMedium, color = SpaceAmber)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Identificación", style = MaterialTheme.typography.titleMedium, color = SpaceAmber)
+                        if (existingProfile != null) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                                modifier = Modifier.testTag("editor_audit_badge")
+                            ) {
+                                Text(
+                                    text = "${existingProfile.formattedServerNumber()} · Editado ${ServerAuditFormatters.formatEditCount(existingProfile.editCount)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = name,
@@ -366,6 +422,73 @@ fun ProfileEditorScreen(
                                 }
                             }
                         }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "Vigencia de cuenta SSH (opcional)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = expiresAtMillis == null,
+                            onClick = {
+                                expiresAtMillis = null
+                                expiryDaysText = ""
+                            },
+                            label = { Text("Sin límite") }
+                        )
+                        listOf(3, 7, 15, 30).forEach { days ->
+                            FilterChip(
+                                selected = expiryDaysText == days.toString() && expiresAtMillis != null,
+                                onClick = {
+                                    expiryDaysText = days.toString()
+                                    expiresAtMillis = System.currentTimeMillis() + days * 86_400_000L
+                                },
+                                label = { Text("+$days días") }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = expiryDaysText,
+                        onValueChange = { raw ->
+                            val clean = raw.filter { ch -> ch.isDigit() }.take(4)
+                            expiryDaysText = clean
+                            val parsedDays = clean.toLongOrNull()
+                            expiresAtMillis = if (parsedDays != null && parsedDays > 0L) {
+                                System.currentTimeMillis() + parsedDays * 86_400_000L
+                            } else if (clean.isBlank()) {
+                                existingProfile?.expiresAtMillis
+                            } else {
+                                null
+                            }
+                        },
+                        label = { Text("Vigencia personalizada (días desde hoy)") },
+                        placeholder = { Text("Ej: 7, 15, 30 (vacío = mantener actual)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_expiry_days_input")
+                    )
+                    expiresAtMillis?.let { exp ->
+                        val expInfo = ServerAuditFormatters.formatExpiration(exp)
+                        val expColor = when {
+                            expInfo?.isExpired == true -> SpaceCoral
+                            expInfo?.isUrgent == true -> SpaceAmber
+                            else -> SpaceEmerald
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Vence: ${ServerAuditFormatters.formatTimestamp(exp)}${expInfo?.let { " · ${it.label}" } ?: ""}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = expColor
+                        )
                     }
                 }
 

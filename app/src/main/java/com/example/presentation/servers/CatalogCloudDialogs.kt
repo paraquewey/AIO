@@ -50,7 +50,10 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.data.security.CatalogAppUpdate
 import com.example.data.security.CloudAdminConfig
+import com.example.domain.models.ServerHealthStatus
+import com.example.domain.models.TunnelProfile
 import com.example.ui.theme.SpaceAmber
+import com.example.ui.theme.SpaceCoral
 import com.example.ui.theme.SpaceEmerald
 import com.example.ui.theme.SpaceViolet
 
@@ -196,12 +199,24 @@ fun CloudAdminSettingsDialog(
 
 @Composable
 fun PublishCatalogDialog(
-    serverCount: Int,
+    profiles: List<TunnelProfile>,
     config: CloudAdminConfig,
     onOpenCloudConfig: () -> Unit,
-    onConfirmPublish: (announcement: String, appUpdate: CatalogAppUpdate) -> Unit,
+    onConfirmPublish: (announcement: String, appUpdate: CatalogAppUpdate, onlyWorkingServers: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val nowMillis = remember(profiles) { System.currentTimeMillis() }
+    val workingCount = remember(profiles, nowMillis) {
+        profiles.count { it.effectiveHealthStatus(nowMillis) == ServerHealthStatus.WORKING }
+    }
+    val failedCount = remember(profiles, nowMillis) {
+        profiles.count { it.effectiveHealthStatus(nowMillis) == ServerHealthStatus.FAILED }
+    }
+    val untestedCount = remember(profiles, workingCount, failedCount) {
+        (profiles.size - workingCount - failedCount).coerceAtLeast(0)
+    }
+
+    var onlyWorkingServers by remember(profiles) { mutableStateOf(failedCount > 0) }
     var announcement by remember(config) { mutableStateOf(config.lastAnnouncement) }
     var versionCodeText by remember(config) {
         mutableStateOf(
@@ -217,6 +232,7 @@ fun PublishCatalogDialog(
 
     val nextVersionPreview = maxOf(1, config.lastPublishedVersion + 1)
     val patMissing = config.githubPat.isBlank()
+    val effectivePublishCount = if (onlyWorkingServers) workingCount else profiles.size
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -241,10 +257,64 @@ fun PublishCatalogDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Se empaquetarán $serverCount servidor(es) con AES-256-CBC y codificación Unicode ofuscada antes de subir a ${config.repository} (${config.branch}).",
+                    text = "Se empaquetarán $effectivePublishCount de ${profiles.size} servidor(es) con AES-256-CBC y codificación Unicode ofuscada antes de subir a ${config.repository} (${config.branch}).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                if (profiles.isNotEmpty()) {
+                    val hasFailed = failedCount > 0
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (hasFailed) SpaceCoral.copy(alpha = 0.12f) else SpaceEmerald.copy(alpha = 0.10f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (hasFailed) SpaceCoral.copy(alpha = 0.45f) else SpaceEmerald.copy(alpha = 0.35f)
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Estado: $workingCount Sirven · $failedCount No sirven · $untestedCount Sin probar",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (hasFailed) SpaceAmber else SpaceEmerald
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Incluir solo servidores que sirven (Recomendado)",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                    Text(
+                                        text = if (hasFailed) {
+                                            "Evita subir nodos caídos o vencidos al catálogo."
+                                        } else {
+                                            "Filtra únicamente nodos verificados en verde."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = onlyWorkingServers,
+                                    onCheckedChange = {
+                                        onlyWorkingServers = it
+                                        validationError = null
+                                    },
+                                    modifier = Modifier.testTag("publish_only_working_switch")
+                                )
+                            }
+                        }
+                    }
+                }
 
                 if (patMissing) {
                     Surface(
@@ -364,6 +434,10 @@ fun PublishCatalogDialog(
                         validationError = "La URL del APK debe comenzar por https://"
                         return@Button
                     }
+                    if (onlyWorkingServers && profiles.isNotEmpty() && workingCount == 0) {
+                        validationError = "No hay servidores en estado 'Sirve'. Ejecuta 'Probar Todos' o desactiva el filtro."
+                        return@Button
+                    }
                     onConfirmPublish(
                         announcement.trim(),
                         CatalogAppUpdate(
@@ -371,7 +445,8 @@ fun PublishCatalogDialog(
                             latestVersionName = versionName.trim().ifBlank { BuildConfig.VERSION_NAME },
                             apkUrl = trimmedUrl,
                             mandatory = mandatory
-                        )
+                        ),
+                        onlyWorkingServers
                     )
                     onDismiss()
                 },

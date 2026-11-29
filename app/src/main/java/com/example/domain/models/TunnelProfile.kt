@@ -1,11 +1,23 @@
 package com.example.domain.models
 
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNames
 import java.util.UUID
 
 @Serializable
+enum class ServerHealthStatus(val label: String) {
+    UNTESTED("Sin probar"),
+    WORKING("Sirve"),
+    FAILED("No sirve")
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
 data class TunnelProfile(
     val id: String = UUID.randomUUID().toString(),
+    val serverNumber: Int = 0,
     val name: String,
     val protocol: TunnelProtocol,
     val host: String,
@@ -46,17 +58,43 @@ data class TunnelProfile(
     // Custom Server Message (HTML/CSS/JS)
     val serverMessageMode: ServerMessageMode = ServerMessageMode.ORIGINAL,
     val customServerMessageHtml: String = "",
-    // Organization & Metadata
+    // Organization, Audit & Health Metadata
     val category: String = "General",
-    val colorTagHex: Long = 0xFFFE8019,
+    val colorTagHex: Long = 0xFF7B61FFL,
     val tags: List<String> = emptyList(),
     val isFavorite: Boolean = false,
     val lastLatencyMs: Long? = null,
+    @SerialName("createdAt")
+    @JsonNames("createdAtMillis")
     val createdAtMillis: Long = System.currentTimeMillis(),
-    val updatedAtMillis: Long = System.currentTimeMillis(),
+    @SerialName("updatedAt")
+    @JsonNames("updatedAtMillis")
+    val updatedAtMillis: Long = createdAtMillis,
+    val editCount: Int = 0,
+    @SerialName("expiresAt")
+    @JsonNames("expiresAtMillis")
+    val expiresAtMillis: Long? = null,
+    val healthStatus: ServerHealthStatus = ServerHealthStatus.UNTESTED,
+    val healthFailureReason: String? = null,
     // Optional raw config for imported Phase C native-core profiles
     val rawNativeConfigJson: String? = null
-)
+) {
+    val createdAt: Long get() = createdAtMillis
+    val updatedAt: Long get() = updatedAtMillis
+    val expiresAt: Long? get() = expiresAtMillis
+
+    fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
+        expiresAtMillis != null && nowMillis > expiresAtMillis
+
+    fun effectiveHealthStatus(nowMillis: Long = System.currentTimeMillis()): ServerHealthStatus =
+        if (isExpired(nowMillis)) ServerHealthStatus.FAILED else healthStatus
+
+    fun effectiveHealthReason(nowMillis: Long = System.currentTimeMillis()): String? =
+        if (isExpired(nowMillis)) "Vencido" else healthFailureReason
+
+    fun formattedServerNumber(): String =
+        if (serverNumber > 0) "#%02d".format(serverNumber) else "#--"
+}
 
 data class ProfileSecrets(
     val password: String = "",
