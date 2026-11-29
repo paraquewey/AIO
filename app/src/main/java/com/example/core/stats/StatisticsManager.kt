@@ -87,6 +87,8 @@ class StatisticsManager {
         activeConnections.set(count.coerceAtLeast(0))
     }
 
+    internal fun publishSnapshotForTesting() = publishSnapshot(finalZeroRates = false)
+
     private fun publishSnapshot(finalZeroRates: Boolean = false) {
         val currentRx = rxBytes.get()
         val currentTx = txBytes.get()

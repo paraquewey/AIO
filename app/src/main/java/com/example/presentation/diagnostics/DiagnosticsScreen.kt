@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -119,6 +120,7 @@ fun DiagnosticsScreen(
     onNotify: (String) -> Unit,
     onBack: (() -> Unit)? = null,
     isAdminMode: Boolean = AppBuildMode.isAdminMode,
+    onBuildBotDiagnostic: (suspend () -> String)? = null,
     modifier: Modifier = Modifier
 ) {
     if (onBack != null) {
@@ -282,6 +284,27 @@ fun DiagnosticsScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isAdminMode) {
+                            IconButton(
+                                onClick = {
+                                    coroutineScope.launch {
+                                        val diag = onBuildBotDiagnostic?.invoke()
+                                            ?: "[BOT IA • RESUMEN DE SESIÓN]\nSin sesión activa."
+                                        clipboard.setText(AnnotatedString(diag))
+                                        onNotify("Diagnóstico Bot sanitizado copiado al portapapeles.")
+                                    }
+                                },
+                                modifier = Modifier.testTag("console_copy_bot_diagnostic_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SmartToy,
+                                    contentDescription = "Copiar diagnóstico Bot",
+                                    tint = SpaceCyan,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
                         IconButton(
                             onClick = {
                                 val text = displayLogs.joinToString("\n") { entry ->
@@ -792,6 +815,8 @@ private fun ConsoleToolsBottomSheetContent(
 private fun classifyTerminalLogColor(entry: LogEntry): Color {
     val msg = entry.message
     return when {
+        entry.tag == "BotIA" || msg.contains("[BOT IA]") -> SpaceCyan
+
         entry.level == LogLevel.ERROR ||
             msg.contains("error", ignoreCase = true) ||
             msg.contains("fallo", ignoreCase = true) ||

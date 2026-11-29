@@ -14,6 +14,7 @@ import com.example.domain.models.TunnelProtocol
 import com.example.domain.models.TunnelStatistics
 import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
+import com.example.engines.adapter.TunnelBotCallbacks
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
 import com.example.engines.adapter.UdpRelaySession
@@ -33,7 +34,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -42,15 +46,20 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.IdentityHashMap
 import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Thread-safe, dynamically resizable concurrency limiter for simultaneous SSH direct-tcpip channels.
- * Prevents Chrome/WebView fast-browsing connection storms from saturating Dropbear/OpenSSH.
+ * Supports reserving dedicated slots for priority DNS channels so web bursts never starve DNS.
  */
-internal class DynamicChannelLimiter(initialLimit: Int = 24) {
+internal class DynamicChannelLimiter(
+    initialLimit: Int = 24,
+    private val reservedDnsSlots: Int = 0
+) {
     private val lock = ReentrantLock()
     private val slotAvailable = lock.newCondition()
     private var maxPermits: Int = initialLimit.coerceIn(8, 64)
@@ -84,14 +93,22 @@ internal class DynamicChannelLimiter(initialLimit: Int = 24) {
         }
     }
 
-    fun acquire(timeoutMs: Long) {
+    fun acquire(timeoutMs: Long) = acquire(timeoutMs, isDnsPriority = false)
+
+    fun acquire(timeoutMs: Long, isDnsPriority: Boolean) {
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1_000L))
         lock.lock()
         try {
-            while (activeCount >= maxPermits) {
+            while (true) {
+                val effectiveLimit = if (isDnsPriority || reservedDnsSlots <= 0) {
+                    maxPermits
+                } else {
+                    (maxPermits - reservedDnsSlots).coerceAtLeast(1)
+                }
+                if (activeCount < effectiveLimit) break
                 val remainingNs = deadlineNs - System.nanoTime()
                 if (remainingNs <= 0L) {
-                    throw IOException("Cola de canales SSH saturada ($activeCount/$maxPermits activos)")
+                    throw IOException("Cola de canales SSH saturada ($activeCount/$effectiveLimit activos)")
                 }
                 slotAvailable.awaitNanos(remainingNs)
             }
@@ -136,6 +153,14 @@ class SshTunnelEngine(
     private val _status = MutableStateFlow(EngineStatus.IDLE)
     override val status: StateFlow<EngineStatus> = _status.asStateFlow()
 
+    private class TrackedSshChannel(
+        val id: Long,
+        val channel: ChannelDirectTCPIP,
+        val isDnsPriority: Boolean,
+        @Volatile var lastActivityMs: Long,
+        val releaseOnce: () -> Unit
+    )
+
     private var context: EngineContext? = null
     private var activeProfile: TunnelProfile? = null
     private var jumpSession: Session? = null
@@ -146,7 +171,19 @@ class SshTunnelEngine(
     @Volatile
     private var tuningConfig: EngineTuningConfig = EngineTuningConfig()
 
-    private val channelLimiter = DynamicChannelLimiter(tuningConfig.clampedConcurrency)
+    // Always reserve 2 exclusive channel slots for DnsManager / DNS Fast-Lane
+    private val channelLimiter = DynamicChannelLimiter(
+        initialLimit = tuningConfig.clampedConcurrency,
+        reservedDnsSlots = RESERVED_DNS_SLOTS
+    )
+    private val channelIdSeed = AtomicLong(0L)
+    private val trackedChannels = ConcurrentHashMap<Long, TrackedSshChannel>()
+
+    @Volatile
+    private var botCallbacks: TunnelBotCallbacks? = null
+
+    @Volatile
+    private var udpgwDisabledForSession: Boolean = false
 
     @Volatile
     private var lastServerBanner: String? = null
@@ -228,7 +265,8 @@ class SshTunnelEngine(
                             secrets = secrets,
                             applyPayload = false,
                             timeoutMs = timeoutMs,
-                            tcpNoDelayProvider = { tuningConfig.tcpNoDelay }
+                            tcpNoDelayProvider = { tuningConfig.tcpNoDelay },
+                            botCallbacksProvider = { botCallbacks }
                         )
                     )
                     if (profile.jumpAuthMethod == SshAuthMethod.PASSWORD) {
@@ -264,7 +302,8 @@ class SshTunnelEngine(
                             secrets = secrets,
                             applyPayload = profile.rawHttpPayload.isNotEmpty() || profile.tlsEnabled,
                             timeoutMs = timeoutMs,
-                            tcpNoDelayProvider = { tuningConfig.tcpNoDelay }
+                            tcpNoDelayProvider = { tuningConfig.tcpNoDelay },
+                            botCallbacksProvider = { botCallbacks }
                         )
                     )
                 } else {
@@ -316,6 +355,13 @@ class SshTunnelEngine(
         localSocksServer = null
         activeProfile = null
         lastServerBanner = null
+        udpgwDisabledForSession = false
+        trackedChannels.values.toList().forEach { tracked ->
+            trackedChannels.remove(tracked.id)
+            runCatching { tracked.channel.disconnect() }
+            tracked.releaseOnce()
+        }
+        trackedChannels.clear()
         runCatching { primarySession?.disconnect() }
         primarySession = null
         runCatching {
@@ -329,17 +375,69 @@ class SshTunnelEngine(
         channelLimiter.reset()
     }
 
+    override fun setBotCallbacks(callbacks: TunnelBotCallbacks?) {
+        botCallbacks = callbacks
+    }
+
+    override fun isUdpgwAvailable(): Boolean = !udpgwDisabledForSession
+
+    override fun activeChannelCountSnapshot(): Int = channelLimiter.getActiveCount()
+
+    override fun maxChannelLimitSnapshot(): Int = channelLimiter.getLimit()
+
+    override fun evictIdleChannels(minIdleMs: Long): Int {
+        val now = System.currentTimeMillis()
+        var evicted = 0
+        for (entry in trackedChannels.values.toList()) {
+            if (entry.isDnsPriority) continue
+            if ((now - entry.lastActivityMs) >= minIdleMs) {
+                if (trackedChannels.remove(entry.id, entry)) {
+                    runCatching { entry.channel.disconnect() }
+                    entry.releaseOnce()
+                    evicted++
+                }
+            }
+        }
+        return evicted
+    }
+
+    override suspend fun sendKeepAliveNow(): Boolean = withContext(Dispatchers.IO) {
+        val session = primarySession ?: return@withContext false
+        if (!session.isConnected) return@withContext false
+        runCatching {
+            session.sendKeepAliveMsg()
+            true
+        }.getOrDefault(false)
+    }
+
     override suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream =
+        openTcpTunnel(targetHost, targetPort, isDnsPriority = (targetPort == 53))
+
+    override suspend fun openTcpTunnel(
+        targetHost: String,
+        targetPort: Int,
+        isDnsPriority: Boolean
+    ): TunnelStream =
         withContext(Dispatchers.IO) {
             val session = primarySession ?: throw IOException("Sesión SSH no conectada.")
             if (!session.isConnected) throw IOException("Sesión SSH desconectada.")
 
+            val effectiveDnsPriority = isDnsPriority || targetPort == 53
             val timeoutMs = (context?.connectionTimeoutMs ?: CONNECT_TIMEOUT_MS).coerceIn(1_000, 999_000)
             val tuning = tuningConfig
 
             // Concurrency pool prevents Chrome fast-browsing channel floods from stalling SSH daemon
-            runInterruptible(Dispatchers.IO) {
-                channelLimiter.acquire(timeoutMs.toLong())
+            try {
+                runInterruptible(Dispatchers.IO) {
+                    channelLimiter.acquire(timeoutMs.toLong(), isDnsPriority = effectiveDnsPriority)
+                }
+            } catch (satErr: IOException) {
+                botCallbacks?.onChannelSaturation(
+                    activeChannels = channelLimiter.getActiveCount(),
+                    maxChannels = channelLimiter.getLimit(),
+                    reason = satErr.message ?: "Cola de canales SSH saturada"
+                )
+                throw satErr
             }
 
             val released = AtomicBoolean(false)
@@ -350,6 +448,7 @@ class SshTunnelEngine(
             }
 
             var channel: ChannelDirectTCPIP? = null
+            var trackedId: Long = -1L
             try {
                 val activeSession = primarySession ?: throw IOException("Sesión SSH cerrada.")
                 if (!activeSession.isConnected) throw IOException("Sesión SSH desconectada.")
@@ -361,29 +460,89 @@ class SshTunnelEngine(
                 ch.setOrgIPAddress("127.0.0.1")
                 ch.setOrgPort(0)
                 configureChannelWindow(ch, tuning.sshWindowBytes)
-                val input = ch.inputStream
-                val output = ch.outputStream
+                val rawInput = ch.inputStream
+                val rawOutput = ch.outputStream
                 ch.connect(timeoutMs)
 
+                val id = channelIdSeed.incrementAndGet()
+                val tracked = TrackedSshChannel(
+                    id = id,
+                    channel = ch,
+                    isDnsPriority = effectiveDnsPriority,
+                    lastActivityMs = System.currentTimeMillis(),
+                    releaseOnce = ::releasePermitOnce
+                )
+                trackedId = id
+                trackedChannels[id] = tracked
+
+                val trackedInput = object : FilterInputStream(rawInput) {
+                    override fun read(): Int {
+                        val b = super.read()
+                        if (b >= 0) tracked.lastActivityMs = System.currentTimeMillis()
+                        return b
+                    }
+
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        val n = super.read(b, off, len)
+                        if (n > 0) tracked.lastActivityMs = System.currentTimeMillis()
+                        return n
+                    }
+                }
+                val trackedOutput = object : FilterOutputStream(rawOutput) {
+                    override fun write(b: Int) {
+                        out.write(b)
+                        tracked.lastActivityMs = System.currentTimeMillis()
+                    }
+
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        out.write(b, off, len)
+                        tracked.lastActivityMs = System.currentTimeMillis()
+                    }
+
+                    override fun flush() {
+                        out.flush()
+                    }
+                }
+
                 object : TunnelStream {
-                    override val inputStream: InputStream = input
-                    override val outputStream: OutputStream = output
+                    override val inputStream: InputStream = trackedInput
+                    override val outputStream: OutputStream = trackedOutput
                     override fun halfCloseOutput() {
-                        runCatching { output.close() }
+                        runCatching { trackedOutput.close() }
                     }
                     override fun close() {
+                        trackedChannels.remove(id)
                         runCatching { ch.disconnect() }
                         releasePermitOnce()
                     }
                 }
             } catch (t: Throwable) {
+                if (trackedId > 0L) trackedChannels.remove(trackedId)
                 runCatching { channel?.disconnect() }
                 releasePermitOnce()
+                val msg = t.message.orEmpty()
+                if (isChannelRejectionError(msg)) {
+                    botCallbacks?.onChannelSaturation(
+                        activeChannels = channelLimiter.getActiveCount(),
+                        maxChannels = channelLimiter.getLimit(),
+                        reason = msg
+                    )
+                }
                 throw t
             }
         }
 
+    private fun isChannelRejectionError(message: String): Boolean {
+        val lower = message.lowercase()
+        return lower.contains("channel") ||
+            lower.contains("administratively prohibited") ||
+            lower.contains("open failed") ||
+            lower.contains("max") ||
+            lower.contains("saturada")
+    }
+
     override suspend fun openUdpRelay(): UdpRelaySession? = withContext(Dispatchers.IO) {
+        if (udpgwDisabledForSession) return@withContext null
         val session = primarySession ?: return@withContext null
         if (!session.isConnected) return@withContext null
         val udpgwPort = activeProfile?.udpgwPort ?: 7300
@@ -392,15 +551,24 @@ class SshTunnelEngine(
         val client = BadVpnUdpgwClient {
             openTcpTunnel("127.0.0.1", udpgwPort)
         }
-        if (client.connectInitial()) {
+        val connected = withTimeoutOrNull(UDPGW_PROBE_TIMEOUT_MS) {
+            client.connectInitial()
+        } == true
+        if (connected) {
             AppLogger.info(TAG, "UDPGW conectado al puerto remoto $udpgwPort")
             client
         } else {
+            udpgwDisabledForSession = true
             client.close()
-            AppLogger.warn(
-                TAG,
-                "UDPGW no disponible en 127.0.0.1:$udpgwPort (DNS-over-TCP/DoH seguirá activo por direct-tcpip)"
-            )
+            val cb = botCallbacks
+            if (cb != null) {
+                cb.onUdpgwUnavailable(udpgwPort)
+            } else {
+                AppLogger.info(
+                    "BotIA",
+                    "[BOT IA] UDPGW no disponible en 127.0.0.1:$udpgwPort (probe 1500 ms): desactivado para la sesión; tráfico QUIC UDP/443 redirigido a TCP."
+                )
+            }
             null
         }
     }
@@ -546,14 +714,28 @@ class SshTunnelEngine(
         private val secrets: ProfileSecrets,
         private val applyPayload: Boolean,
         private val timeoutMs: Int,
-        private val tcpNoDelayProvider: () -> Boolean
+        private val tcpNoDelayProvider: () -> Boolean,
+        private val botCallbacksProvider: () -> TunnelBotCallbacks?
     ) : SocketFactory {
         private val bufferedInputs = IdentityHashMap<Socket, InputStream>()
 
         override fun createSocket(host: String?, port: Int): Socket {
             val targetHost = host ?: profile.host
             val useNoDelay = tcpNoDelayProvider()
+            val botCb = botCallbacksProvider()
             if (!applyPayload) {
+                val resolved = RawTcpPayloadExecutor.resolveHostWithBotFallback(
+                    host = targetHost,
+                    protectSocket = protectSocket,
+                    onBotNotice = { msg -> AppLogger.info("BotIA", msg) }
+                )
+                if (resolved.fallbackResolver != null) {
+                    botCb?.onInitialDnsFallback(
+                        targetHost,
+                        resolved.address.hostAddress ?: targetHost,
+                        resolved.fallbackResolver
+                    )
+                }
                 val socket = Socket()
                 runCatching { socket.reuseAddress = true }
                 socket.tcpNoDelay = useNoDelay
@@ -564,7 +746,7 @@ class SshTunnelEngine(
                     socket.close()
                     throw IOException("VpnService.protect() rechazó socket SSH.")
                 }
-                socket.connect(InetSocketAddress(targetHost, port), timeoutMs)
+                socket.connect(InetSocketAddress(resolved.address, port), timeoutMs)
                 return socket
             }
 
@@ -576,7 +758,10 @@ class SshTunnelEngine(
                 verifyTlsCertificate = profile.verifyTlsCertificate,
                 connectTimeoutMs = timeoutMs,
                 readTimeoutMs = timeoutMs,
-                protectSocket = protectSocket
+                protectSocket = protectSocket,
+                onBotDnsNotice = { h, ip, resolver ->
+                    botCb?.onInitialDnsFallback(h, ip, resolver)
+                }
             )
             runCatching { socket.tcpNoDelay = useNoDelay }
             try {
@@ -641,6 +826,8 @@ class SshTunnelEngine(
     companion object {
         private const val TAG = "SshTunnelEngine"
         private const val CONNECT_TIMEOUT_MS = 12_000
+        private const val UDPGW_PROBE_TIMEOUT_MS = 1_500L
+        private const val RESERVED_DNS_SLOTS = 2
         internal const val SSH_LOCAL_WINDOW_BYTES = 262_144
         internal const val SSH_LOCAL_PACKET_BYTES = 32_768
         internal const val SSH_SERVER_ALIVE_INTERVAL_MS = 15_000

@@ -1605,6 +1605,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AppLogger.clear()
     }
 
+    suspend fun buildSanitizedBotDiagnostic(activeProfile: TunnelProfile?): String {
+        val secrets = activeProfile?.let { profile ->
+            withContext(Dispatchers.IO) { profileRepo.getSecrets(profile.id) }
+        }
+        return app.adaptiveNetworkTuner.buildSanitizedBotDiagnostic(
+            activeProfile = activeProfile,
+            activeSecrets = secrets
+        )
+    }
+
     private fun defaultDiagnosticChecks(connected: Boolean = false): List<DiagnosticCheckResult> = listOf(
         DiagnosticCheckResult(
             "dns_udp",

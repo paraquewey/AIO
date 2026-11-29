@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.network.AdaptiveTuningResult
 import com.example.data.preferences.SettingsDataStore
 import com.example.domain.models.AppSettings
+import com.example.domain.models.BotSupervisorMode
 import com.example.domain.models.DnsMode
 import com.example.domain.models.NetworkPreset
 import com.example.presentation.components.GlassCard
@@ -200,7 +202,7 @@ fun SettingsScreen(
                                 text = "Ajustes Avanzados del Motor y Rendimiento",
                                 style = MaterialTheme.typography.titleMedium
                             )
-                            val modeTag = if (settings.adaptiveAutoTuningEnabled) "Adaptativo" else "Manual"
+                            val modeTag = if (settings.adaptiveAutoTuningEnabled) "Bot IA activo" else "Manual"
                             Text(
                                 text = "Perfil actual: ${settings.networkPreset.label} ($modeTag)",
                                 style = MaterialTheme.typography.labelSmall,
@@ -224,18 +226,18 @@ fun SettingsScreen(
                     ) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
-                        // Main Smart Adaptive Auto-Tuning Toggle
+                        // Bloque 1 — Bot Supervisor Nativo (IA Local)
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (settings.adaptiveAutoTuningEnabled) {
-                                SpaceEmerald.copy(alpha = 0.12f)
+                                SpaceCyan.copy(alpha = 0.10f)
                             } else {
                                 uiStyle.cardElevatedColor
                             },
                             border = BorderStroke(
                                 width = 1.dp,
                                 color = if (settings.adaptiveAutoTuningEnabled) {
-                                    SpaceEmerald.copy(alpha = 0.55f)
+                                    SpaceCyan.copy(alpha = 0.55f)
                                 } else {
                                     MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
                                 }
@@ -245,26 +247,26 @@ fun SettingsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(
-                                        imageVector = Icons.Default.AutoAwesome,
+                                        imageVector = Icons.Default.SmartToy,
                                         contentDescription = null,
-                                        tint = if (settings.adaptiveAutoTuningEnabled) SpaceEmerald else primaryAccent,
+                                        tint = if (settings.adaptiveAutoTuningEnabled) SpaceCyan else primaryAccent,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "Optimización Automática del Motor",
+                                        text = "Bloque 1 — Bot Supervisor Nativo (IA Local)",
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                        color = if (settings.adaptiveAutoTuningEnabled) SpaceEmerald else MaterialTheme.colorScheme.onSurface
+                                        color = if (settings.adaptiveAutoTuningEnabled) SpaceCyan else MaterialTheme.colorScheme.onSurface
                                     )
                                 }
 
                                 SettingSwitchRow(
-                                    title = "Auto-Ajuste Inteligente (Adaptativo)",
-                                    subtitle = "Calibra ventana SSH, búfer, cola TUN y Keep-Alive según señal, RAM/CPU y preset",
+                                    title = "Bot Supervisor (ON / OFF)",
+                                    subtitle = "Supervisa canales SSH, cola TUN, anti-bufferbloat, túneles zombi y DNS sin tocar host/payload",
                                     checked = settings.adaptiveAutoTuningEnabled,
                                     testTag = "settings_adaptive_tuning_switch"
                                 ) { enabled ->
@@ -273,29 +275,115 @@ fun SettingsScreen(
 
                                 if (settings.adaptiveAutoTuningEnabled) {
                                     val summaryText = adaptiveTuning?.summaryText
-                                        ?: "Activo • Calibrando según red y hardware -> Ventana ${effectiveConfig.sshWindowKb} KB, Búfer ${effectiveConfig.transferBufferKb} KB, Keep-Alive ${effectiveConfig.sshKeepAliveSeconds}s"
+                                        ?: "Bot IA • Canales ${effectiveConfig.maxConcurrentSshChannels} · Win ${effectiveConfig.sshWindowKb} KB · Buf ${effectiveConfig.transferBufferKb} KB · Cola ${effectiveConfig.tunQueueCapacity}"
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
-                                        color = SpaceEmerald.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, SpaceEmerald.copy(alpha = 0.45f)),
+                                        color = SpaceCyan.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, SpaceCyan.copy(alpha = 0.45f)),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
                                             text = summaryText,
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                            color = SpaceEmerald,
+                                            color = SpaceCyan,
                                             modifier = Modifier
                                                 .padding(horizontal = 10.dp, vertical = 8.dp)
                                                 .testTag("settings_adaptive_summary_badge")
                                         )
                                     }
+
+                                    Text(
+                                        text = "Modo de supervisión del Bot",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val botModes = listOf(
+                                        BotSupervisorMode.SPEED_AND_STABILITY to "bot_mode_speed_stability",
+                                        BotSupervisorMode.MAX_SPEED to "bot_mode_max_speed",
+                                        BotSupervisorMode.SHARED_VPS to "bot_mode_shared_vps"
+                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        botModes.forEach { (botMode, modeTagName) ->
+                                            val isSelected = settings.botSupervisorMode == botMode
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (isSelected) {
+                                                    SpaceCyan.copy(alpha = 0.18f)
+                                                } else {
+                                                    uiStyle.cardElevatedColor
+                                                },
+                                                border = BorderStroke(
+                                                    width = if (isSelected) 1.4.dp else 1.dp,
+                                                    color = if (isSelected) SpaceCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.30f)
+                                                ),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        onUpdateSettings { it.copy(botSupervisorMode = botMode) }
+                                                    }
+                                                    .testTag(modeTagName)
+                                            ) {
+                                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                                    Text(
+                                                        text = botMode.label,
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                        color = if (isSelected) SpaceCyan else MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                    Text(
+                                                        text = botMode.subtitle,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                SettingSwitchRow(
+                                    title = "Auto-fallback DNS a 8.8.8.8 ante fallos",
+                                    subtitle = "Cambia en vivo si el DNS primario falla 2 veces en <8s y restaura al recuperarse",
+                                    checked = settings.botAutoDnsFallbackEnabled,
+                                    enabled = settings.adaptiveAutoTuningEnabled,
+                                    testTag = "settings_bot_dns_fallback_switch"
+                                ) { enabled ->
+                                    onUpdateSettings { it.copy(botAutoDnsFallbackEnabled = enabled) }
+                                }
+
+                                SettingSwitchRow(
+                                    title = "Mostrar logs del Bot en consola (celeste)",
+                                    subtitle = "Registra decisiones [BOT IA] y resumen de Caja Negra en color celeste",
+                                    checked = settings.botConsoleLogsEnabled,
+                                    enabled = settings.adaptiveAutoTuningEnabled,
+                                    testTag = "settings_bot_console_logs_switch"
+                                ) { enabled ->
+                                    onUpdateSettings { it.copy(botConsoleLogsEnabled = enabled) }
                                 }
                             }
                         }
 
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                        // Bloque 2 — Controles Manuales del Motor
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = SpaceEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Bloque 2 — Controles Manuales del Motor",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = SpaceEmerald
+                            )
+                        }
+
                         Text(
                             text = if (settings.adaptiveAutoTuningEnabled) {
-                                "Planes objetivo (1 toque — el motor adaptativo respeta el perfil elegido)"
+                                "Planes objetivo (1 toque — el Bot respeta el perfil elegido)"
                             } else {
                                 "Presets de red (1 toque)"
                             },
@@ -348,11 +436,9 @@ fun SettingsScreen(
                             }
                         }
 
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-
                         if (settings.adaptiveAutoTuningEnabled) {
                             Text(
-                                text = "Controles manuales bloqueados mientras Auto-Ajuste Inteligente está activo. Desactívalo arriba para editar parámetros manualmente.",
+                                text = "Controles manuales bloqueados mostrando la calibración en tiempo real del Bot Supervisor. Apaga el Bot arriba para editarlos manualmente.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.testTag("settings_manual_locked_hint")

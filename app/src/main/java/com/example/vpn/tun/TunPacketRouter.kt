@@ -133,6 +133,12 @@ class TunPacketRouter(
     @Volatile
     private var tuningConfig: EngineTuningConfig = initialTuning
 
+    @Volatile
+    private var activeDnsConfig: DnsManager.ResolvedDnsConfig = dnsConfig
+
+    @Volatile
+    private var udpgwDisabledForSession: Boolean = false
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val dnsSemaphore = Semaphore(24)
     private val running = AtomicBoolean(false)
@@ -152,6 +158,20 @@ class TunPacketRouter(
     fun updateTuning(config: EngineTuningConfig) {
         tuningConfig = config
         tunWriteQueue.setCapacity(config.clampedTunQueueCapacity)
+    }
+
+    fun updateDnsConfig(newConfig: DnsManager.ResolvedDnsConfig) {
+        activeDnsConfig = newConfig
+    }
+
+    fun currentDnsConfig(): DnsManager.ResolvedDnsConfig = activeDnsConfig
+
+    fun disableUdpgwForSession() {
+        udpgwDisabledForSession = true
+        udpReceiverJob?.cancel()
+        udpReceiverJob = null
+        runCatching { udpRelaySession?.close() }
+        udpRelaySession = null
     }
 
     internal fun currentTunQueueCapacity(): Int = tunWriteQueue.capacity()
@@ -282,20 +302,24 @@ class TunPacketRouter(
         }
         AppLogger.info(
             TAG,
-            "Router TUN FIFO activo (buf=${tuningConfig.transferBufferKb} KB, flush=${if (tuningConfig.immediateFlush) "inmediato" else "agrupado"}, cola TUN=${tunWriteQueue.capacity()}, DNS Fast-Lane UDP/53, DNS1=${dnsConfig.primaryDns}, DNS2=${dnsConfig.secondaryDns}, modo=${dnsConfig.dnsMode.name})"
+            "Router TUN FIFO activo (buf=${tuningConfig.transferBufferKb} KB, flush=${if (tuningConfig.immediateFlush) "inmediato" else "agrupado"}, cola TUN=${tunWriteQueue.capacity()}, DNS Fast-Lane UDP/53, DNS1=${activeDnsConfig.primaryDns}, DNS2=${activeDnsConfig.secondaryDns}, modo=${activeDnsConfig.dnsMode.name})"
         )
 
         startTunWriterLoop()
         startWorkers()
 
         scope.launch {
+            if (udpgwDisabledForSession) return@launch
             val relay = runCatching { engine.openUdpRelay() }.getOrNull()
             if (!running.get()) {
                 runCatching { relay?.close() }
                 return@launch
             }
-            udpRelaySession = relay
-            if (relay != null) {
+            if (relay == null) {
+                udpgwDisabledForSession = true
+                udpRelaySession = null
+            } else {
+                udpRelaySession = relay
                 startUdpRelayReceiver(relay)
             }
         }
@@ -400,9 +424,9 @@ class TunPacketRouter(
             if (!running.get()) return@withPermit
             val dnsResp = dnsManager.resolveWireQueryThroughTunnel(
                 queryBytes = task.payload,
-                dnsConfig = dnsConfig,
+                dnsConfig = activeDnsConfig,
                 engine = engine,
-                udpRelay = udpRelaySession
+                udpRelay = if (udpgwDisabledForSession) null else udpRelaySession
             ) ?: return@withPermit
             if (!running.get()) return@withPermit
             statisticsManager.recordDnsQuery()
@@ -421,6 +445,7 @@ class TunPacketRouter(
     }
 
     private suspend fun processUdpForward(task: OutboundTask.UdpForward) {
+        if (udpgwDisabledForSession) return
         runCatching {
             task.relay.sendUdpPacket(
                 srcClientIp = task.srcIp,
@@ -431,11 +456,13 @@ class TunPacketRouter(
                 isDns = false
             )
         }.onFailure { err ->
-            AppLogger.warnRateLimited(
-                TAG,
-                "udp_relay_send",
-                "Error enviando UDP vía UDPGW (${task.dstIp}:${task.dstPort}): ${err.message}"
-            )
+            if (!udpgwDisabledForSession) {
+                AppLogger.warnRateLimited(
+                    TAG,
+                    "udp_relay_send",
+                    "Error enviando UDP vía UDPGW (${task.dstIp}:${task.dstPort}): ${err.message}"
+                )
+            }
         }
     }
 
@@ -566,14 +593,18 @@ class TunPacketRouter(
     private fun handleUdpPacket(buffer: ByteArray, ip: IpPacketParser.Ipv4Packet) {
         val udp = IpPacketParser.parseUdp(buffer, ip) ?: return
         if (udp.payloadLength <= 0) return
-        val payload = buffer.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
-        statisticsManager.recordBytesSent(payload.size.toLong())
 
         if (udp.dstPort == 53) {
+            val payload = buffer.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
+            statisticsManager.recordBytesSent(payload.size.toLong())
             // Priority fast-lane exclusively for UDP port 53 DNS queries
             dnsOutboundChannel.trySend(OutboundTask.DnsQuery(payload, ip, udp.srcPort))
         } else {
+            // Silent QUIC / non-DNS UDP drop when UDPGW is unavailable so Chrome/apps fall back to TCP cleanly
+            if (udpgwDisabledForSession) return
             val relay = udpRelaySession ?: return
+            val payload = buffer.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
+            statisticsManager.recordBytesSent(payload.size.toLong())
             val flowKey = UdpFlowKey(ip.srcIp, udp.srcPort)
             udpFlowClients.putIfAbsent(flowKey, UdpClientEndpoints(ip.srcIpBytes, udp.srcPort))
             outboundChannel.trySend(

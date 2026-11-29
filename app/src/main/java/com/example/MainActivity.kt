@@ -495,7 +495,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onRemoveKnownHost = { host, port -> viewModel.removeKnownHost(host, port) },
                                         onNotify = { viewModel.postMessage(it) },
                                         onBack = { navController.popBackStack() },
-                                        isAdminMode = isAdminMode
+                                        isAdminMode = isAdminMode,
+                                        onBuildBotDiagnostic = { viewModel.buildSanitizedBotDiagnostic(selectedProfile) }
                                     )
                                 }
                                 composable<AioRoute.Settings> {

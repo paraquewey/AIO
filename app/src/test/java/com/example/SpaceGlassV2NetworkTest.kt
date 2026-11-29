@@ -4,10 +4,15 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Base64
 import androidx.room.Room
+import com.example.core.logger.AppLogger
 import com.example.core.network.AdaptiveNetworkTuner
+import com.example.core.network.BotBlackBoxRecorder
+import com.example.core.network.BotDiagnosticSanitizer
+import com.example.core.network.BotSupervisorSession
 import com.example.core.network.HardwareProfile
 import com.example.core.network.SignalQualityTier
 import com.example.core.network.SignalSnapshot
+import com.example.core.stats.StatisticsManager
 import com.example.data.database.AioDatabase
 import com.example.data.preferences.SettingsDataStore
 import com.example.data.remote.CatalogSyncOutcome
@@ -22,9 +27,12 @@ import com.example.data.security.KeystoreCryptoManager
 import com.example.data.security.SecretKeyProvider
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.AppSettings
+import com.example.domain.models.BotSupervisorMode
 import com.example.domain.models.DnsMode
 import com.example.domain.models.EngineFamily
 import com.example.domain.models.EngineTuningConfig
+import com.example.domain.models.LogEntry
+import com.example.domain.models.LogLevel
 import com.example.domain.models.NetworkPreset
 import com.example.domain.models.ProfileSecrets
 import com.example.domain.models.ServerHealthStatus
@@ -36,8 +44,10 @@ import com.example.domain.repositories.ProfileRepository
 import com.example.domain.repositories.SettingsRepository
 import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
+import com.example.engines.adapter.TunnelBotCallbacks
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
+import com.example.engines.http.RawTcpPayloadExecutor
 import com.example.engines.ssh.DynamicChannelLimiter
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.ui.theme.computeBitmapAverageLuminance
@@ -1177,5 +1187,314 @@ class SpaceGlassV2NetworkTest {
         assertTrue(queue.take().contentEquals(synAckControl))
         assertTrue(queue.take().contentEquals(bulk1))
         assertTrue(queue.take().contentEquals(bulk2))
+    }
+
+    @Test
+    fun `bot rule 1 resolves UnknownHostException via protected fallback tcp dns without penalizing tuning`() {
+        val dnsStub = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val dnsThread = thread(isDaemon = true) {
+            val client = runCatching { dnsStub.accept() }.getOrNull() ?: return@thread
+            client.use { sock ->
+                val dis = java.io.DataInputStream(sock.getInputStream())
+                val len = dis.readUnsignedShort()
+                val query = ByteArray(len)
+                dis.readFully(query)
+                val resp = buildValidDnsAResponse(query, "198.51.100.77", ttlSec = 60)
+                val out = sock.getOutputStream()
+                out.write((resp.size ushr 8) and 0xFF)
+                out.write(resp.size and 0xFF)
+                out.write(resp)
+                out.flush()
+            }
+        }
+
+        try {
+            val notices = mutableListOf<String>()
+            val resolution = RawTcpPayloadExecutor.resolveHostWithBotFallback(
+                host = "bug.operator.example",
+                waitMs = 20L,
+                systemLookup = { throw java.net.UnknownHostException("Temporary name resolution failure") },
+                fallbackDnsEndpoints = listOf("127.0.0.1" to dnsStub.localPort),
+                onBotNotice = { notices.add(it) }
+            )
+            assertTrue(resolution.waitedForInterface)
+            assertEquals("198.51.100.77", resolution.address.hostAddress)
+            assertEquals("127.0.0.1", resolution.fallbackResolver)
+            assertTrue(notices.any { it.contains("[BOT IA]") })
+        } finally {
+            runCatching { dnsStub.close() }
+            dnsThread.join(1_000L)
+        }
+    }
+
+    @Test
+    fun `bot rule 2 evicts idle channels, learns ceiling keeping peak window and buffer, and scales up after 25s`(): Unit = runBlocking {
+        val limiter = DynamicChannelLimiter(initialLimit = 10, reservedDnsSlots = 2)
+        // Normal traffic only takes 8 permits (reserving 2 for DNS priority)
+        repeat(8) { limiter.acquire(200L, isDnsPriority = false) }
+        var normalBlocked = false
+        try {
+            limiter.acquire(50L, isDnsPriority = false)
+        } catch (_: java.io.IOException) {
+            normalBlocked = true
+        }
+        assertTrue("2 slots must remain exclusively reserved for DNS priority", normalBlocked)
+        limiter.acquire(200L, isDnsPriority = true)
+        limiter.acquire(200L, isDnsPriority = true)
+        assertEquals(10, limiter.getActiveCount())
+
+        var nowMs = 1_000_000L
+        var evictedCalledMinIdle = -1L
+        val appliedConfigs = mutableListOf<EngineTuningConfig>()
+        val statsMgr = StatisticsManager()
+
+        val fakeEngine = object : TunnelEngine {
+            override val engineFamily = EngineFamily.SSH
+            override val engineName = "FakeBotEngine"
+            override val status: StateFlow<EngineStatus> = MutableStateFlow(EngineStatus.RUNNING)
+            override suspend fun validateConfiguration(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun initialize(context: EngineContext) = Unit
+            override suspend fun start(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun stop() = Unit
+            override suspend fun openTcpTunnel(targetHost: String, targetPort: Int) = error("unused")
+            override fun evictIdleChannels(minIdleMs: Long): Int {
+                evictedCalledMinIdle = minIdleMs
+                return 4
+            }
+            override fun getStatistics() = TunnelStatistics()
+            override fun release() = Unit
+        }
+
+        val session = BotSupervisorSession(
+            engine = fakeEngine,
+            dnsManager = DnsManager(),
+            statisticsManager = statsMgr,
+            originalDnsConfig = DnsManager.ResolvedDnsConfig(DnsMode.PLAIN_DNS, "94.140.14.15", "94.140.15.15", "https://dns.adguard-dns.com/dns-query"),
+            settingsProvider = { AppSettings(adaptiveAutoTuningEnabled = true, botSupervisorMode = BotSupervisorMode.SPEED_AND_STABILITY) },
+            hardwareProvider = { HardwareProfile(8, 2048L, 4096L, false, "RAM OK") },
+            signalProvider = { SignalSnapshot("Wi-Fi", isWifi = true, isCellular = false, signalBars = 4, tier = SignalQualityTier.STRONG) },
+            initialConfig = EngineTuningConfig(),
+            onUpdateEngineTuning = { appliedConfigs.add(it) },
+            onUpdateDnsConfig = {},
+            onDisableUdpgw = {},
+            onLiveConfigChanged = { _, _ -> },
+            onRestartTunnelSession = {},
+            onSessionSummaryFinalized = {},
+            timeProviderMs = { nowMs }
+        )
+        session.start(startLoop = false)
+
+        // Simulate VPS channel rejection at 18 active channels -> should evict idle & cap at 16 while keeping 512KB/32KB
+        session.onChannelSaturation(activeChannels = 18, maxChannels = 28, reason = "open failed")
+        assertEquals(1_000L, evictedCalledMinIdle)
+        val afterRejection = appliedConfigs.last()
+        assertEquals(16, afterRejection.maxConcurrentSshChannels)
+        assertEquals(512, afterRejection.sshWindowKb)
+        assertEquals(32, afterRejection.transferBufferKb)
+        assertTrue(afterRejection.tcpNoDelay)
+
+        // After 25s with no rejection, channels scale up by +2 -> 18
+        nowMs += 25_001L
+        session.evaluateTick()
+        assertEquals(18, appliedConfigs.last().maxConcurrentSshChannels)
+
+        session.stopAndFinalize()
+    }
+
+    @Test
+    fun `bot rule 3 switches dns live to 8_8_8_8 on 2 failures in 8s and restores original on probe recovery`(): Unit = runBlocking {
+        var nowMs = 2_000_000L
+        val dnsUpdates = mutableListOf<DnsManager.ResolvedDnsConfig>()
+        val dnsMgr = DnsManager()
+        val query = dnsMgr.buildSampleDnsQuery("cloudflare.com")
+        val validResp = buildValidDnsAResponse(query, "1.1.1.1", 60)
+
+        val fakeEngine = object : TunnelEngine {
+            override val engineFamily = EngineFamily.SSH
+            override val engineName = "FakeDnsProbeEngine"
+            override val status: StateFlow<EngineStatus> = MutableStateFlow(EngineStatus.RUNNING)
+            override suspend fun validateConfiguration(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun initialize(context: EngineContext) = Unit
+            override suspend fun start(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun stop() = Unit
+            override suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream {
+                val framed = ByteArrayOutputStream().apply {
+                    write((validResp.size ushr 8) and 0xFF)
+                    write(validResp.size and 0xFF)
+                    write(validResp)
+                }.toByteArray()
+                return object : TunnelStream {
+                    override val inputStream: InputStream = ByteArrayInputStream(framed)
+                    override val outputStream: OutputStream = ByteArrayOutputStream()
+                    override fun close() = Unit
+                }
+            }
+            override fun getStatistics() = TunnelStatistics()
+            override fun release() = Unit
+        }
+
+        val origDns = DnsManager.ResolvedDnsConfig(
+            dnsMode = DnsMode.DNS_OVER_HTTPS,
+            primaryDns = "94.140.14.15",
+            secondaryDns = "94.140.15.15",
+            dohUrl = "https://dns.adguard-dns.com/dns-query"
+        )
+        val session = BotSupervisorSession(
+            engine = fakeEngine,
+            dnsManager = dnsMgr,
+            statisticsManager = StatisticsManager(),
+            originalDnsConfig = origDns,
+            settingsProvider = { AppSettings(adaptiveAutoTuningEnabled = true, botAutoDnsFallbackEnabled = true) },
+            hardwareProvider = { HardwareProfile(8, 2048L, 4096L, false, "RAM OK") },
+            signalProvider = { SignalSnapshot("4G", isWifi = false, isCellular = true, signalBars = 4, tier = SignalQualityTier.STRONG) },
+            initialConfig = EngineTuningConfig(),
+            onUpdateEngineTuning = {},
+            onUpdateDnsConfig = { dnsUpdates.add(it) },
+            onDisableUdpgw = {},
+            onLiveConfigChanged = { _, _ -> },
+            onRestartTunnelSession = {},
+            onSessionSummaryFinalized = {},
+            timeProviderMs = { nowMs }
+        )
+        session.start(startLoop = false)
+
+        session.onDnsServerFailure("94.140.14.15", "timeout")
+        assertTrue(dnsUpdates.isEmpty())
+        nowMs += 2_000L
+        session.onDnsServerFailure("94.140.14.15", "EOF")
+        assertEquals(1, dnsUpdates.size)
+        assertEquals("8.8.8.8", dnsUpdates.last().primaryDns)
+        assertEquals("8.8.4.4", dnsUpdates.last().secondaryDns)
+        assertEquals("https://dns.google/dns-query", dnsUpdates.last().dohUrl)
+
+        // Advance 15s -> probe succeeds -> live restoration to 94.140.14.15
+        nowMs += 15_001L
+        session.evaluateTick()
+        assertEquals(2, dnsUpdates.size)
+        assertEquals("94.140.14.15", dnsUpdates.last().primaryDns)
+        assertEquals("https://dns.adguard-dns.com/dns-query", dnsUpdates.last().dohUrl)
+
+        session.stopAndFinalize()
+        dnsMgr.close()
+    }
+
+    @Test
+    fun `bot rule 4 and 5 handle udpgw disable, anti-bufferbloat queue bounds, zombie keepalive, and clean restart`(): Unit = runBlocking {
+        var nowMs = 3_000_000L
+        var udpgwDisabledCount = 0
+        var keepAliveSentCount = 0
+        val restartReasons = mutableListOf<String>()
+        val appliedConfigs = mutableListOf<EngineTuningConfig>()
+        val statsMgr = StatisticsManager()
+
+        val fakeEngine = object : TunnelEngine {
+            override val engineFamily = EngineFamily.SSH
+            override val engineName = "FakeZombieEngine"
+            override val status: StateFlow<EngineStatus> = MutableStateFlow(EngineStatus.RUNNING)
+            override suspend fun validateConfiguration(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun initialize(context: EngineContext) = Unit
+            override suspend fun start(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun stop() = Unit
+            override suspend fun openTcpTunnel(targetHost: String, targetPort: Int) = error("unused")
+            override suspend fun sendKeepAliveNow(): Boolean {
+                keepAliveSentCount++
+                return true
+            }
+            override fun getStatistics() = TunnelStatistics()
+            override fun release() = Unit
+        }
+
+        val session = BotSupervisorSession(
+            engine = fakeEngine,
+            dnsManager = DnsManager(),
+            statisticsManager = statsMgr,
+            originalDnsConfig = DnsManager.ResolvedDnsConfig(DnsMode.PLAIN_DNS, "1.1.1.1", "1.0.0.1", "https://cloudflare-dns.com/dns-query"),
+            settingsProvider = { AppSettings(adaptiveAutoTuningEnabled = true) },
+            hardwareProvider = { HardwareProfile(8, 2048L, 4096L, false, "RAM OK") },
+            signalProvider = { SignalSnapshot("Wi-Fi", isWifi = true, isCellular = false, signalBars = 4, tier = SignalQualityTier.STRONG) },
+            initialConfig = EngineTuningConfig(),
+            onUpdateEngineTuning = { appliedConfigs.add(it) },
+            onUpdateDnsConfig = {},
+            onDisableUdpgw = { udpgwDisabledCount++ },
+            onLiveConfigChanged = { _, _ -> },
+            onRestartTunnelSession = { reason -> restartReasons.add(reason) },
+            onSessionSummaryFinalized = {},
+            timeProviderMs = { nowMs }
+        )
+        session.start(startLoop = false)
+
+        // Rule 4: UDPGW disable callback is invoked exactly once even if signaled repeatedly
+        session.onUdpgwUnavailable(7300)
+        session.onUdpgwUnavailable(7300)
+        assertEquals(1, udpgwDisabledCount)
+
+        // Rule 5a: Simultaneous heavy download + interactive burst shrinks queue to 48 (within 48..96)
+        statsMgr.recordBytesReceived(250_000L)
+        statsMgr.recordBytesSent(24_000L)
+        statsMgr.setActiveTcpConnections(8)
+        statsMgr.publishSnapshotForTesting()
+        session.evaluateTick()
+        assertEquals(48, appliedConfigs.last().tunQueueCapacity)
+
+        // Rule 5b: Start TX-without-RX window -> >6s TX rising with 0 RX sends Keep-Alive -> +2.5s still 0 RX triggers clean restart
+        statsMgr.recordBytesSent(1_024L)
+        statsMgr.publishSnapshotForTesting()
+        session.evaluateTick()
+        assertEquals(0, keepAliveSentCount)
+
+        nowMs += 6_500L
+        statsMgr.recordBytesSent(1_024L)
+        statsMgr.publishSnapshotForTesting()
+        session.evaluateTick()
+        assertEquals(1, keepAliveSentCount)
+        assertTrue(restartReasons.isEmpty())
+
+        nowMs += 2_600L
+        statsMgr.recordBytesSent(512L)
+        statsMgr.publishSnapshotForTesting()
+        session.evaluateTick()
+        assertEquals(1, restartReasons.size)
+
+        val summary = session.stopAndFinalize()
+        assertTrue(summary.contains("[BOT IA • RESUMEN DE SESIÓN]"))
+    }
+
+    @Test
+    fun `bot black box deduplicates unknown errors and sanitizer scrubs credentials and payloads`() {
+        val recorder = BotBlackBoxRecorder { "canales=12/28, win=512KB, buf=32KB, cola=64, dns=8.8.8.8" }
+        // Repeat unknown errors with varying IPs, ports, and (+N repetidos) suffixes
+        recorder.onLogEmitted(LogEntry(1L, 1000L, LogLevel.ERROR, "SshTunnelEngine", "Fallo inesperado en socket 10.20.30.40:443 (+5 repetidos)"))
+        recorder.onLogEmitted(LogEntry(2L, 2000L, LogLevel.ERROR, "SshTunnelEngine", "Fallo inesperado en socket 192.168.1.9:8443"))
+        // Known Bot-handled message must be ignored by Black Box
+        recorder.onLogEmitted(LogEntry(3L, 3000L, LogLevel.WARN, "SshTunnelEngine", "Cola de canales SSH saturada (28/28 activos)"))
+
+        val captured = recorder.getCapturedAnomalies()
+        assertEquals(1, captured.size)
+        assertEquals(2, captured.first().count)
+        assertTrue(captured.first().signature.contains("<IP>:<PORT>"))
+
+        val profile = TunnelProfile(
+            id = "p-sec",
+            name = "Nodo Secreto",
+            protocol = TunnelProtocol.SSH,
+            host = "vpn.example.com",
+            port = 443,
+            username = "secret_user_abc",
+            rawHttpPayload = "GET /ws-secret-path HTTP/1.1[crlf]Host: [host][crlf]X-Auth: secret-hdr[crlf][crlf]"
+        )
+        val secrets = ProfileSecrets(password = "SuperPass#999")
+        val rawSummary = """
+            [BOT IA • RESUMEN DE SESIÓN]
+            Usuario: secret_user_abc · Clave: SuperPass#999
+            Payload: GET /ws-secret-path HTTP/1.1[crlf]Host: [host][crlf]X-Auth: secret-hdr[crlf][crlf]
+            Salidas desconocidas detectadas:
+              • ${recorder.formatForSessionSummary().first()}
+        """.trimIndent()
+
+        val sanitized = BotDiagnosticSanitizer.sanitizeSummary(rawSummary, profile, secrets)
+        assertFalse(sanitized.contains("secret_user_abc"))
+        assertFalse(sanitized.contains("SuperPass#999"))
+        assertFalse(sanitized.contains("/ws-secret-path"))
+        assertTrue(sanitized.contains("(x2)"))
     }
 }

@@ -63,6 +63,10 @@ class ConnectionManager(
         _activeLocalSocksPort.value = engine?.getLocalSocksPort()?.takeIf { it in 1..65535 }
     }
 
+    fun updateActiveDnsConfig(dnsConfig: DnsManager.ResolvedDnsConfig) {
+        activeDnsConfig = dnsConfig
+    }
+
     fun clearActiveTunnel() {
         activeEngine = null
         activeDnsConfig = null

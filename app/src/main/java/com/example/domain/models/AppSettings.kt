@@ -27,6 +27,21 @@ enum class NetworkPreset(val label: String, val subtitle: String) {
     CUSTOM("Personalizado", "Ajuste manual de parámetros del motor")
 }
 
+enum class BotSupervisorMode(val label: String, val subtitle: String) {
+    SPEED_AND_STABILITY(
+        "Velocidad + Estabilidad",
+        "Máxima velocidad sostenida con anti-bufferbloat y aprendizaje de canales"
+    ),
+    MAX_SPEED(
+        "Máxima Velocidad",
+        "Prioriza ventana 512 KB, búfer 32 KB y concurrencia agresiva"
+    ),
+    SHARED_VPS(
+        "VPS Compartido (Anti-Saturación)",
+        "Evicción inmediata de canales inactivos y tope dinámico conservador"
+    )
+}
+
 data class EngineTuningConfig(
     val transferBufferKb: Int = 16,
     val immediateFlush: Boolean = true,
@@ -118,6 +133,9 @@ data class AppSettings(
     val strictKillSwitch: Boolean = false,
     val tunQueueCapacity: Int = 64,
     val smartDnsCacheEnabled: Boolean = true,
+    val botSupervisorMode: BotSupervisorMode = BotSupervisorMode.SPEED_AND_STABILITY,
+    val botAutoDnsFallbackEnabled: Boolean = true,
+    val botConsoleLogsEnabled: Boolean = true,
     // Remote Encrypted Catalog Sync & Auto-Update State
     val lastAssignedServerNumber: Int = 0,
     val catalogSyncUrl: String = AppBuildMode.DEFAULT_RAW_CATALOG_URL,
@@ -199,6 +217,9 @@ data class AppSettings(
 
     fun restoreOptimalEngineDefaults(): AppSettings = applyNetworkPreset(NetworkPreset.BALANCED).copy(
         adaptiveAutoTuningEnabled = true,
+        botSupervisorMode = BotSupervisorMode.SPEED_AND_STABILITY,
+        botAutoDnsFallbackEnabled = true,
+        botConsoleLogsEnabled = true,
         bypassLan = true,
         strictTlsVerification = true
     )

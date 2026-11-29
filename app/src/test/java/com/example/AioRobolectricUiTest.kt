@@ -195,6 +195,13 @@ class AioRobolectricUiTest {
         composeRule.onNodeWithTag("home_console_button").performClick()
         composeRule.waitForIdle()
 
+        val botCopyNodes = composeRule.onAllNodesWithTag("console_copy_bot_diagnostic_button").fetchSemanticsNodes()
+        if (AppBuildMode.isAdminMode) {
+            assertEquals(1, botCopyNodes.size)
+        } else {
+            assertEquals(0, botCopyNodes.size)
+        }
+
         composeRule.onNodeWithTag("console_menu_button").performClick()
         composeRule.waitForIdle()
 
@@ -250,6 +257,9 @@ class AioRobolectricUiTest {
         }
         composeRule.onNodeWithTag("settings_adaptive_tuning_switch").performScrollTo().assertIsOn()
         composeRule.onNodeWithTag("settings_smart_dns_cache_switch").performScrollTo().assertIsOn()
+        composeRule.onNodeWithTag("bot_mode_shared_vps").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("settings_bot_dns_fallback_switch").performScrollTo().assertIsOn()
+        composeRule.onNodeWithTag("settings_bot_console_logs_switch").performScrollTo().assertIsOn()
     }
 
     @Test
