@@ -52,12 +52,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -150,17 +151,6 @@ fun DashboardScreen(
         targetValue = accentColor,
         animationSpec = tween(320),
         label = "dashboardAccent"
-    )
-
-    val pulseTransition = rememberInfiniteTransition(label = "powerPulse")
-    val pulseScale by pulseTransition.animateFloat(
-        initialValue = 1.0f,
-        targetValue = if (isConnected || isTransitioning) 1.12f else 1.02f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1250, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "powerPulseScale"
     )
 
     Box(
@@ -288,98 +278,14 @@ fun DashboardScreen(
             }
 
             // Hero Circular Glass Power Button
-            val buttonBorderBrush = Brush.linearGradient(
-                colors = if (isConnected) {
-                    listOf(SpaceEmerald, primaryAccent)
-                } else {
-                    listOf(primaryAccent, primaryAccent.copy(alpha = 0.75f), animatedAccent.copy(alpha = 0.7f))
-                }
+            HeroPowerButton(
+                isConnected = isConnected,
+                isTransitioning = isTransitioning,
+                isActiveOrTransitioning = connectionState.isActiveOrTransitioning,
+                primaryAccent = primaryAccent,
+                animatedAccent = animatedAccent,
+                onToggleConnection = onToggleConnection
             )
-            Box(
-                modifier = Modifier
-                    .padding(vertical = 4.dp)
-                    .size(188.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                // Outer radial halo
-                Box(
-                    modifier = Modifier
-                        .size(172.dp)
-                        .scale(pulseScale)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    (if (isConnected) SpaceEmerald else primaryAccent).copy(alpha = 0.28f),
-                                    Color.Transparent
-                                )
-                            )
-                        )
-                )
-
-                // Inner ring + interactive circular Glass core
-                Surface(
-                    modifier = Modifier
-                        .size(140.dp)
-                        .clip(CircleShape)
-                        .border(2.dp, buttonBorderBrush, CircleShape)
-                        .clickable(onClick = onToggleConnection)
-                        .testTag("dashboard_connect_button"),
-                    shape = CircleShape,
-                    color = if (isConnected) {
-                        SpaceEmerald.copy(alpha = 0.14f)
-                    } else {
-                        uiStyle.cardElevatedColor
-                    },
-                    contentColor = MaterialTheme.colorScheme.onSurface
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(CircleShape)
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(SpaceGlassHighlight, Color.Transparent)
-                                )
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        TextureOverlayLayer(
-                            texturePath = uiStyle.heroButtonTexturePath,
-                            textureVersion = uiStyle.heroButtonTextureVersion,
-                            textureAlpha = uiStyle.heroButtonTextureAlpha,
-                            scaleMode = TextureScaleMode.CROP,
-                            maxDimensionPx = TextureSlot.HERO_BUTTON.maxDimensionPx,
-                            isLightForeground = uiStyle.isLightForeground,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PowerSettingsNew,
-                                contentDescription = if (connectionState.isActiveOrTransitioning) {
-                                    "Desconectar VPN"
-                                } else {
-                                    "Conectar VPN"
-                                },
-                                tint = if (isConnected) SpaceEmerald else primaryAccent,
-                                modifier = Modifier.size(46.dp)
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = if (connectionState.isActiveOrTransitioning) "DETENER" else "CONECTAR",
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.sp
-                                ),
-                                color = if (isConnected) SpaceEmerald else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                }
-            }
 
             // Error Banner (if connection fails)
             AnimatedVisibility(visible = connectionState is ConnectionState.Error) {
@@ -757,17 +663,162 @@ fun DashboardScreen(
 }
 
 @Composable
+private fun HeroPowerButton(
+    isConnected: Boolean,
+    isTransitioning: Boolean,
+    isActiveOrTransitioning: Boolean,
+    primaryAccent: Color,
+    animatedAccent: Color,
+    onToggleConnection: () -> Unit
+) {
+    val uiStyle = LocalAioUiStyle.current
+    val pulseScaleState = if (isConnected || isTransitioning) {
+        val pulseTransition = rememberInfiniteTransition(label = "powerPulse")
+        pulseTransition.animateFloat(
+            initialValue = 1.0f,
+            targetValue = 1.12f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1250, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "powerPulseScale"
+        )
+    } else {
+        null
+    }
+
+    val buttonBorderBrush = remember(isConnected, primaryAccent, animatedAccent) {
+        Brush.linearGradient(
+            colors = if (isConnected) {
+                listOf(SpaceEmerald, primaryAccent)
+            } else {
+                listOf(primaryAccent, primaryAccent.copy(alpha = 0.75f), animatedAccent.copy(alpha = 0.7f))
+            }
+        )
+    }
+    val haloColor = (if (isConnected) SpaceEmerald else primaryAccent).copy(alpha = 0.28f)
+    val haloBrush = remember(haloColor) {
+        Brush.radialGradient(colors = listOf(haloColor, Color.Transparent))
+    }
+
+    Box(
+        modifier = Modifier
+            .padding(vertical = 4.dp)
+            .size(188.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        // Outer radial halo: scale applied in graphicsLayer to avoid recomposition ticks
+        Box(
+            modifier = Modifier
+                .size(172.dp)
+                .graphicsLayer {
+                    val s = pulseScaleState?.value ?: 1f
+                    scaleX = s
+                    scaleY = s
+                }
+                .clip(CircleShape)
+                .background(haloBrush)
+        )
+
+        // Inner ring + interactive circular Glass core
+        Surface(
+            modifier = Modifier
+                .size(140.dp)
+                .clip(CircleShape)
+                .border(2.dp, buttonBorderBrush, CircleShape)
+                .clickable(onClick = onToggleConnection)
+                .testTag("dashboard_connect_button"),
+            shape = CircleShape,
+            color = if (isConnected) {
+                SpaceEmerald.copy(alpha = 0.14f)
+            } else {
+                uiStyle.cardElevatedColor
+            },
+            contentColor = MaterialTheme.colorScheme.onSurface
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(SpaceGlassHighlight, Color.Transparent)
+                        )
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                TextureOverlayLayer(
+                    texturePath = uiStyle.heroButtonTexturePath,
+                    textureVersion = uiStyle.heroButtonTextureVersion,
+                    textureAlpha = uiStyle.heroButtonTextureAlpha,
+                    scaleMode = TextureScaleMode.CROP,
+                    maxDimensionPx = TextureSlot.HERO_BUTTON.maxDimensionPx,
+                    isLightForeground = uiStyle.isLightForeground,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PowerSettingsNew,
+                        contentDescription = if (isActiveOrTransitioning) {
+                            "Desconectar VPN"
+                        } else {
+                            "Conectar VPN"
+                        },
+                        tint = if (isConnected) SpaceEmerald else primaryAccent,
+                        modifier = Modifier.size(46.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = if (isActiveOrTransitioning) "DETENER" else "CONECTAR",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp
+                        ),
+                        color = if (isConnected) SpaceEmerald else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DashboardServerAuditCard(
     profile: TunnelProfile,
     modifier: Modifier = Modifier
 ) {
     val uiStyle = LocalAioUiStyle.current
-    val nowMillis = System.currentTimeMillis()
-    val effHealth = profile.effectiveHealthStatus(nowMillis)
-    val effReason = profile.effectiveHealthReason(nowMillis)
+    val auditSnapshot = remember(profile) {
+        val nowMillis = System.currentTimeMillis()
+        val effHealth = profile.effectiveHealthStatus(nowMillis)
+        val effReason = profile.effectiveHealthReason(nowMillis)
+        val expInfo = ServerAuditFormatters.formatExpiration(profile.expiresAtMillis, nowMillis)
+        val createdText = ServerAuditFormatters.formatTimestamp(profile.createdAtMillis)
+        val modifiedText = ServerAuditFormatters.formatModifiedOrUnchanged(
+            createdAtMillis = profile.createdAtMillis,
+            updatedAtMillis = profile.updatedAtMillis,
+            editCount = profile.editCount
+        )
+        val editCountText = ServerAuditFormatters.formatEditCount(profile.editCount)
+        val flagEmoji = inferCountryFlagForProfile(profile) ?: "🌐"
+        AuditSnapshot(
+            effHealth = effHealth,
+            effReason = effReason,
+            expInfo = expInfo,
+            createdText = createdText,
+            modifiedText = modifiedText,
+            editCountText = editCountText,
+            flagEmoji = flagEmoji
+        )
+    }
     val categoryLabel = profile.category.trim().ifBlank { "General" }
-    val flagEmoji = inferCountryFlagForProfile(profile) ?: "🌐"
-    val expInfo = ServerAuditFormatters.formatExpiration(profile.expiresAtMillis, nowMillis)
+    val effHealth = auditSnapshot.effHealth
+    val effReason = auditSnapshot.effReason
+    val flagEmoji = auditSnapshot.flagEmoji
+    val expInfo = auditSnapshot.expInfo
 
     val (healthColor, healthLabel) = when (effHealth) {
         ServerHealthStatus.WORKING -> {
@@ -866,21 +917,17 @@ private fun DashboardServerAuditCard(
         ) {
             AuditColumn(
                 label = "Creado",
-                value = ServerAuditFormatters.formatTimestamp(profile.createdAtMillis),
+                value = auditSnapshot.createdText,
                 modifier = Modifier.weight(1f)
             )
             AuditColumn(
                 label = "Modificado",
-                value = ServerAuditFormatters.formatModifiedOrUnchanged(
-                    createdAtMillis = profile.createdAtMillis,
-                    updatedAtMillis = profile.updatedAtMillis,
-                    editCount = profile.editCount
-                ),
+                value = auditSnapshot.modifiedText,
                 modifier = Modifier.weight(1f)
             )
             AuditColumn(
                 label = "Ediciones",
-                value = ServerAuditFormatters.formatEditCount(profile.editCount),
+                value = auditSnapshot.editCountText,
                 modifier = Modifier.weight(0.78f)
             )
         }
@@ -948,4 +995,14 @@ private fun AuditColumn(
         )
     }
 }
+
+private data class AuditSnapshot(
+    val effHealth: ServerHealthStatus,
+    val effReason: String?,
+    val expInfo: ServerAuditFormatters.ExpirationBadgeInfo?,
+    val createdText: String,
+    val modifiedText: String,
+    val editCountText: String,
+    val flagEmoji: String
+)
 

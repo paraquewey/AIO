@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -117,28 +118,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
-    val statistics by viewModel.statistics.collectAsStateWithLifecycle()
     val hostKeyChallenge by viewModel.pendingHostKeyChallenge.collectAsStateWithLifecycle()
-    val wifiProxyActivePort by viewModel.wifiProxyActivePort.collectAsStateWithLifecycle()
-    val isRefreshingExitIp by viewModel.isRefreshingExitIp.collectAsStateWithLifecycle()
-    val speedTestState by viewModel.speedTestState.collectAsStateWithLifecycle()
-    val stabilityState by viewModel.stabilityState.collectAsStateWithLifecycle()
-    val portScannerState by viewModel.portScannerState.collectAsStateWithLifecycle()
-    val dnsLeakReport by viewModel.dnsLeakReport.collectAsStateWithLifecycle()
-    val diagnosticResults by viewModel.diagnosticResults.collectAsStateWithLifecycle()
-    val knownHosts by viewModel.knownHostKeys.collectAsStateWithLifecycle()
-    val logs by viewModel.logs.collectAsStateWithLifecycle()
-    val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
-    val isMeasuringLatency by viewModel.isMeasuringLatency.collectAsStateWithLifecycle()
-    val adaptiveTuning by viewModel.adaptiveTuningState.collectAsStateWithLifecycle()
-    val keystoreAvailable by viewModel.keystoreHardwareAvailable.collectAsStateWithLifecycle()
-    val cloudAdminConfig by viewModel.cloudAdminConfig.collectAsStateWithLifecycle()
-    val isSyncingCatalog by viewModel.isSyncingCatalog.collectAsStateWithLifecycle()
-    val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
-    val catalogSyncError by viewModel.catalogSyncError.collectAsStateWithLifecycle()
-    val isPublishingCatalog by viewModel.isPublishingCatalog.collectAsStateWithLifecycle()
     val pendingAppUpdate by viewModel.pendingAppUpdate.collectAsStateWithLifecycle()
-    val apkDownloadProgress by viewModel.apkDownloadProgress.collectAsStateWithLifecycle()
     val userMessage by viewModel.userMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -398,6 +379,10 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                 startDestination = AioRoute.Home
                             ) {
                                 composable<AioRoute.Home> {
+                                    val statistics by viewModel.statistics.collectAsStateWithLifecycle()
+                                    val isRefreshingExitIp by viewModel.isRefreshingExitIp.collectAsStateWithLifecycle()
+                                    val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
+                                    val catalogSyncError by viewModel.catalogSyncError.collectAsStateWithLifecycle()
                                     DashboardScreen(
                                         connectionState = connectionState,
                                         profiles = profiles,
@@ -419,6 +404,11 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     )
                                 }
                                 composable<AioRoute.Servers> {
+                                    val isMeasuringLatency by viewModel.isMeasuringLatency.collectAsStateWithLifecycle()
+                                    val cloudAdminConfig by viewModel.cloudAdminConfig.collectAsStateWithLifecycle()
+                                    val isSyncingCatalog by viewModel.isSyncingCatalog.collectAsStateWithLifecycle()
+                                    val isPublishingCatalog by viewModel.isPublishingCatalog.collectAsStateWithLifecycle()
+                                    val catalogSyncError by viewModel.catalogSyncError.collectAsStateWithLifecycle()
                                     ServersScreen(
                                         profiles = profiles,
                                         selectedProfileId = selectedProfile?.id,
@@ -470,6 +460,10 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     }
                                 }
                                 composable<AioRoute.Analysis> {
+                                    val speedTestState by viewModel.speedTestState.collectAsStateWithLifecycle()
+                                    val stabilityState by viewModel.stabilityState.collectAsStateWithLifecycle()
+                                    val portScannerState by viewModel.portScannerState.collectAsStateWithLifecycle()
+                                    val dnsLeakReport by viewModel.dnsLeakReport.collectAsStateWithLifecycle()
                                     AnalysisScreen(
                                         connectionState = connectionState,
                                         selectedProfile = selectedProfile,
@@ -485,6 +479,9 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     )
                                 }
                                 composable<AioRoute.Diagnostics> {
+                                    val diagnosticResults by viewModel.diagnosticResults.collectAsStateWithLifecycle()
+                                    val logs by viewModel.logs.collectAsStateWithLifecycle()
+                                    val knownHosts by viewModel.knownHostKeys.collectAsStateWithLifecycle()
                                     DiagnosticsScreen(
                                         checks = diagnosticResults,
                                         logs = logs,
@@ -499,6 +496,9 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     )
                                 }
                                 composable<AioRoute.Settings> {
+                                    val wifiProxyActivePort by viewModel.wifiProxyActivePort.collectAsStateWithLifecycle()
+                                    val adaptiveTuning by viewModel.adaptiveTuningState.collectAsStateWithLifecycle()
+                                    val knownHosts by viewModel.knownHostKeys.collectAsStateWithLifecycle()
                                     SettingsScreen(
                                         settings = settings,
                                         wifiProxyActivePort = wifiProxyActivePort,
@@ -537,6 +537,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     )
                                 }
                                 composable<AioRoute.SharingBackgroundSettings> {
+                                    val wifiProxyActivePort by viewModel.wifiProxyActivePort.collectAsStateWithLifecycle()
                                     SharingBackgroundSettingsScreen(
                                         settings = settings,
                                         wifiProxyActivePort = wifiProxyActivePort,
@@ -546,6 +547,8 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     )
                                 }
                                 composable<AioRoute.SecuritySettings> {
+                                    val keystoreAvailable by viewModel.keystoreHardwareAvailable.collectAsStateWithLifecycle()
+                                    val knownHosts by viewModel.knownHostKeys.collectAsStateWithLifecycle()
                                     SecuritySettingsScreen(
                                         settings = settings,
                                         keystoreAvailable = keystoreAvailable,
@@ -566,8 +569,12 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     composable<AioRoute.ProfileEditor> { entry ->
                                         val args = entry.toRoute<AioRoute.ProfileEditor>()
                                         val existing = profiles.firstOrNull { it.id == args.profileId }
-                                        val existingSecrets = remember(args.profileId) {
-                                            args.profileId?.let { viewModel.loadSecretsForEditor(it) }
+                                        val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
+                                        val existingSecrets by produceState(
+                                            initialValue = com.example.domain.models.ProfileSecrets(),
+                                            key1 = args.profileId
+                                        ) {
+                                            value = args.profileId?.let { viewModel.loadSecretsForEditorAsync(it) }
                                                 ?: com.example.domain.models.ProfileSecrets()
                                         }
                                         ProfileEditorScreen(
@@ -598,6 +605,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                 }
 
                 pendingAppUpdate?.let { update ->
+                    val apkDownloadProgress by viewModel.apkDownloadProgress.collectAsStateWithLifecycle()
                     AppUpdateDialog(
                         update = update,
                         downloadProgress = apkDownloadProgress,

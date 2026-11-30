@@ -62,6 +62,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,6 +94,9 @@ import com.example.ui.theme.SpaceAmber
 import com.example.ui.theme.SpaceCoral
 import com.example.ui.theme.SpaceCyan
 import com.example.ui.theme.SpaceEmerald
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -352,14 +356,26 @@ fun SharingBackgroundSettingsScreen(
         }
     }
 
-    var localInterfaceIps by remember { mutableStateOf(LocalNetworkHelper.getActiveInterfaceAddresses()) }
+    val coroutineScope = rememberCoroutineScope()
+    var localInterfaceIps by remember { mutableStateOf<List<LocalNetworkHelper.LocalAddressCandidate>>(emptyList()) }
     var isIgnoringBatteryOpt by remember { mutableStateOf(checkIgnoringBatteryOptimizations(context)) }
+    val refreshLocalIps: () -> Unit = {
+        coroutineScope.launch {
+            localInterfaceIps = withContext(Dispatchers.IO) {
+                LocalNetworkHelper.getActiveInterfaceAddresses()
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshLocalIps()
+    }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isIgnoringBatteryOpt = checkIgnoringBatteryOptimizations(context)
-                localInterfaceIps = LocalNetworkHelper.getActiveInterfaceAddresses()
+                refreshLocalIps()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -385,7 +401,7 @@ fun SharingBackgroundSettingsScreen(
                 checked = settings.wifiProxyShareEnabled,
                 testTag = "settings_wifi_proxy_switch"
             ) { enabled ->
-                localInterfaceIps = LocalNetworkHelper.getActiveInterfaceAddresses()
+                refreshLocalIps()
                 onUpdateSettings { it.copy(wifiProxyShareEnabled = enabled) }
             }
 
@@ -476,9 +492,7 @@ fun SharingBackgroundSettingsScreen(
                         }
                         Row {
                             IconButton(
-                                onClick = {
-                                    localInterfaceIps = LocalNetworkHelper.getActiveInterfaceAddresses()
-                                },
+                                onClick = refreshLocalIps,
                                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             ) {
                                 Icon(

@@ -185,8 +185,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
-        refreshKnownHosts()
         viewModelScope.launch(Dispatchers.IO) {
+            _knownHostKeys.value = hostKeyStore.getAllRecords()
             _keystoreHardwareAvailable.value = app.cryptoManager.isKeystoreHardwareAvailable()
             _cloudAdminConfig.value = cloudAdminStore.load()
             profileRepo.backfillMissingServerNumbers()
@@ -269,8 +269,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadSecretsForEditor(profileId: String): ProfileSecrets =
-        profileRepo.getSecrets(profileId)
+    suspend fun loadSecretsForEditorAsync(profileId: String): ProfileSecrets =
+        withContext(Dispatchers.IO) {
+            profileRepo.getSecrets(profileId)
+        }
 
     fun duplicateProfile(profileId: String) {
         viewModelScope.launch {

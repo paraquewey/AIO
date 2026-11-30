@@ -201,15 +201,9 @@ fun AioTunnelTheme(
         buildForegroundTextShadow(isLightForeground = isLightForeground, hasCustomBackground = hasCustomBackground)
     }
 
-    val titleFontResult = remember(titleFontPath, titleFontVersion) {
-        loadSafeFontFamily(titleFontPath)
-    }
-    val bodyFontResult = remember(bodyFontPath, bodyFontVersion) {
-        loadSafeFontFamily(bodyFontPath)
-    }
-    val terminalFontResult = remember(terminalFontPath, terminalFontVersion) {
-        loadSafeFontFamily(terminalFontPath)
-    }
+    val titleFontResult = rememberSafeFontFamily(titleFontPath, titleFontVersion)
+    val bodyFontResult = rememberSafeFontFamily(bodyFontPath, bodyFontVersion)
+    val terminalFontResult = rememberSafeFontFamily(terminalFontPath, terminalFontVersion)
 
     LaunchedEffect(titleFontResult.errorMessage) {
         titleFontResult.errorMessage?.let(onFontWarning)

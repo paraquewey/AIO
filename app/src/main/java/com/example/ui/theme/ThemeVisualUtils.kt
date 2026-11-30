@@ -341,6 +341,8 @@ fun isValidFontFile(file: File): Boolean {
     }.getOrDefault(false)
 }
 
+private val fontLoadCache: LruCache<String, FontLoadResult> = LruCache(12)
+
 fun loadSafeFontFamily(path: String?): FontLoadResult {
     if (path.isNullOrBlank()) return FontLoadResult(fontFamily = null, errorMessage = null)
     val file = File(path)
@@ -359,6 +361,36 @@ fun loadSafeFontFamily(path: String?): FontLoadResult {
             errorMessage = "No se pudo aplicar la fuente (${t.message ?: "error de lectura"}). Se usa la fuente predeterminada."
         )
     }
+}
+
+@Composable
+fun rememberSafeFontFamily(path: String?, version: Long): FontLoadResult {
+    val cacheKey = if (path.isNullOrBlank()) null else "$path|$version"
+    val initial = remember(cacheKey) {
+        if (cacheKey == null) {
+            FontLoadResult(fontFamily = null, errorMessage = null)
+        } else {
+            fontLoadCache.get(cacheKey) ?: FontLoadResult(fontFamily = null, errorMessage = null)
+        }
+    }
+    val state by produceState(
+        initialValue = initial,
+        key1 = path,
+        key2 = version
+    ) {
+        value = if (cacheKey == null) {
+            FontLoadResult(fontFamily = null, errorMessage = null)
+        } else {
+            fontLoadCache.get(cacheKey) ?: withContext(Dispatchers.IO) {
+                loadSafeFontFamily(path).also { loaded ->
+                    if (loaded.fontFamily != null) {
+                        fontLoadCache.put(cacheKey, loaded)
+                    }
+                }
+            }
+        }
+    }
+    return state
 }
 
 fun extractFontDisplayName(path: String?): String? {

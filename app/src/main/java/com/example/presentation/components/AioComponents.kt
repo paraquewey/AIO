@@ -284,19 +284,6 @@ fun SshHostKeyDialog(
     )
 }
 
-fun formatBytes(bytes: Long): String = when {
-    bytes >= 1_073_741_824 -> String.format("%.2f GB", bytes / 1_073_741_824.0)
-    bytes >= 1_048_576 -> String.format("%.2f MB", bytes / 1_048_576.0)
-    bytes >= 1024 -> String.format("%.1f KB", bytes / 1024.0)
-    else -> "$bytes B"
-}
-
-fun formatSpeed(bytesPerSec: Long): String = when {
-    bytesPerSec >= 1_048_576 -> String.format("%.2f MB/s", bytesPerSec / 1_048_576.0)
-    bytesPerSec >= 1024 -> String.format("%.1f KB/s", bytesPerSec / 1024.0)
-    else -> "$bytesPerSec B/s"
-}
-
 fun formatDuration(seconds: Long): String {
     val h = seconds / 3600
     val m = (seconds % 3600) / 60

@@ -20,6 +20,12 @@
 -keep class * extends androidx.room.RoomDatabase
 -dontwarn androidx.room.**
 
+# Keep WorkManager worker constructor invoked via reflection
+-keep class com.example.data.remote.CatalogSyncWorker { <init>(android.content.Context, androidx.work.WorkerParameters); }
+
+# Keep type-safe Navigation Compose route types
+-keep class com.example.presentation.navigation.** { *; }
+
 # OkHttp optional platform warnings
 -dontwarn okio.**
 -dontwarn okhttp3.**

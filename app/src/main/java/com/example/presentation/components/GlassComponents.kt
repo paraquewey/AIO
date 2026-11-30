@@ -2,7 +2,6 @@ package com.example.presentation.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,6 +18,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -100,54 +100,67 @@ fun SpaceGlassBackground(
             )
         }
 
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val w = size.width
-            val h = size.height
-
-            // Subtle diffused radial nebula glows behind connection hero area
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(topGlowColor, Color.Transparent),
-                    center = Offset(w * 0.5f, h * 0.27f),
-                    radius = w * 0.85f
-                ),
-                radius = w * 0.85f,
-                center = Offset(w * 0.5f, h * 0.27f)
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(secondaryGlowColor, Color.Transparent),
-                    center = Offset(w * 0.82f, h * 0.72f),
-                    radius = w * 0.65f
-                ),
-                radius = w * 0.65f,
-                center = Offset(w * 0.82f, h * 0.72f)
-            )
-
-            // Faint space star-dot grid only when default space wallpaper is active
-            if (customBitmap == null) {
-                val stepPx = 38.dp.toPx()
-                val dotColor = if (useLightTheme) {
-                    Color(0xFF394168).copy(alpha = 0.06f)
-                } else {
-                    Color.White.copy(alpha = 0.045f)
-                }
-                var y = stepPx * 0.5f
-                var row = 0
-                while (y < h) {
-                    var x = stepPx * 0.5f
-                    var col = 0
-                    while (x < w) {
-                        val radius = if ((row + col) % 7 == 0) 1.35.dp.toPx() else 0.75.dp.toPx()
-                        drawCircle(color = dotColor, radius = radius, center = Offset(x, y))
-                        x += stepPx
-                        col++
+        val showStarGrid = customBitmap == null
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val topCenter = Offset(w * 0.5f, h * 0.27f)
+                    val topRadius = w * 0.85f
+                    val topBrush = Brush.radialGradient(
+                        colors = listOf(topGlowColor, Color.Transparent),
+                        center = topCenter,
+                        radius = topRadius.coerceAtLeast(1f)
+                    )
+                    val secCenter = Offset(w * 0.82f, h * 0.72f)
+                    val secRadius = w * 0.65f
+                    val secBrush = Brush.radialGradient(
+                        colors = listOf(secondaryGlowColor, Color.Transparent),
+                        center = secCenter,
+                        radius = secRadius.coerceAtLeast(1f)
+                    )
+                    val starDots = if (showStarGrid && w > 0f && h > 0f) {
+                        val stepPx = 38.dp.toPx()
+                        val largeR = 1.35.dp.toPx()
+                        val smallR = 0.75.dp.toPx()
+                        val dotColor = if (useLightTheme) {
+                            Color(0xFF394168).copy(alpha = 0.06f)
+                        } else {
+                            Color.White.copy(alpha = 0.045f)
+                        }
+                        val points = ArrayList<Pair<Offset, Float>>()
+                        var y = stepPx * 0.5f
+                        var row = 0
+                        while (y < h) {
+                            var x = stepPx * 0.5f
+                            var col = 0
+                            while (x < w) {
+                                val radius = if ((row + col) % 7 == 0) largeR else smallR
+                                points.add(Offset(x, y) to radius)
+                                x += stepPx
+                                col++
+                            }
+                            y += stepPx
+                            row++
+                        }
+                        dotColor to points
+                    } else {
+                        null
                     }
-                    y += stepPx
-                    row++
+                    onDrawBehind {
+                        drawCircle(brush = topBrush, radius = topRadius, center = topCenter)
+                        drawCircle(brush = secBrush, radius = secRadius, center = secCenter)
+                        starDots?.let { (dotColor, points) ->
+                            for (i in points.indices) {
+                                val (center, radius) = points[i]
+                                drawCircle(color = dotColor, radius = radius, center = center)
+                            }
+                        }
+                    }
                 }
-            }
-        }
+        )
         content()
     }
 }
