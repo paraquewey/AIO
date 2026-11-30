@@ -90,10 +90,16 @@ data class EngineContext(
     val tuningConfig: EngineTuningConfig = EngineTuningConfig()
 )
 
+data class LocalSocks5UpstreamEndpoint(
+    val host: String = "127.0.0.1",
+    val port: Int
+)
+
 interface TunnelEngine {
     val engineFamily: EngineFamily
     val engineName: String
     val status: StateFlow<EngineStatus>
+    val supportsLocalSocks5Upstream: Boolean get() = false
 
     suspend fun validateConfiguration(profile: TunnelProfile, secrets: ProfileSecrets): Result<Unit>
     suspend fun initialize(context: EngineContext)
@@ -102,7 +108,8 @@ interface TunnelEngine {
     suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream
     suspend fun openUdpRelay(): UdpRelaySession? = null
     fun updateTuning(config: EngineTuningConfig) {}
-    fun getLocalSocksPort(): Int? = null
+    fun getLocalSocks5Upstream(): LocalSocks5UpstreamEndpoint? = null
+    fun getLocalSocksPort(): Int? = getLocalSocks5Upstream()?.port
     fun getServerBanner(): String? = null
     fun getStatistics(): TunnelStatistics
     fun release()

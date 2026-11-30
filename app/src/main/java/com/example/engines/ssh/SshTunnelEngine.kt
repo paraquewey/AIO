@@ -14,6 +14,7 @@ import com.example.domain.models.TunnelProtocol
 import com.example.domain.models.TunnelStatistics
 import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
+import com.example.engines.adapter.LocalSocks5UpstreamEndpoint
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
 import com.example.engines.adapter.UdpRelaySession
@@ -220,6 +221,7 @@ class SshTunnelEngine(
 ) : TunnelEngine {
     override val engineFamily: EngineFamily = EngineFamily.SSH
     override val engineName: String = "JSch SSH2 Engine (Direct & Jump Host)"
+    override val supportsLocalSocks5Upstream: Boolean = true
 
     private val _status = MutableStateFlow(EngineStatus.IDLE)
     override val status: StateFlow<EngineStatus> = _status.asStateFlow()
@@ -614,7 +616,12 @@ class SshTunnelEngine(
         }
     }
 
-    override fun getLocalSocksPort(): Int? = localSocksServer?.localPort?.takeIf { it > 0 }
+    override fun getLocalSocks5Upstream(): LocalSocks5UpstreamEndpoint? =
+        localSocksServer?.localPort?.takeIf { it in 1..65535 }?.let { port ->
+            LocalSocks5UpstreamEndpoint(host = "127.0.0.1", port = port)
+        }
+
+    internal fun getLocalSocksServer(): LocalSocks5Server? = localSocksServer
 
     override fun getServerBanner(): String? = lastServerBanner
 

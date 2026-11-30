@@ -18,9 +18,10 @@ import com.example.MainActivity
 import com.example.R
 import com.example.core.logger.AppLogger
 import com.example.core.network.VpnRouteHelper
+import com.example.core.network.VpnSplitTunnelHelper
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.ServerMessageMode
-import com.example.domain.models.SplitTunnelMode
+import com.example.domain.models.TunEngineMode
 import com.example.domain.models.TunnelProfile
 import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
@@ -29,7 +30,10 @@ import com.example.engines.proxy.WifiShareProxyServer
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.vpn.monitor.NetworkMonitor
 import com.example.vpn.tun.DnsManager
-import com.example.vpn.tun.TunPacketRouter
+import com.example.vpn.tun.HevTunBackend
+import com.example.vpn.tun.KotlinTunBackend
+import com.example.vpn.tun.TunBackendStartResult
+import com.example.vpn.tun.TunPacketBackend
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -45,8 +49,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 class AioVpnService : VpnService() {
 
@@ -54,7 +60,7 @@ class AioVpnService : VpnService() {
     private val vpnLifecycleMutex = Mutex()
     private val wifiProxyMutex = Mutex()
     private var tunInterface: ParcelFileDescriptor? = null
-    private var packetRouter: TunPacketRouter? = null
+    private var tunBackend: TunPacketBackend? = null
     private var activeEngine: TunnelEngine? = null
     private var networkMonitor: NetworkMonitor? = null
     private var wifiShareProxy: WifiShareProxyServer? = null
@@ -195,7 +201,18 @@ class AioVpnService : VpnService() {
 
         // Establish Android TUN interface AFTER engine authentication succeeds
         val effectiveBypassLan = !appSettings.strictKillSwitch && appSettings.bypassLan && profile.bypassLan
-        val tunFd = establishTunInterface(profile, dnsConfig, effectiveBypassLan)
+        val useHevCandidate = appSettings.tunEngineMode == TunEngineMode.HEV_NATIVE &&
+            engine.supportsLocalSocks5Upstream &&
+            engine.getLocalSocks5Upstream() != null
+        if (appSettings.tunEngineMode == TunEngineMode.HEV_NATIVE && !useHevCandidate) {
+            AppLogger.info(
+                TAG,
+                "Motor Hev omitido para ${engine.engineName} (sin soporte SOCKS5 local); usando KotlinTunBackend."
+            )
+        }
+        // Strict IPv6 policy: keep IPv6 disabled when Hev is selected until full IPv6 upstream + DNSv6 + routes are verified.
+        val effectiveEnableIpv6 = profile.enableIpv6 && !useHevCandidate
+        val tunFd = establishTunInterface(profile, dnsConfig, effectiveBypassLan, effectiveEnableIpv6)
         if (tunFd == null) {
             (engine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
             engine.stop()
@@ -213,23 +230,77 @@ class AioVpnService : VpnService() {
         reconnectAttempt = 0
         statsMgr.startSession()
 
-        val router = TunPacketRouter(
-            tunFd = tunFd,
-            profile = profile,
-            dnsConfig = dnsConfig,
-            engine = engine,
-            dnsManager = dnsManager,
-            statisticsManager = statsMgr,
-            initialTuning = tuningConfig,
-            onUdpgwStatusChanged = { available ->
-                app.adaptiveNetworkTuner.recordUdpgwStatus(available)
-            },
-            onThroughputSample = { bytesPerSec ->
-                app.adaptiveNetworkTuner.recordDataMetrics(throughputBytesPerSec = bytesPerSec)
+        val kotlinBackendFactory = {
+            KotlinTunBackend(
+                profile = profile,
+                dnsConfig = dnsConfig,
+                engine = engine,
+                dnsManager = dnsManager,
+                statisticsManager = statsMgr,
+                initialTuning = tuningConfig,
+                onUdpgwStatusChanged = { available ->
+                    app.adaptiveNetworkTuner.recordUdpgwStatus(available)
+                },
+                onThroughputSample = { bytesPerSec ->
+                    app.adaptiveNetworkTuner.recordDataMetrics(throughputBytesPerSec = bytesPerSec)
+                }
+            )
+        }
+
+        var selectedBackend: TunPacketBackend? = null
+        if (useHevCandidate) {
+            val hevBackend = HevTunBackend(
+                configDir = cacheDir,
+                profile = profile,
+                dnsConfig = dnsConfig,
+                engine = engine,
+                dnsManager = dnsManager,
+                statisticsManager = statsMgr,
+                verboseLogs = appSettings.verboseDebugLogs,
+                onUdpgwStatusChanged = { available ->
+                    app.adaptiveNetworkTuner.recordUdpgwStatus(available)
+                },
+                onThroughputSample = { bytesPerSec ->
+                    app.adaptiveNetworkTuner.recordDataMetrics(throughputBytesPerSec = bytesPerSec)
+                }
+            )
+            when (val res = hevBackend.start(tunFd)) {
+                is TunBackendStartResult.Started -> {
+                    selectedBackend = hevBackend
+                }
+                is TunBackendStartResult.Failed -> {
+                    if (!res.originalTunFdIntact) {
+                        val errMsg = "Error crítico al iniciar HevTunBackend (${res.reason}); abortando para proteger el TUN."
+                        AppLogger.error(TAG, errMsg, res.cause)
+                        disconnectLocked(userRequested = false)
+                        connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
+                        stopForegroundAndSelf()
+                        return@withLock
+                    }
+                    AppLogger.warn(TAG, "HevTunBackend no disponible (${res.reason}); activando respaldo KotlinTunBackend.")
+                }
             }
-        )
-        packetRouter = router
-        router.start()
+        }
+
+        if (selectedBackend == null) {
+            val kotlinBackend = kotlinBackendFactory()
+            when (val res = kotlinBackend.start(tunFd)) {
+                is TunBackendStartResult.Started -> {
+                    selectedBackend = kotlinBackend
+                }
+                is TunBackendStartResult.Failed -> {
+                    val errMsg = res.reason
+                    AppLogger.error(TAG, "No se pudo iniciar KotlinTunBackend: $errMsg", res.cause)
+                    disconnectLocked(userRequested = false)
+                    connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
+                    stopForegroundAndSelf()
+                    return@withLock
+                }
+            }
+        }
+
+        tunBackend = selectedBackend
+        AppLogger.info(TAG, "Plano de datos TUN activo: ${selectedBackend.backendName}")
         connMgr.setActiveTunnel(engine, dnsConfig)
         connMgr.setLocalSocksPort(engine.getLocalSocksPort())
         connMgr.resetRetryCounter()
@@ -328,7 +399,7 @@ class AioVpnService : VpnService() {
                     bypassFlag.set(!settings.strictKillSwitch && settings.bypassLan && profileBypassLan)
                     if (!disconnectingFlag && activeEngine === engine) {
                         engine.updateTuning(tuning)
-                        packetRouter?.updateTuning(tuning)
+                        tunBackend?.updateTuning(tuning)
                         dnsManager.updateTuning(tuning)
                         if (settings.wakeLockEnabled) {
                             acquireVpnWakeLock()
@@ -428,7 +499,8 @@ class AioVpnService : VpnService() {
     private fun establishTunInterface(
         profile: TunnelProfile,
         dnsConfig: DnsManager.ResolvedDnsConfig,
-        bypassLan: Boolean
+        bypassLan: Boolean,
+        enableIpv6: Boolean
     ): ParcelFileDescriptor? {
         return runCatching {
             val tunLocalIp = VpnRouteHelper.sanitizeIpv4Address(DEFAULT_TUN_IPV4) ?: DEFAULT_TUN_IPV4
@@ -519,7 +591,7 @@ class AioVpnService : VpnService() {
                 builder.addRoute("0.0.0.0", 0)
             }
 
-            if (profile.enableIpv6) {
+            if (enableIpv6) {
                 runCatching {
                     builder.addAddress("fd89:1122:3344::2", 126)
                     builder.addRoute("::", 0)
@@ -528,21 +600,21 @@ class AioVpnService : VpnService() {
                 }
             }
 
-            // Recursive loop protection: NEVER route AIO Tunnel VPN's own sockets back into TUN!
-            runCatching { builder.addDisallowedApplication(packageName) }
-
-            // Per-app Split Tunneling
-            when (profile.splitTunnelMode) {
-                SplitTunnelMode.ALL_APPS -> Unit
-                SplitTunnelMode.INCLUDE_SELECTED -> {
-                    profile.splitTunnelPackages
-                        .filter { it != packageName }
-                        .forEach { pkg -> runCatching { builder.addAllowedApplication(pkg) } }
+            // Per-app Split Tunneling (mutually exclusive: never mix addAllowedApplication & addDisallowedApplication)
+            val splitPlan = VpnSplitTunnelHelper.computePlan(
+                selfPackageName = packageName,
+                mode = profile.splitTunnelMode,
+                selectedPackages = profile.splitTunnelPackages
+            )
+            splitPlan.fallbackWarning?.let { AppLogger.warn(TAG, it) }
+            splitPlan.disallowedPackages.forEach { pkg ->
+                runCatching { builder.addDisallowedApplication(pkg) }.onFailure { err ->
+                    AppLogger.warn(TAG, "addDisallowedApplication($pkg) falló: ${err.message}")
                 }
-                SplitTunnelMode.EXCLUDE_SELECTED -> {
-                    profile.splitTunnelPackages
-                        .filter { it != packageName }
-                        .forEach { pkg -> runCatching { builder.addDisallowedApplication(pkg) } }
+            }
+            splitPlan.allowedPackages.forEach { pkg ->
+                runCatching { builder.addAllowedApplication(pkg) }.onFailure { err ->
+                    AppLogger.warn(TAG, "addAllowedApplication($pkg) falló: ${err.message}")
                 }
             }
 
@@ -614,8 +686,8 @@ class AioVpnService : VpnService() {
         notificationUpdaterJob = null
         networkMonitor?.stop()
         networkMonitor = null
-        packetRouter?.stop()
-        packetRouter = null
+        runCatching { tunBackend?.stop() }
+        tunBackend = null
         runCatching { tunInterface?.close() }
         tunInterface = null
         (activeEngine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
@@ -651,8 +723,17 @@ class AioVpnService : VpnService() {
         wifiShareProxy = null
         notificationUpdaterJob?.cancel()
         networkMonitor?.stop()
-        packetRouter?.stop()
+        val activeBackend = tunBackend
+        tunBackend = null
+        if (activeBackend != null) {
+            runCatching {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(800L) { activeBackend.stop() }
+                }
+            }
+        }
         runCatching { tunInterface?.close() }
+        tunInterface = null
         (activeEngine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
         runCatching { activeEngine?.release() }
         activeEngine = null

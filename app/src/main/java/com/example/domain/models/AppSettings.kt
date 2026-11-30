@@ -27,6 +27,17 @@ enum class NetworkPreset(val label: String, val subtitle: String) {
     CUSTOM("Personalizado", "Ajuste manual de parámetros del motor")
 }
 
+enum class TunEngineMode(val label: String, val subtitle: String) {
+    KOTLIN_TUN(
+        label = "Kotlin TUN (Predeterminado)",
+        subtitle = "Router estable en Kotlin con soporte completo y DNS Fast-Lane"
+    ),
+    HEV_NATIVE(
+        label = "Hev Nativo (C / lwIP)",
+        subtitle = "Motor nativo opcional para SSH vía SOCKS5 local (respaldo automático a Kotlin)"
+    )
+}
+
 data class EngineTuningConfig(
     val transferBufferKb: Int = 16,
     val immediateFlush: Boolean = true,
@@ -118,6 +129,7 @@ data class AppSettings(
     val strictKillSwitch: Boolean = false,
     val tunQueueCapacity: Int = 64,
     val smartDnsCacheEnabled: Boolean = true,
+    val tunEngineMode: TunEngineMode = TunEngineMode.KOTLIN_TUN,
     // Remote Encrypted Catalog Sync & Auto-Update State
     val lastAssignedServerNumber: Int = 0,
     val catalogSyncUrl: String = AppBuildMode.DEFAULT_RAW_CATALOG_URL,
@@ -200,7 +212,8 @@ data class AppSettings(
     fun restoreOptimalEngineDefaults(): AppSettings = applyNetworkPreset(NetworkPreset.BALANCED).copy(
         adaptiveAutoTuningEnabled = true,
         bypassLan = true,
-        strictTlsVerification = true
+        strictTlsVerification = true,
+        tunEngineMode = TunEngineMode.KOTLIN_TUN
     )
 
     fun restoreFactoryUiDefaults(): AppSettings = copy(

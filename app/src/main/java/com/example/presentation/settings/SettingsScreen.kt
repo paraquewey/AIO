@@ -65,11 +65,14 @@ import com.example.data.preferences.SettingsDataStore
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
 import com.example.domain.models.NetworkPreset
+import com.example.domain.models.TunEngineMode
 import com.example.presentation.components.GlassCard
 import com.example.ui.theme.LocalAioUiStyle
 import com.example.ui.theme.SpaceAmber
 import com.example.ui.theme.SpaceCyan
 import com.example.ui.theme.SpaceEmerald
+import com.example.vpn.tun.HevNativeAvailability
+import com.example.vpn.tun.HevReflectiveBridge
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -98,6 +101,7 @@ fun SettingsScreen(
         settings.toEngineTuningConfig()
     }
     val manualEnabled = !settings.adaptiveAutoTuningEnabled
+    val hevAvailability = remember { HevReflectiveBridge.probeAvailability() }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -222,6 +226,58 @@ fun SettingsScreen(
                             .padding(top = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                        // TUN Data-Plane Engine Selector (Kotlin TUN vs Optional Hev Native)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Motor de plano de datos TUN",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = SpaceCyan
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                TunEngineMode.entries.forEach { mode ->
+                                    val selected = settings.tunEngineMode == mode
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            onUpdateSettings { it.copy(tunEngineMode = mode) }
+                                        },
+                                        label = {
+                                            Text(
+                                                when (mode) {
+                                                    TunEngineMode.KOTLIN_TUN -> "Kotlin TUN"
+                                                    TunEngineMode.HEV_NATIVE -> "Hev Nativo (SSH)"
+                                                }
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .sizeIn(minHeight = 48.dp)
+                                            .testTag("settings_tun_engine_${mode.name.lowercase()}")
+                                    )
+                                }
+                            }
+                            val statusText = when (hevAvailability) {
+                                is HevNativeAvailability.Available ->
+                                    "Librería nativa Hev detectada. Activa solo en perfiles SSH; otros protocolos usan Kotlin TUN."
+                                is HevNativeAvailability.Unavailable ->
+                                    "Motor nativo Hev no disponible (${hevAvailability.reason}). Se usará respaldo Kotlin TUN automáticamente."
+                            }
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (hevAvailability is HevNativeAvailability.Available) {
+                                    SpaceEmerald
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.testTag("settings_tun_engine_status")
+                            )
+                        }
+
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
                         // Main Smart Adaptive Auto-Tuning Toggle

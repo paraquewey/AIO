@@ -33,3 +33,7 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Keep heiher/hev-socks5-tunnel JNI entrypoints under R8
+-keep class hev.htproxy.** { *; }
+-dontwarn hev.htproxy.**
