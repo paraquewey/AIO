@@ -16,6 +16,7 @@ import com.example.domain.models.NetworkPreset
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.ArrayDeque
 
 enum class SignalQualityTier(val label: String) {
     UNKNOWN("Normal"),
@@ -42,17 +43,37 @@ data class SignalSnapshot(
     val recentJitterMs: Long? = null
 )
 
+data class AdaptiveRuntimeMetrics(
+    val recentDnsLatencyMs: Long? = null,
+    val dnsTimeoutCount: Int = 0,
+    val dnsFallbackActive: Boolean = false,
+    val activeSshChannels: Int = 0,
+    val pendingSshChannelQueue: Int = 0,
+    val avgChannelAcquireWaitMs: Long = 0L,
+    val sshChannelTimeouts: Int = 0,
+    val sshErrors: Int = 0,
+    val throughputBytesPerSec: Long = 0L,
+    val udpgwAvailable: Boolean? = null
+)
+
 data class AdaptiveTuningResult(
     val effectiveConfig: EngineTuningConfig,
     val summaryText: String,
     val hardware: HardwareProfile,
-    val signal: SignalSnapshot
+    val signal: SignalSnapshot,
+    val runtimeMetrics: AdaptiveRuntimeMetrics = AdaptiveRuntimeMetrics()
 )
 
 class AdaptiveNetworkTuner(private val context: Context) {
 
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+    private val metricsLock = Any()
+    private val dataRttWindow = ArrayDeque<Long>(OBSERVATION_WINDOW_SIZE)
+    private val dataJitterWindow = ArrayDeque<Long>(OBSERVATION_WINDOW_SIZE)
+    private val dnsLatencyWindow = ArrayDeque<Long>(OBSERVATION_WINDOW_SIZE)
+    private val channelWaitWindow = ArrayDeque<Long>(OBSERVATION_WINDOW_SIZE)
 
     @Volatile
     private var lastPreset: NetworkPreset = NetworkPreset.BALANCED
@@ -65,6 +86,51 @@ class AdaptiveNetworkTuner(private val context: Context) {
 
     @Volatile
     private var lastJitterMs: Long? = null
+
+    @Volatile
+    private var lastDnsLatencyMs: Long? = null
+
+    @Volatile
+    private var dnsTimeoutCount: Int = 0
+
+    @Volatile
+    private var dnsFallbackActive: Boolean = false
+
+    @Volatile
+    private var activeSshChannels: Int = 0
+
+    @Volatile
+    private var pendingSshChannelQueue: Int = 0
+
+    @Volatile
+    private var avgChannelAcquireWaitMs: Long = 0L
+
+    @Volatile
+    private var sshChannelTimeouts: Int = 0
+
+    @Volatile
+    private var sshErrors: Int = 0
+
+    @Volatile
+    private var throughputBytesPerSec: Long = 0L
+
+    @Volatile
+    private var udpgwAvailable: Boolean? = null
+
+    @Volatile
+    private var stabilizedTier: SignalQualityTier = SignalQualityTier.UNKNOWN
+
+    @Volatile
+    private var candidateTier: SignalQualityTier? = null
+
+    @Volatile
+    private var candidateTierSamples: Int = 0
+
+    @Volatile
+    private var lastTierTransitionMs: Long = 0L
+
+    @Volatile
+    private var lastRefreshPublishMs: Long = 0L
 
     @Volatile
     private var registered = false
@@ -81,15 +147,15 @@ class AdaptiveNetworkTuner(private val context: Context) {
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            refreshNow()
+            refreshNow(force = true)
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            refreshNow()
+            refreshNow(force = false)
         }
 
         override fun onLost(network: Network) {
-            refreshNow()
+            refreshNow(force = true)
         }
     }
 
@@ -103,7 +169,7 @@ class AdaptiveNetworkTuner(private val context: Context) {
         runCatching {
             cm.registerNetworkCallback(request, callback)
             registered = true
-            refreshNow()
+            refreshNow(force = true)
         }.onFailure { err ->
             AppLogger.warn(TAG, "No se pudo registrar NetworkCallback adaptativo: ${err.message}")
         }
@@ -116,39 +182,255 @@ class AdaptiveNetworkTuner(private val context: Context) {
     }
 
     fun recordLatencySample(latencyMs: Long?, jitterMs: Long? = null) {
-        if (latencyMs != null && latencyMs > 0L) {
-            lastLatencyMs = latencyMs
+        recordDataMetrics(rttMs = latencyMs, jitterMs = jitterMs)
+    }
+
+    fun recordDnsMetrics(
+        dnsLatencyMs: Long? = null,
+        isTimeout: Boolean = false,
+        fallbackActive: Boolean = false
+    ) {
+        synchronized(metricsLock) {
+            if (dnsLatencyMs != null && dnsLatencyMs > 0L) {
+                pushBounded(dnsLatencyWindow, dnsLatencyMs, OBSERVATION_WINDOW_SIZE)
+                lastDnsLatencyMs = medianOf(dnsLatencyWindow)
+            }
+            if (isTimeout) {
+                dnsTimeoutCount = (dnsTimeoutCount + 1).coerceAtMost(999)
+            } else if (dnsLatencyMs != null && dnsTimeoutCount > 0) {
+                dnsTimeoutCount = (dnsTimeoutCount - 1).coerceAtLeast(0)
+            }
+            dnsFallbackActive = fallbackActive
         }
-        if (jitterMs != null && jitterMs >= 0L) {
-            lastJitterMs = jitterMs
+        // DNS degradation does not trigger destructive TCP window oscillation; update snapshot throttled
+        refreshNow(force = false)
+    }
+
+    fun recordDataMetrics(
+        rttMs: Long? = null,
+        jitterMs: Long? = null,
+        activeChannels: Int? = null,
+        pendingChannelQueue: Int? = null,
+        channelAcquireWaitMs: Long? = null,
+        channelTimeout: Boolean = false,
+        sshError: Boolean = false,
+        throughputBytesPerSec: Long? = null
+    ) {
+        var urgentPressure = false
+        synchronized(metricsLock) {
+            if (rttMs != null && rttMs > 0L) {
+                pushBounded(dataRttWindow, rttMs, OBSERVATION_WINDOW_SIZE)
+                lastLatencyMs = medianOf(dataRttWindow)
+            }
+            if (jitterMs != null && jitterMs >= 0L) {
+                pushBounded(dataJitterWindow, jitterMs, OBSERVATION_WINDOW_SIZE)
+                lastJitterMs = medianOf(dataJitterWindow)
+            }
+            if (activeChannels != null) {
+                activeSshChannels = activeChannels.coerceAtLeast(0)
+            }
+            if (pendingChannelQueue != null) {
+                pendingSshChannelQueue = pendingChannelQueue.coerceAtLeast(0)
+            }
+            if (channelAcquireWaitMs != null && channelAcquireWaitMs >= 0L) {
+                pushBounded(channelWaitWindow, channelAcquireWaitMs, OBSERVATION_WINDOW_SIZE)
+                avgChannelAcquireWaitMs = channelWaitWindow.sum() / channelWaitWindow.size.coerceAtLeast(1)
+            }
+            if (channelTimeout) {
+                sshChannelTimeouts = (sshChannelTimeouts + 1).coerceAtMost(999)
+                urgentPressure = true
+            } else if (channelAcquireWaitMs != null && channelAcquireWaitMs < 150L && sshChannelTimeouts > 0) {
+                sshChannelTimeouts = (sshChannelTimeouts - 1).coerceAtLeast(0)
+            }
+            if (sshError) {
+                sshErrors = (sshErrors + 1).coerceAtMost(999)
+                urgentPressure = true
+            } else if (rttMs != null && rttMs < 400L && sshErrors > 0) {
+                sshErrors = (sshErrors - 1).coerceAtLeast(0)
+            }
+            if (throughputBytesPerSec != null && throughputBytesPerSec >= 0L) {
+                this.throughputBytesPerSec = throughputBytesPerSec
+            }
         }
-        refreshNow()
+        refreshNow(force = urgentPressure)
+    }
+
+    fun recordUdpgwStatus(available: Boolean) {
+        val changed = synchronized(metricsLock) {
+            val prev = udpgwAvailable
+            udpgwAvailable = available
+            prev != available
+        }
+        if (changed) {
+            refreshNow(force = true)
+        }
     }
 
     fun computeForSettings(settings: AppSettings): AdaptiveTuningResult {
         lastSettings = settings
         lastPreset = settings.networkPreset
-        val result = computeAdaptiveTuning(
-            preset = settings.networkPreset,
-            baseSettings = settings,
+        val result = buildStabilizedResult(
+            settings = settings,
             hardware = readHardwareProfile(),
-            signal = readSignalSnapshot()
+            rawSignal = readSignalSnapshot(),
+            forceTransition = true
         )
         _state.value = result
+        lastRefreshPublishMs = System.currentTimeMillis()
         return result
     }
 
-    fun refreshNow(settings: AppSettings? = null) {
+    fun refreshNow(settings: AppSettings? = null, force: Boolean = false) {
         if (settings != null) {
             lastSettings = settings
             lastPreset = settings.networkPreset
         }
-        _state.value = computeAdaptiveTuning(
-            preset = lastPreset,
-            baseSettings = lastSettings,
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastRefreshPublishMs) < MIN_REFRESH_INTERVAL_MS) {
+            return
+        }
+        val currentSettings = lastSettings
+        val next = buildStabilizedResult(
+            settings = currentSettings,
             hardware = readHardwareProfile(),
-            signal = readSignalSnapshot()
+            rawSignal = readSignalSnapshot(),
+            forceTransition = force
         )
+        val prev = _state.value
+        val changed = prev.effectiveConfig != next.effectiveConfig ||
+            prev.signal.tier != next.signal.tier ||
+            prev.signal.transportLabel != next.signal.transportLabel ||
+            prev.hardware.isLowMemory != next.hardware.isLowMemory ||
+            prev.runtimeMetrics.udpgwAvailable != next.runtimeMetrics.udpgwAvailable ||
+            prev.runtimeMetrics.dnsFallbackActive != next.runtimeMetrics.dnsFallbackActive
+        if (changed || force) {
+            _state.value = next
+            lastRefreshPublishMs = now
+        }
+    }
+
+    private fun buildStabilizedResult(
+        settings: AppSettings,
+        hardware: HardwareProfile,
+        rawSignal: SignalSnapshot,
+        forceTransition: Boolean
+    ): AdaptiveTuningResult {
+        val now = System.currentTimeMillis()
+        val effectiveTier = stabilizeTierWithHysteresis(rawSignal.tier, now, forceTransition)
+        val stabilizedSignal = rawSignal.copy(tier = effectiveTier)
+        val baseResult = computeAdaptiveTuning(
+            preset = settings.networkPreset,
+            baseSettings = settings,
+            hardware = hardware,
+            signal = stabilizedSignal
+        )
+        val metrics = snapshotRuntimeMetrics()
+
+        if (!settings.adaptiveAutoTuningEnabled) {
+            return baseResult.copy(runtimeMetrics = metrics)
+        }
+
+        // Apply gradual concurrency & queue moderation from data-plane pressure (never touches saved AppSettings)
+        var effectiveCfg = baseResult.effectiveConfig
+        val highChannelPressure = metrics.sshChannelTimeouts > 0 ||
+            metrics.avgChannelAcquireWaitMs >= 450L ||
+            metrics.pendingSshChannelQueue >= (effectiveCfg.clampedConcurrency) ||
+            metrics.sshErrors >= 2
+
+        if (highChannelPressure) {
+            val steppedConcurrency = (effectiveCfg.clampedConcurrency - 4).coerceAtLeast(8)
+            val steppedQueue = (effectiveCfg.clampedTunQueueCapacity - 16).coerceAtLeast(32)
+            effectiveCfg = effectiveCfg.copy(
+                maxConcurrentSshChannels = steppedConcurrency,
+                tunQueueCapacity = steppedQueue
+            )
+        } else if (effectiveTier == SignalQualityTier.STRONG &&
+            metrics.avgChannelAcquireWaitMs in 0L..80L &&
+            metrics.sshChannelTimeouts == 0 &&
+            metrics.sshErrors == 0 &&
+            metrics.throughputBytesPerSec >= 1_500_000L &&
+            !hardware.isLowMemory
+        ) {
+            val boostedConcurrency = (effectiveCfg.clampedConcurrency + 4).coerceAtMost(36)
+            effectiveCfg = effectiveCfg.copy(maxConcurrentSshChannels = boostedConcurrency)
+        }
+
+        return baseResult.copy(
+            effectiveConfig = effectiveCfg,
+            runtimeMetrics = metrics
+        )
+    }
+
+    private fun stabilizeTierWithHysteresis(
+        observedTier: SignalQualityTier,
+        nowMs: Long,
+        force: Boolean
+    ): SignalQualityTier {
+        synchronized(metricsLock) {
+            if (stabilizedTier == SignalQualityTier.UNKNOWN || observedTier == stabilizedTier) {
+                if (stabilizedTier == SignalQualityTier.UNKNOWN && observedTier != SignalQualityTier.UNKNOWN) {
+                    stabilizedTier = observedTier
+                    lastTierTransitionMs = nowMs
+                }
+                candidateTier = null
+                candidateTierSamples = 0
+                return stabilizedTier
+            }
+
+            if (candidateTier != observedTier) {
+                candidateTier = observedTier
+                candidateTierSamples = 1
+            } else {
+                candidateTierSamples++
+            }
+
+            val isDowngrade = tierRank(observedTier) < tierRank(stabilizedTier)
+            val requiredSamples = if (isDowngrade) DOWNGRADE_HYSTERESIS_SAMPLES else UPGRADE_HYSTERESIS_SAMPLES
+            val cooldownOk = force || isDowngrade || (nowMs - lastTierTransitionMs) >= TIER_UPGRADE_COOLDOWN_MS
+
+            if (candidateTierSamples >= requiredSamples && cooldownOk) {
+                stabilizedTier = observedTier
+                candidateTier = null
+                candidateTierSamples = 0
+                lastTierTransitionMs = nowMs
+            }
+            return stabilizedTier
+        }
+    }
+
+    private fun tierRank(tier: SignalQualityTier): Int = when (tier) {
+        SignalQualityTier.WEAK -> 1
+        SignalQualityTier.UNKNOWN -> 2
+        SignalQualityTier.MODERATE -> 2
+        SignalQualityTier.STRONG -> 3
+    }
+
+    private fun snapshotRuntimeMetrics(): AdaptiveRuntimeMetrics = synchronized(metricsLock) {
+        AdaptiveRuntimeMetrics(
+            recentDnsLatencyMs = lastDnsLatencyMs,
+            dnsTimeoutCount = dnsTimeoutCount,
+            dnsFallbackActive = dnsFallbackActive,
+            activeSshChannels = activeSshChannels,
+            pendingSshChannelQueue = pendingSshChannelQueue,
+            avgChannelAcquireWaitMs = avgChannelAcquireWaitMs,
+            sshChannelTimeouts = sshChannelTimeouts,
+            sshErrors = sshErrors,
+            throughputBytesPerSec = throughputBytesPerSec,
+            udpgwAvailable = udpgwAvailable
+        )
+    }
+
+    private fun pushBounded(deque: ArrayDeque<Long>, value: Long, maxSize: Int) {
+        while (deque.size >= maxSize) {
+            deque.removeFirst()
+        }
+        deque.addLast(value)
+    }
+
+    private fun medianOf(deque: ArrayDeque<Long>): Long? {
+        if (deque.isEmpty()) return null
+        val sorted = deque.sorted()
+        return sorted[sorted.size / 2]
     }
 
     fun readHardwareProfile(): HardwareProfile {
@@ -327,6 +609,11 @@ class AdaptiveNetworkTuner(private val context: Context) {
 
     companion object {
         private const val TAG = "AdaptiveNetworkTuner"
+        private const val OBSERVATION_WINDOW_SIZE = 5
+        private const val DOWNGRADE_HYSTERESIS_SAMPLES = 2
+        private const val UPGRADE_HYSTERESIS_SAMPLES = 3
+        private const val TIER_UPGRADE_COOLDOWN_MS = 10_000L
+        private const val MIN_REFRESH_INTERVAL_MS = 1_500L
 
         fun computeAdaptiveTuning(
             preset: NetworkPreset,

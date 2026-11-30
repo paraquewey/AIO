@@ -48,8 +48,24 @@ class WifiShareProxyServer(
     private val getTuningConfig: () -> EngineTuningConfig = { EngineTuningConfig() }
 ) : Closeable {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    enum class ProxyState {
+        STOPPED,
+        STARTING,
+        RUNNING,
+        STOPPING,
+        FAILED
+    }
+
+    private val lifecycleLock = Any()
     private val running = AtomicBoolean(false)
+
+    @Volatile
+    private var state: ProxyState = ProxyState.STOPPED
+
+    @Volatile
+    private var scope: CoroutineScope? = null
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -58,33 +74,68 @@ class WifiShareProxyServer(
     val boundPort: Int
         get() = serverSocket?.localPort ?: -1
 
-    fun start(): Int {
-        if (running.get() && boundPort > 0) return boundPort
-        val ss = ServerSocket()
-        ss.reuseAddress = true
-        runCatching { ss.receiveBufferSize = SOCKET_BUFFER_BYTES }
-        ss.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), listenPort), 128)
-        serverSocket = ss
-        running.set(true)
-        acquirePerformanceLocks()
-        AppLogger.info(
-            TAG,
-            "Proxy Wi-Fi/Hotspot compartido escuchando en 0.0.0.0:${ss.localPort} (HTTP plano + CONNECT + SOCKS5)"
-        )
+    fun currentState(): ProxyState = state
 
-        acceptJob = scope.launch {
-            while (isActive && running.get()) {
-                val client = try {
-                    ss.accept()
-                } catch (_: IOException) {
-                    break
-                }
-                launch {
-                    handleClient(client)
+    fun start(): Int {
+        synchronized(lifecycleLock) {
+            if (state == ProxyState.RUNNING) {
+                val existingPort = serverSocket?.localPort ?: -1
+                if (existingPort > 0 && serverSocket?.isClosed == false) {
+                    AppLogger.info(TAG, "WIFI_PROXY_ALREADY_RUNNING port=$existingPort")
+                    return existingPort
                 }
             }
+            if (state == ProxyState.STOPPING) {
+                throw IOException("WIFI_PROXY_STOPPING: no se puede iniciar mientras se detiene.")
+            }
+
+            // Ensure any previous failed/stale resources are fully released before binding
+            cleanupResourcesLocked()
+            state = ProxyState.STARTING
+            AppLogger.info(TAG, "WIFI_PROXY_STARTING host=0.0.0.0 port=$listenPort")
+
+            var tempSocket: ServerSocket? = null
+            return try {
+                val ss = ServerSocket()
+                tempSocket = ss
+                ss.reuseAddress = true
+                runCatching { ss.receiveBufferSize = SOCKET_BUFFER_BYTES }
+                ss.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), listenPort), 128)
+
+                val activeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                scope = activeScope
+                serverSocket = ss
+                running.set(true)
+                state = ProxyState.RUNNING
+                acquirePerformanceLocks()
+
+                AppLogger.info(
+                    TAG,
+                    "WIFI_PROXY_RUNNING Proxy Wi-Fi/Hotspot compartido escuchando en 0.0.0.0:${ss.localPort} (HTTP plano + CONNECT + SOCKS5)"
+                )
+
+                acceptJob = activeScope.launch {
+                    while (isActive && running.get()) {
+                        val client = try {
+                            ss.accept()
+                        } catch (_: IOException) {
+                            break
+                        }
+                        launch {
+                            handleClient(client)
+                        }
+                    }
+                }
+                ss.localPort
+            } catch (t: Throwable) {
+                running.set(false)
+                runCatching { tempSocket?.close() }
+                cleanupResourcesLocked()
+                state = ProxyState.FAILED
+                AppLogger.error(TAG, "Fallo iniciando Proxy Wi-Fi en 0.0.0.0:$listenPort", t)
+                throw t
+            }
         }
-        return ss.localPort
     }
 
     private fun acquirePerformanceLocks() {
@@ -329,7 +380,8 @@ class WifiShareProxyServer(
         clientOut: OutputStream,
         tunnel: TunnelStream
     ) {
-        val upstreamJob = scope.launch {
+        val activeScope = scope ?: return
+        val upstreamJob = activeScope.launch {
             var buf = ByteArray(getTuningConfig().transferBufferBytes)
             try {
                 while (isActive && running.get()) {
@@ -352,7 +404,7 @@ class WifiShareProxyServer(
             }
         }
 
-        val downstreamJob = scope.launch {
+        val downstreamJob = activeScope.launch {
             var buf = ByteArray(getTuningConfig().transferBufferBytes)
             try {
                 while (isActive && running.get()) {
@@ -507,14 +559,25 @@ class WifiShareProxyServer(
         }
     }
 
-    override fun close() {
-        releasePerformanceLocks()
-        if (!running.compareAndSet(true, false)) return
+    private fun cleanupResourcesLocked() {
+        running.set(false)
         acceptJob?.cancel()
+        acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
-        scope.cancel()
-        AppLogger.info(TAG, "Proxy Wi-Fi/Hotspot compartido detenido.")
+        scope?.cancel()
+        scope = null
+        releasePerformanceLocks()
+    }
+
+    override fun close() {
+        synchronized(lifecycleLock) {
+            if (state == ProxyState.STOPPED && serverSocket == null && scope == null) return
+            state = ProxyState.STOPPING
+            cleanupResourcesLocked()
+            state = ProxyState.STOPPED
+            AppLogger.info(TAG, "WIFI_PROXY_STOPPED Proxy Wi-Fi/Hotspot compartido detenido.")
+        }
     }
 
     companion object {

@@ -26,13 +26,15 @@ import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.SocketFactory
 import com.jcraft.jsch.UserInfo
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -40,90 +42,176 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.ArrayDeque
 import java.util.IdentityHashMap
 import java.util.Properties
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Thread-safe, dynamically resizable concurrency limiter for simultaneous SSH direct-tcpip channels.
- * Prevents Chrome/WebView fast-browsing connection storms from saturating Dropbear/OpenSSH.
+ * Thread-safe, suspendible, dynamically resizable concurrency limiter for simultaneous SSH direct-tcpip channels.
+ * Uses a bounded FIFO waiter queue with cancellation/timeout permit recovery so Dispatchers.IO threads are never blocked.
  */
-internal class DynamicChannelLimiter(initialLimit: Int = 24) {
-    private val lock = ReentrantLock()
-    private val slotAvailable = lock.newCondition()
-    private var maxPermits: Int = initialLimit.coerceIn(8, 64)
+internal class DynamicChannelLimiter(
+    initialLimit: Int = 24,
+    private val minLimit: Int = 8,
+    private val maxLimitBound: Int = 64
+) {
+    private class Waiter(
+        val deferred: CompletableDeferred<Boolean>,
+        var cancelled: Boolean = false,
+        var granted: Boolean = false
+    )
+
+    private val stateLock = Any()
+    private val waitQueue = ArrayDeque<Waiter>()
+    private var maxPermits: Int = initialLimit.coerceIn(minLimit, maxLimitBound)
     private var activeCount: Int = 0
 
+    private val limitAtomic = AtomicInteger(maxPermits)
+    private val activeAtomic = AtomicInteger(0)
+    private val pendingAtomic = AtomicInteger(0)
+    private val timeoutsAtomic = AtomicInteger(0)
+
+    private fun maxQueueCapacityLocked(): Int = (maxPermits * 2).coerceIn(16, 128)
+
     fun setLimit(newLimit: Int) {
-        lock.lock()
-        try {
-            maxPermits = newLimit.coerceIn(8, 64)
-            slotAvailable.signalAll()
-        } finally {
-            lock.unlock()
+        val toWake = mutableListOf<CompletableDeferred<Boolean>>()
+        synchronized(stateLock) {
+            maxPermits = newLimit.coerceIn(minLimit, maxLimitBound)
+            limitAtomic.set(maxPermits)
+            while (activeCount < maxPermits && waitQueue.isNotEmpty()) {
+                val next = waitQueue.removeFirst()
+                if (!next.cancelled) {
+                    activeCount++
+                    next.granted = true
+                    toWake.add(next.deferred)
+                }
+            }
+            activeAtomic.set(activeCount)
+            pendingAtomic.set(waitQueue.size)
         }
+        toWake.forEach { it.complete(true) }
     }
 
-    fun getLimit(): Int {
-        lock.lock()
-        return try {
-            maxPermits
-        } finally {
-            lock.unlock()
-        }
-    }
+    fun getLimit(): Int = limitAtomic.get()
 
-    fun getActiveCount(): Int {
-        lock.lock()
-        return try {
-            activeCount
-        } finally {
-            lock.unlock()
-        }
-    }
+    fun getActiveCount(): Int = activeAtomic.get()
+
+    fun getPendingQueueCount(): Int = pendingAtomic.get()
+
+    fun getTotalTimeouts(): Int = timeoutsAtomic.get()
 
     fun acquire(timeoutMs: Long) {
-        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1_000L))
-        lock.lock()
-        try {
-            while (activeCount >= maxPermits) {
-                val remainingNs = deadlineNs - System.nanoTime()
-                if (remainingNs <= 0L) {
-                    throw IOException("Cola de canales SSH saturada ($activeCount/$maxPermits activos)")
-                }
-                slotAvailable.awaitNanos(remainingNs)
+        runBlocking {
+            acquireSuspend(timeoutMs)
+        }
+    }
+
+    suspend fun acquireSuspend(timeoutMs: Long): Long {
+        val effectiveTimeout = timeoutMs.coerceAtLeast(250L)
+        val startMs = System.currentTimeMillis()
+        var waiter: Waiter? = null
+
+        synchronized(stateLock) {
+            if (activeCount < maxPermits && waitQueue.isEmpty()) {
+                activeCount++
+                activeAtomic.set(activeCount)
+                return 0L
             }
-            activeCount++
-        } catch (ie: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw IOException("Espera de canal SSH interrumpida", ie)
-        } finally {
-            lock.unlock()
+            val queueCap = maxQueueCapacityLocked()
+            if (waitQueue.size >= queueCap) {
+                timeoutsAtomic.incrementAndGet()
+                throw IOException("Cola de canales SSH saturada ($activeCount/$maxPermits activos, cola=${waitQueue.size}/$queueCap)")
+            }
+            val w = Waiter(CompletableDeferred())
+            waitQueue.addLast(w)
+            pendingAtomic.set(waitQueue.size)
+            waiter = w
+        }
+
+        val currentWaiter = waiter!!
+        var outcome: Boolean? = null
+        try {
+            outcome = withTimeoutOrNull(effectiveTimeout) {
+                currentWaiter.deferred.await()
+            }
+            if (outcome == true) {
+                return (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            }
+            val toWake = mutableListOf<CompletableDeferred<Boolean>>()
+            synchronized(stateLock) {
+                currentWaiter.cancelled = true
+                waitQueue.remove(currentWaiter)
+                if (currentWaiter.granted) {
+                    releasePermitLocked(toWake)
+                }
+                pendingAtomic.set(waitQueue.size)
+            }
+            toWake.forEach { it.complete(true) }
+            timeoutsAtomic.incrementAndGet()
+            throw IOException(
+                if (outcome == false) {
+                    "Cola de canales SSH reiniciada durante la espera"
+                } else {
+                    "Timeout esperando canal SSH (${effectiveTimeout}ms, ${activeAtomic.get()}/${limitAtomic.get()} activos)"
+                }
+            )
+        } catch (t: Throwable) {
+            if (outcome != true) {
+                val toWake = mutableListOf<CompletableDeferred<Boolean>>()
+                synchronized(stateLock) {
+                    currentWaiter.cancelled = true
+                    waitQueue.remove(currentWaiter)
+                    if (currentWaiter.granted) {
+                        releasePermitLocked(toWake)
+                    }
+                    pendingAtomic.set(waitQueue.size)
+                }
+                toWake.forEach { it.complete(true) }
+            }
+            throw t
         }
     }
 
     fun release() {
-        lock.lock()
-        try {
-            if (activeCount > 0) {
-                activeCount--
-            }
-            slotAvailable.signalAll()
-        } finally {
-            lock.unlock()
+        val toWake = mutableListOf<CompletableDeferred<Boolean>>()
+        synchronized(stateLock) {
+            releasePermitLocked(toWake)
         }
+        toWake.forEach { it.complete(true) }
+    }
+
+    private fun releasePermitLocked(toWake: MutableList<CompletableDeferred<Boolean>>) {
+        while (waitQueue.isNotEmpty()) {
+            val next = waitQueue.removeFirst()
+            if (!next.cancelled) {
+                next.granted = true
+                toWake.add(next.deferred)
+                pendingAtomic.set(waitQueue.size)
+                return
+            }
+        }
+        if (activeCount > 0) {
+            activeCount--
+        }
+        activeAtomic.set(activeCount)
+        pendingAtomic.set(waitQueue.size)
     }
 
     fun reset() {
-        lock.lock()
-        try {
+        val toCancel = mutableListOf<CompletableDeferred<Boolean>>()
+        synchronized(stateLock) {
+            while (waitQueue.isNotEmpty()) {
+                val next = waitQueue.removeFirst()
+                next.cancelled = true
+                toCancel.add(next.deferred)
+            }
             activeCount = 0
-            slotAvailable.signalAll()
-        } finally {
-            lock.unlock()
+            activeAtomic.set(0)
+            pendingAtomic.set(0)
         }
+        toCancel.forEach { it.complete(false) }
     }
 }
 
@@ -147,9 +235,51 @@ class SshTunnelEngine(
     private var tuningConfig: EngineTuningConfig = EngineTuningConfig()
 
     private val channelLimiter = DynamicChannelLimiter(tuningConfig.clampedConcurrency)
+    private val controlLimiter = DynamicChannelLimiter(
+        initialLimit = MAX_CONTROL_CHANNELS,
+        minLimit = 1,
+        maxLimitBound = MAX_CONTROL_CHANNELS
+    )
+    private val openingChannels = AtomicInteger(0)
+    private val establishedChannels = AtomicInteger(0)
+
+    @Volatile
+    private var channelTelemetryListener: ((
+        activeChannels: Int,
+        pendingQueue: Int,
+        acquireWaitMs: Long?,
+        channelTimeout: Boolean,
+        sshError: Boolean
+    ) -> Unit)? = null
 
     @Volatile
     private var lastServerBanner: String? = null
+
+    internal fun setChannelTelemetryListener(
+        listener: ((
+            activeChannels: Int,
+            pendingQueue: Int,
+            acquireWaitMs: Long?,
+            channelTimeout: Boolean,
+            sshError: Boolean
+        ) -> Unit)?
+    ) {
+        channelTelemetryListener = listener
+    }
+
+    private fun reportChannelTelemetry(
+        acquireWaitMs: Long? = null,
+        channelTimeout: Boolean = false,
+        sshError: Boolean = false
+    ) {
+        channelTelemetryListener?.invoke(
+            channelLimiter.getActiveCount(),
+            channelLimiter.getPendingQueueCount(),
+            acquireWaitMs,
+            channelTimeout,
+            sshError
+        )
+    }
 
     override suspend fun validateConfiguration(
         profile: TunnelProfile,
@@ -327,61 +457,140 @@ class SshTunnelEngine(
         runCatching { jumpSession?.disconnect() }
         jumpSession = null
         channelLimiter.reset()
+        controlLimiter.reset()
+        openingChannels.set(0)
+        establishedChannels.set(0)
     }
 
     override suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream =
-        withContext(Dispatchers.IO) {
-            val session = primarySession ?: throw IOException("Sesión SSH no conectada.")
-            if (!session.isConnected) throw IOException("Sesión SSH desconectada.")
+        openDirectTcpIpInternal(
+            targetHost = targetHost,
+            targetPort = targetPort,
+            limiter = channelLimiter,
+            isControl = false
+        )
 
-            val timeoutMs = (context?.connectionTimeoutMs ?: CONNECT_TIMEOUT_MS).coerceIn(1_000, 999_000)
-            val tuning = tuningConfig
+    /**
+     * Opens a dedicated control/DNS direct-tcpip channel decoupled from the data-plane pool
+     * so DNS resolution and control probes remain responsive even under heavy browsing concurrency.
+     */
+    suspend fun openControlTcpTunnel(targetHost: String, targetPort: Int): TunnelStream =
+        openDirectTcpIpInternal(
+            targetHost = targetHost,
+            targetPort = targetPort,
+            limiter = controlLimiter,
+            isControl = true
+        )
 
-            // Concurrency pool prevents Chrome fast-browsing channel floods from stalling SSH daemon
-            runInterruptible(Dispatchers.IO) {
-                channelLimiter.acquire(timeoutMs.toLong())
+    private suspend fun openDirectTcpIpInternal(
+        targetHost: String,
+        targetPort: Int,
+        limiter: DynamicChannelLimiter,
+        isControl: Boolean
+    ): TunnelStream = withContext(Dispatchers.IO) {
+        val session = primarySession ?: throw IOException("Sesión SSH no conectada.")
+        if (!session.isConnected) throw IOException("Sesión SSH desconectada.")
+
+        val timeoutMs = (context?.connectionTimeoutMs ?: CONNECT_TIMEOUT_MS).coerceIn(1_000, 999_000)
+        val tuning = tuningConfig
+
+        val waitMs = try {
+            limiter.acquireSuspend(timeoutMs.toLong())
+        } catch (ioe: IOException) {
+            if (!isControl) {
+                AppLogger.warnRateLimited(
+                    TAG,
+                    "ssh_channel_timeout",
+                    "SSH_CHANNEL_TIMEOUT (${limiter.getActiveCount()}/${limiter.getLimit()} activos, cola=${limiter.getPendingQueueCount()})"
+                )
+                reportChannelTelemetry(acquireWaitMs = timeoutMs.toLong(), channelTimeout = true)
             }
+            throw ioe
+        }
 
-            val released = AtomicBoolean(false)
-            fun releasePermitOnce() {
-                if (released.compareAndSet(false, true)) {
-                    channelLimiter.release()
+        if (!isControl && waitMs >= 50L) {
+            AppLogger.warnRateLimited(
+                TAG,
+                "ssh_channel_queue_wait",
+                "SSH_CHANNEL_QUEUE_WAIT wait=${waitMs}ms activos=${limiter.getActiveCount()}/${limiter.getLimit()} cola=${limiter.getPendingQueueCount()}"
+            )
+        }
+        AppLogger.debug(
+            TAG,
+            "SSH_CHANNEL_ACQUIRED kind=${if (isControl) "control" else "data"} activos=${limiter.getActiveCount()}/${limiter.getLimit()} wait=${waitMs}ms"
+        )
+
+        val released = AtomicBoolean(false)
+        val isEstablished = AtomicBoolean(false)
+        var countingAsOpening = false
+
+        fun releasePermitOnce() {
+            if (released.compareAndSet(false, true)) {
+                if (countingAsOpening) {
+                    countingAsOpening = false
+                    openingChannels.updateAndGet { (it - 1).coerceAtLeast(0) }
                 }
-            }
-
-            var channel: ChannelDirectTCPIP? = null
-            try {
-                val activeSession = primarySession ?: throw IOException("Sesión SSH cerrada.")
-                if (!activeSession.isConnected) throw IOException("Sesión SSH desconectada.")
-
-                val ch = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
-                channel = ch
-                ch.setHost(targetHost)
-                ch.setPort(targetPort)
-                ch.setOrgIPAddress("127.0.0.1")
-                ch.setOrgPort(0)
-                configureChannelWindow(ch, tuning.sshWindowBytes)
-                val input = ch.inputStream
-                val output = ch.outputStream
-                ch.connect(timeoutMs)
-
-                object : TunnelStream {
-                    override val inputStream: InputStream = input
-                    override val outputStream: OutputStream = output
-                    override fun halfCloseOutput() {
-                        runCatching { output.close() }
-                    }
-                    override fun close() {
-                        runCatching { ch.disconnect() }
-                        releasePermitOnce()
-                    }
+                if (isEstablished.compareAndSet(true, false)) {
+                    establishedChannels.updateAndGet { (it - 1).coerceAtLeast(0) }
                 }
-            } catch (t: Throwable) {
-                runCatching { channel?.disconnect() }
-                releasePermitOnce()
-                throw t
+                limiter.release()
+                AppLogger.debug(
+                    TAG,
+                    "SSH_CHANNEL_RELEASED kind=${if (isControl) "control" else "data"} activos=${limiter.getActiveCount()}/${limiter.getLimit()}"
+                )
+                if (!isControl) {
+                    reportChannelTelemetry()
+                }
             }
         }
+
+        var channel: ChannelDirectTCPIP? = null
+        try {
+            val activeSession = primarySession ?: throw IOException("Sesión SSH cerrada.")
+            if (!activeSession.isConnected) throw IOException("Sesión SSH desconectada.")
+
+            openingChannels.incrementAndGet()
+            countingAsOpening = true
+            val ch = activeSession.openChannel("direct-tcpip") as ChannelDirectTCPIP
+            channel = ch
+            ch.setHost(targetHost)
+            ch.setPort(targetPort)
+            ch.setOrgIPAddress("127.0.0.1")
+            ch.setOrgPort(0)
+            val windowBytes = if (isControl) minOf(tuning.sshWindowBytes, 131_072) else tuning.sshWindowBytes
+            configureChannelWindow(ch, windowBytes)
+            val input = ch.inputStream
+            val output = ch.outputStream
+            ch.connect(timeoutMs)
+
+            countingAsOpening = false
+            openingChannels.updateAndGet { (it - 1).coerceAtLeast(0) }
+            establishedChannels.incrementAndGet()
+            isEstablished.set(true)
+            if (!isControl) {
+                reportChannelTelemetry(acquireWaitMs = waitMs)
+            }
+
+            object : TunnelStream {
+                override val inputStream: InputStream = input
+                override val outputStream: OutputStream = output
+                override fun halfCloseOutput() {
+                    runCatching { output.close() }
+                }
+                override fun close() {
+                    runCatching { ch.disconnect() }
+                    releasePermitOnce()
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { channel?.disconnect() }
+            releasePermitOnce()
+            if (!isControl && t !is kotlinx.coroutines.CancellationException) {
+                reportChannelTelemetry(sshError = true)
+            }
+            throw t
+        }
+    }
 
     override suspend fun openUdpRelay(): UdpRelaySession? = withContext(Dispatchers.IO) {
         val session = primarySession ?: return@withContext null
@@ -412,6 +621,14 @@ class SshTunnelEngine(
     internal fun activeChannelCount(): Int = channelLimiter.getActiveCount()
 
     internal fun currentConcurrencyLimit(): Int = channelLimiter.getLimit()
+
+    internal fun pendingChannelQueueCount(): Int = channelLimiter.getPendingQueueCount()
+
+    internal fun activeControlChannelCount(): Int = controlLimiter.getActiveCount()
+
+    internal fun openingChannelCount(): Int = openingChannels.get()
+
+    internal fun establishedChannelCount(): Int = establishedChannels.get()
 
     private fun configureChannelWindow(channel: Channel, windowBytes: Int) {
         val clampedWindow = windowBytes.coerceIn(65_536, 1_048_576)
@@ -641,6 +858,7 @@ class SshTunnelEngine(
     companion object {
         private const val TAG = "SshTunnelEngine"
         private const val CONNECT_TIMEOUT_MS = 12_000
+        private const val MAX_CONTROL_CHANNELS = 4
         internal const val SSH_LOCAL_WINDOW_BYTES = 262_144
         internal const val SSH_LOCAL_PACKET_BYTES = 32_768
         internal const val SSH_SERVER_ALIVE_INTERVAL_MS = 15_000

@@ -38,16 +38,19 @@ import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
+import com.example.engines.proxy.WifiShareProxyServer
 import com.example.engines.ssh.DynamicChannelLimiter
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.ui.theme.computeBitmapAverageLuminance
 import com.example.ui.theme.computeEffectiveBackgroundLuminance
 import com.example.vpn.tun.DnsManager
 import com.example.vpn.tun.DynamicBoundedPacketQueue
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,8 +65,11 @@ import org.robolectric.annotation.Config
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -1177,5 +1183,291 @@ class SpaceGlassV2NetworkTest {
         assertTrue(queue.take().contentEquals(synAckControl))
         assertTrue(queue.take().contentEquals(bulk1))
         assertTrue(queue.take().contentEquals(bulk2))
+    }
+
+    @Test
+    fun `persistent tcp dns pipelines out-of-order responses and treats clean idle eof without tripping circuit breaker`() = runBlocking {
+        val dnsManager = DnsManager(initialSmartCacheEnabled = false)
+        val q1 = dnsManager.buildSampleDnsQuery("alpha.example.com").apply {
+            this[0] = 0x11.toByte(); this[1] = 0x11.toByte()
+        }
+        val q2 = dnsManager.buildSampleDnsQuery("beta.example.com").apply {
+            this[0] = 0x22.toByte(); this[1] = 0x22.toByte()
+        }
+        val q3 = dnsManager.buildSampleDnsQuery("gamma.example.com").apply {
+            this[0] = 0x33.toByte(); this[1] = 0x33.toByte()
+        }
+
+        val openCount = AtomicInteger(0)
+        val fakeEngine = object : TunnelEngine {
+            override val engineFamily = EngineFamily.SSH
+            override val engineName = "PipelinedDnsFakeEngine"
+            override val status: StateFlow<EngineStatus> = MutableStateFlow(EngineStatus.RUNNING)
+            override suspend fun validateConfiguration(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun initialize(context: EngineContext) = Unit
+            override suspend fun start(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun stop() = Unit
+            override fun release() = Unit
+            override fun getStatistics() = TunnelStatistics()
+
+            override suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream {
+                val idx = openCount.incrementAndGet()
+                val clientToServerIn = PipedInputStream(4096)
+                val clientOut = PipedOutputStream(clientToServerIn)
+                val serverToClientIn = PipedInputStream(4096)
+                val serverOut = PipedOutputStream(serverToClientIn)
+
+                thread(isDaemon = true) {
+                    runCatching {
+                        val dis = java.io.DataInputStream(clientToServerIn)
+                        if (idx == 1) {
+                            // Read 2 pipelined queries over 1 persistent stream
+                            val len1 = dis.readUnsignedShort()
+                            val body1 = ByteArray(len1).also { dis.readFully(it) }
+                            val len2 = dis.readUnsignedShort()
+                            val body2 = ByteArray(len2).also { dis.readFully(it) }
+
+                            // Respond OUT OF ORDER (query 2 first, then query 1)
+                            val resp2 = buildValidDnsAResponse(body2, "10.0.0.2", ttlSec = 120)
+                            val resp1 = buildValidDnsAResponse(body1, "10.0.0.1", ttlSec = 120)
+                            serverOut.write((resp2.size ushr 8) and 0xFF)
+                            serverOut.write(resp2.size and 0xFF)
+                            serverOut.write(resp2)
+                            serverOut.flush()
+
+                            serverOut.write((resp1.size ushr 8) and 0xFF)
+                            serverOut.write(resp1.size and 0xFF)
+                            serverOut.write(resp1)
+                            serverOut.flush()
+
+                            // Clean idle server close after all pending responses were sent
+                            delayThreadSafe(40L)
+                            serverOut.close()
+                        } else {
+                            val len3 = dis.readUnsignedShort()
+                            val body3 = ByteArray(len3).also { dis.readFully(it) }
+                            val resp3 = buildValidDnsAResponse(body3, "10.0.0.3", ttlSec = 120)
+                            serverOut.write((resp3.size ushr 8) and 0xFF)
+                            serverOut.write(resp3.size and 0xFF)
+                            serverOut.write(resp3)
+                            serverOut.flush()
+                            serverOut.close()
+                        }
+                    }
+                }
+
+                return object : TunnelStream {
+                    override val inputStream: InputStream = serverToClientIn
+                    override val outputStream: OutputStream = clientOut
+                    override fun close() {
+                        runCatching { clientOut.close() }
+                        runCatching { serverToClientIn.close() }
+                    }
+                }
+            }
+        }
+
+        val d1 = async { dnsManager.resolveViaTunnelTcp(q1, "1.1.1.1", fakeEngine, timeoutMs = 2_000L) }
+        val d2 = async { dnsManager.resolveViaTunnelTcp(q2, "1.1.1.1", fakeEngine, timeoutMs = 2_000L) }
+        val r1 = d1.await()
+        val r2 = d2.await()
+
+        assertNotNull(r1)
+        assertNotNull(r2)
+        assertEquals("10.0.0.1", dnsManager.extractFirstARecordIp(r1!!))
+        assertEquals("10.0.0.2", dnsManager.extractFirstARecordIp(r2!!))
+        assertEquals(0x11, r1[0].toInt() and 0xFF)
+        assertEquals(0x22, r2[0].toInt() and 0xFF)
+        // Both queries reused a single persistent stream!
+        assertEquals(1, openCount.get())
+
+        // Wait for clean EOF after server closes idle stream -> circuit breaker must NOT trip
+        delay(100L)
+        assertFalse(dnsManager.isPrimaryCircuitOpen("1.1.1.1"))
+
+        val r3 = dnsManager.resolveViaTunnelTcp(q3, "1.1.1.1", fakeEngine, timeoutMs = 2_000L)
+        assertNotNull(r3)
+        assertEquals("10.0.0.3", dnsManager.extractFirstARecordIp(r3!!))
+        assertEquals(2, openCount.get())
+        dnsManager.close()
+    }
+
+    @Test
+    fun `dns circuit breaker opens after 3 failures and routes via fallback without mutating config`() = runBlocking {
+        val dnsManager = DnsManager(initialSmartCacheEnabled = false)
+        val primaryAttempts = AtomicInteger(0)
+        val secondaryAttempts = AtomicInteger(0)
+        val query = dnsManager.buildSampleDnsQuery("cb.example.com")
+        val fallbackReply = buildValidDnsAResponse(query, "198.51.100.42", ttlSec = 120)
+
+        val fakeEngine = object : TunnelEngine {
+            override val engineFamily = EngineFamily.SSH
+            override val engineName = "CircuitBreakerFakeEngine"
+            override val status: StateFlow<EngineStatus> = MutableStateFlow(EngineStatus.RUNNING)
+            override suspend fun validateConfiguration(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun initialize(context: EngineContext) = Unit
+            override suspend fun start(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
+            override suspend fun stop() = Unit
+            override fun release() = Unit
+            override fun getStatistics() = TunnelStatistics()
+
+            override suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream {
+                if (targetHost == "94.140.14.15") {
+                    primaryAttempts.incrementAndGet()
+                    throw IOException("Primary DNS rejected")
+                }
+                secondaryAttempts.incrementAndGet()
+                val framed = ByteArrayOutputStream().apply {
+                    write((fallbackReply.size ushr 8) and 0xFF)
+                    write(fallbackReply.size and 0xFF)
+                    write(fallbackReply)
+                }.toByteArray()
+                return object : TunnelStream {
+                    override val inputStream: InputStream = ByteArrayInputStream(framed)
+                    override val outputStream: OutputStream = ByteArrayOutputStream()
+                    override fun close() = Unit
+                }
+            }
+        }
+
+        // 3 primary failures trip the circuit breaker
+        repeat(3) {
+            val res = dnsManager.resolveViaTunnelTcpWithFallback(
+                queryBytes = query,
+                primaryDns = "94.140.14.15",
+                secondaryDns = "94.140.15.15",
+                engine = fakeEngine,
+                bypassCache = true
+            )
+            assertTrue(res.usedFallback)
+            assertEquals("198.51.100.42", dnsManager.extractFirstARecordIp(res.responseBytes!!))
+        }
+        assertEquals(3, primaryAttempts.get())
+        assertTrue(dnsManager.isPrimaryCircuitOpen("94.140.14.15"))
+
+        // 4th call must skip primary completely and route directly to fallback
+        val fourth = dnsManager.resolveViaTunnelTcpWithFallback(
+            queryBytes = query,
+            primaryDns = "94.140.14.15",
+            secondaryDns = "94.140.15.15",
+            engine = fakeEngine,
+            bypassCache = true
+        )
+        assertEquals(3, primaryAttempts.get())
+        assertEquals(4, secondaryAttempts.get())
+        assertTrue(fourth.usedFallback)
+        dnsManager.close()
+    }
+
+    @Test
+    fun `dynamic channel limiter suspendible queue handles cancellation and bounded saturation safely`() = runBlocking {
+        val limiter = DynamicChannelLimiter(initialLimit = 8)
+        repeat(8) { limiter.acquireSuspend(500L) }
+        assertEquals(8, limiter.getActiveCount())
+
+        // Cancelled waiter does not leak permits or queue slots
+        val waitingJob = launch {
+            limiter.acquireSuspend(5_000L)
+        }
+        delay(30L)
+        assertEquals(1, limiter.getPendingQueueCount())
+        waitingJob.cancel()
+        waitingJob.join()
+        assertEquals(0, limiter.getPendingQueueCount())
+        assertEquals(8, limiter.getActiveCount())
+
+        // Releasing 1 permit allows a queued waiter to succeed cleanly
+        val waiterResult = async {
+            limiter.acquireSuspend(1_000L)
+        }
+        delay(20L)
+        assertEquals(1, limiter.getPendingQueueCount())
+        limiter.release()
+        val waited = waiterResult.await()
+        assertTrue(waited >= 0L)
+        assertEquals(8, limiter.getActiveCount())
+
+        repeat(8) { limiter.release() }
+        assertEquals(0, limiter.getActiveCount())
+    }
+
+    @Test
+    fun `wifi share proxy server start is idempotent and handles bind failure cleanly`() {
+        val server = WifiShareProxyServer(
+            listenPort = 0,
+            openTunnel = { _, _ -> throw IOException("unused") }
+        )
+        assertEquals(WifiShareProxyServer.ProxyState.STOPPED, server.currentState())
+
+        val port1 = server.start()
+        assertTrue(port1 > 0)
+        assertEquals(WifiShareProxyServer.ProxyState.RUNNING, server.currentState())
+
+        // Second start() while already running returns existing bound port without rebinding
+        val port2 = server.start()
+        assertEquals(port1, port2)
+        assertEquals(WifiShareProxyServer.ProxyState.RUNNING, server.currentState())
+
+        server.close()
+        assertEquals(WifiShareProxyServer.ProxyState.STOPPED, server.currentState())
+
+        // Bind failure on occupied port transitions to FAILED and resets to STOPPED on close()
+        val occupier = ServerSocket(0, 1, InetAddress.getByName("0.0.0.0"))
+        try {
+            val failingServer = WifiShareProxyServer(
+                listenPort = occupier.localPort,
+                openTunnel = { _, _ -> throw IOException("unused") }
+            )
+            var threw = false
+            try {
+                failingServer.start()
+            } catch (_: IOException) {
+                threw = true
+            }
+            assertTrue(threw)
+            assertEquals(WifiShareProxyServer.ProxyState.FAILED, failingServer.currentState())
+            failingServer.close()
+            assertEquals(WifiShareProxyServer.ProxyState.STOPPED, failingServer.currentState())
+        } finally {
+            runCatching { occupier.close() }
+        }
+    }
+
+    @Test
+    fun `adaptive network tuner separates dns metrics from data metrics and moderates on channel pressure`() {
+        val tuner = AdaptiveNetworkTuner(RuntimeEnvironment.getApplication())
+        val baseSettings = AppSettings(
+            adaptiveAutoTuningEnabled = true,
+            networkPreset = NetworkPreset.MAX_SPEED
+        )
+        val initial = tuner.computeForSettings(baseSettings)
+
+        // High DNS latency / timeout updates DNS runtimeMetrics without triggering channel pressure downgrade
+        tuner.recordDnsMetrics(dnsLatencyMs = 950L, isTimeout = true, fallbackActive = true)
+        tuner.refreshNow(force = true)
+        val afterDns = tuner.state.value
+        assertEquals(950L, afterDns.runtimeMetrics.recentDnsLatencyMs)
+        assertEquals(1, afterDns.runtimeMetrics.dnsTimeoutCount)
+        assertTrue(afterDns.runtimeMetrics.dnsFallbackActive)
+        assertEquals(initial.effectiveConfig.maxConcurrentSshChannels, afterDns.effectiveConfig.maxConcurrentSshChannels)
+
+        // Data-plane channel timeouts moderate concurrency & queue safely
+        tuner.recordDataMetrics(
+            activeChannels = initial.effectiveConfig.maxConcurrentSshChannels,
+            pendingChannelQueue = 20,
+            channelAcquireWaitMs = 600L,
+            channelTimeout = true
+        )
+        val afterDataPressure = tuner.state.value
+        assertTrue(afterDataPressure.runtimeMetrics.sshChannelTimeouts >= 1)
+        assertTrue(afterDataPressure.effectiveConfig.maxConcurrentSshChannels <= initial.effectiveConfig.maxConcurrentSshChannels)
+        assertTrue(afterDataPressure.effectiveConfig.tunQueueCapacity <= initial.effectiveConfig.tunQueueCapacity)
+    }
+
+    private fun delayThreadSafe(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+        }
     }
 }

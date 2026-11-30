@@ -26,11 +26,13 @@ import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.proxy.WifiShareProxyServer
+import com.example.engines.ssh.SshTunnelEngine
 import com.example.vpn.monitor.NetworkMonitor
 import com.example.vpn.tun.DnsManager
 import com.example.vpn.tun.TunPacketRouter
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,19 +40,26 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class AioVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val vpnLifecycleMutex = Mutex()
+    private val wifiProxyMutex = Mutex()
     private var tunInterface: ParcelFileDescriptor? = null
     private var packetRouter: TunPacketRouter? = null
     private var activeEngine: TunnelEngine? = null
     private var networkMonitor: NetworkMonitor? = null
     private var wifiShareProxy: WifiShareProxyServer? = null
     private var wifiShareObserverJob: Job? = null
+    private var tuningObserverJob: Job? = null
     private var engineStatusWatcherJob: Job? = null
     private var notificationUpdaterJob: Job? = null
     private var activeProfileId: String? = null
@@ -94,26 +103,26 @@ class AioVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private suspend fun connectProfile(profileId: String) {
+    private suspend fun connectProfile(profileId: String) = vpnLifecycleMutex.withLock {
         val app = application as AioTunnelApplication
         val connMgr = app.connectionManager
         val statsMgr = app.statisticsManager
         if (connMgr.userRequestedStop) {
             stopForegroundAndSelf()
-            return
+            return@withLock
         }
 
         val profile = app.profileRepository.getProfile(profileId)
         if (profile == null) {
             connMgr.reportError("El perfil seleccionado ya no existe.")
             stopForegroundAndSelf()
-            return
+            return@withLock
         }
         val secrets = app.profileRepository.getSecrets(profile.id)
         val appSettings = app.settingsRepository.settings.first()
         val timeoutMs = appSettings.connectionTimeoutSeconds.coerceIn(1, 999) * 1_000
 
-        disconnectInternal(userRequested = false)
+        disconnectLocked(userRequested = false)
         activeProfileId = profile.id
         disconnectingFlag = false
 
@@ -121,10 +130,28 @@ class AioVpnService : VpnService() {
         updateNotification("Preparando ${profile.name} (${profile.protocol.badgeCode})...")
 
         val engine = app.engineFactory.createForProtocol(profile.protocol)
+        if (engine is SshTunnelEngine) {
+            engine.setChannelTelemetryListener { activeChannels, pendingQueue, acquireWaitMs, channelTimeout, sshError ->
+                app.adaptiveNetworkTuner.recordDataMetrics(
+                    activeChannels = activeChannels,
+                    pendingChannelQueue = pendingQueue,
+                    channelAcquireWaitMs = acquireWaitMs,
+                    channelTimeout = channelTimeout,
+                    sshError = sshError
+                )
+            }
+        }
         val dnsManager = DnsManager(
             protectSocket = { sock -> protect(sock) },
             protectDatagramSocket = { ds -> protect(ds) },
-            initialSmartCacheEnabled = appSettings.smartDnsCacheEnabled
+            initialSmartCacheEnabled = appSettings.smartDnsCacheEnabled,
+            onDnsTelemetry = { dnsLatencyMs, isTimeout, fallbackActive ->
+                app.adaptiveNetworkTuner.recordDnsMetrics(
+                    dnsLatencyMs = dnsLatencyMs,
+                    isTimeout = isTimeout,
+                    fallbackActive = fallbackActive
+                )
+            }
         )
         val dnsConfig = DnsManager.resolveActiveDnsConfig(profile, appSettings)
 
@@ -157,24 +184,28 @@ class AioVpnService : VpnService() {
         if (startResult.isFailure) {
             val errMsg = startResult.exceptionOrNull()?.message ?: "No se pudo iniciar el motor de túnel."
             AppLogger.error(TAG, "Conexión fallida para ${profile.name}: $errMsg")
+            (engine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
             engine.release()
+            dnsManager.close()
             connMgr.clearActiveTunnel()
             connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
             stopForegroundAndSelf()
-            return
+            return@withLock
         }
 
         // Establish Android TUN interface AFTER engine authentication succeeds
         val effectiveBypassLan = !appSettings.strictKillSwitch && appSettings.bypassLan && profile.bypassLan
         val tunFd = establishTunInterface(profile, dnsConfig, effectiveBypassLan)
         if (tunFd == null) {
+            (engine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
             engine.stop()
             engine.release()
+            dnsManager.close()
             connMgr.clearActiveTunnel()
             val errMsg = "Android rechazó la creación de la interfaz TUN (verifica permisos VPN)."
             connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
             stopForegroundAndSelf()
-            return
+            return@withLock
         }
 
         tunInterface = tunFd
@@ -189,7 +220,13 @@ class AioVpnService : VpnService() {
             engine = engine,
             dnsManager = dnsManager,
             statisticsManager = statsMgr,
-            initialTuning = tuningConfig
+            initialTuning = tuningConfig,
+            onUdpgwStatusChanged = { available ->
+                app.adaptiveNetworkTuner.recordUdpgwStatus(available)
+            },
+            onThroughputSample = { bytesPerSec ->
+                app.adaptiveNetworkTuner.recordDataMetrics(throughputBytesPerSec = bytesPerSec)
+            }
         )
         packetRouter = router
         router.start()
@@ -248,7 +285,7 @@ class AioVpnService : VpnService() {
                 )
                 if (measuredLatency != null) {
                     app.profileRepository.updateLatency(profile.id, measuredLatency)
-                    app.adaptiveNetworkTuner.recordLatencySample(measuredLatency)
+                    app.adaptiveNetworkTuner.recordDataMetrics(rttMs = measuredLatency)
                 }
             }
         }
@@ -261,69 +298,103 @@ class AioVpnService : VpnService() {
         connMgr: com.example.core.connection.ConnectionManager,
         profileBypassLan: Boolean
     ) {
+        tuningObserverJob?.cancel()
         wifiShareObserverJob?.cancel()
         val app = application as AioTunnelApplication
         val bypassFlag = AtomicBoolean(profileBypassLan)
-        val currentTuningRef = java.util.concurrent.atomic.AtomicReference(com.example.domain.models.EngineTuningConfig())
-        wifiShareObserverJob = serviceScope.launch(Dispatchers.IO) {
-            var currentPort: Int? = null
+        val currentTuningRef = AtomicReference(com.example.domain.models.EngineTuningConfig())
+
+        // 1. Live engine/router/DNS tuning observer (decoupled from Wi-Fi Proxy socket lifecycle)
+        tuningObserverJob = serviceScope.launch(Dispatchers.IO) {
+            var lastSeenSettings: com.example.domain.models.AppSettings? = null
             combine(
                 app.settingsRepository.settings,
                 app.adaptiveNetworkTuner.state
-            ) { settings, _ -> settings }.collect { settings ->
-                val tuning = if (settings.adaptiveAutoTuningEnabled) {
-                    app.adaptiveNetworkTuner.computeForSettings(settings).effectiveConfig
-                } else {
-                    settings.toEngineTuningConfig()
-                }
-                currentTuningRef.set(tuning)
-                if (!disconnectingFlag && activeEngine === engine) {
-                    engine.updateTuning(tuning)
-                    packetRouter?.updateTuning(tuning)
-                    dnsManager.updateTuning(tuning)
-                    if (settings.wakeLockEnabled) {
-                        acquireVpnWakeLock()
+            ) { settings, adaptiveResult -> settings to adaptiveResult }
+                .distinctUntilChanged()
+                .collect { (settings, adaptiveResult) ->
+                    val effectiveAdaptiveResult = if (settings != lastSeenSettings) {
+                        lastSeenSettings = settings
+                        app.adaptiveNetworkTuner.computeForSettings(settings)
                     } else {
-                        releaseVpnWakeLock()
+                        adaptiveResult
+                    }
+                    val tuning = if (settings.adaptiveAutoTuningEnabled) {
+                        effectiveAdaptiveResult.effectiveConfig
+                    } else {
+                        settings.toEngineTuningConfig()
+                    }
+                    currentTuningRef.set(tuning)
+                    bypassFlag.set(!settings.strictKillSwitch && settings.bypassLan && profileBypassLan)
+                    if (!disconnectingFlag && activeEngine === engine) {
+                        engine.updateTuning(tuning)
+                        packetRouter?.updateTuning(tuning)
+                        dnsManager.updateTuning(tuning)
+                        if (settings.wakeLockEnabled) {
+                            acquireVpnWakeLock()
+                        } else {
+                            releaseVpnWakeLock()
+                        }
                     }
                 }
-                bypassFlag.set(!settings.strictKillSwitch && settings.bypassLan && profileBypassLan)
-                val desiredPort = if (settings.wifiProxyShareEnabled && !settings.strictKillSwitch) {
-                    settings.wifiProxySharePort.coerceIn(1024, 65535)
-                } else null
+        }
 
-                if (desiredPort == null) {
-                    runCatching { wifiShareProxy?.close() }
-                    wifiShareProxy = null
-                    currentPort = null
-                    connMgr.setWifiProxyActivePort(null)
-                } else if (desiredPort != currentPort || wifiShareProxy == null) {
-                    runCatching { wifiShareProxy?.close() }
-                    wifiShareProxy = null
+        // 2. Dedicated Wi-Fi Share Proxy lifecycle observer (only reacts to proxy config changes, never tuner refreshes)
+        wifiShareObserverJob = serviceScope.launch(Dispatchers.IO) {
+            app.settingsRepository.settings
+                .map { settings ->
+                    val enabled = settings.wifiProxyShareEnabled && !settings.strictKillSwitch
+                    val port = if (enabled) settings.wifiProxySharePort.coerceIn(1024, 65535) else null
                     val timeoutMs = settings.connectionTimeoutSeconds.coerceIn(1, 999) * 1_000
-                    val server = WifiShareProxyServer(
-                        listenPort = desiredPort,
-                        openTunnel = { host, port -> engine.openTcpTunnel(host, port) },
-                        statisticsManager = statsMgr,
-                        context = applicationContext,
-                        protectSocket = { sock -> protect(sock) },
-                        isBypassLanEnabled = { bypassFlag.get() },
-                        connectTimeoutMs = timeoutMs,
-                        getTuningConfig = { currentTuningRef.get() }
-                    )
-                    runCatching {
-                        val bound = server.start()
-                        wifiShareProxy = server
-                        currentPort = bound
-                        connMgr.setWifiProxyActivePort(bound)
-                    }.onFailure { err ->
-                        runCatching { server.close() }
-                        currentPort = null
-                        connMgr.setWifiProxyActivePort(null)
-                        AppLogger.error(TAG, "No se pudo iniciar Proxy Wi-Fi en 0.0.0.0:$desiredPort", err)
+                    port to timeoutMs
+                }
+                .distinctUntilChanged()
+                .collect { (desiredPort, timeoutMs) ->
+                    wifiProxyMutex.withLock {
+                        if (disconnectingFlag || activeEngine !== engine) return@withLock
+                        val existing = wifiShareProxy
+                        if (desiredPort == null) {
+                            if (existing != null) {
+                                runCatching { existing.close() }
+                                wifiShareProxy = null
+                            }
+                            connMgr.setWifiProxyActivePort(null)
+                            return@withLock
+                        }
+
+                        if (existing != null &&
+                            existing.currentState() == WifiShareProxyServer.ProxyState.RUNNING &&
+                            existing.boundPort == desiredPort
+                        ) {
+                            connMgr.setWifiProxyActivePort(existing.boundPort)
+                            return@withLock
+                        }
+
+                        runCatching { existing?.close() }
+                        wifiShareProxy = null
+
+                        val server = WifiShareProxyServer(
+                            listenPort = desiredPort,
+                            openTunnel = { host, port -> engine.openTcpTunnel(host, port) },
+                            statisticsManager = statsMgr,
+                            context = applicationContext,
+                            protectSocket = { sock -> protect(sock) },
+                            isBypassLanEnabled = { bypassFlag.get() },
+                            connectTimeoutMs = timeoutMs,
+                            getTuningConfig = { currentTuningRef.get() }
+                        )
+                        runCatching {
+                            val bound = server.start()
+                            wifiShareProxy = server
+                            connMgr.setWifiProxyActivePort(bound)
+                        }.onFailure { err ->
+                            runCatching { server.close() }
+                            wifiShareProxy = null
+                            connMgr.setWifiProxyActivePort(null)
+                            AppLogger.error(TAG, "No se pudo iniciar Proxy Wi-Fi en 0.0.0.0:$desiredPort", err)
+                        }
                     }
                 }
-            }
         }
     }
 
@@ -511,7 +582,11 @@ class AioVpnService : VpnService() {
         networkMonitor = monitor
     }
 
-    private suspend fun disconnectInternal(userRequested: Boolean) {
+    private suspend fun disconnectInternal(userRequested: Boolean) = vpnLifecycleMutex.withLock {
+        disconnectLocked(userRequested)
+    }
+
+    private suspend fun disconnectLocked(userRequested: Boolean) {
         disconnectingFlag = true
         val app = application as AioTunnelApplication
         val currentState = app.connectionManager.connectionState.value
@@ -526,10 +601,15 @@ class AioVpnService : VpnService() {
         }
         engineStatusWatcherJob?.cancel()
         engineStatusWatcherJob = null
+        tuningObserverJob?.cancel()
+        tuningObserverJob = null
         wifiShareObserverJob?.cancel()
         wifiShareObserverJob = null
-        runCatching { wifiShareProxy?.close() }
-        wifiShareProxy = null
+        wifiProxyMutex.withLock {
+            runCatching { wifiShareProxy?.close() }
+            wifiShareProxy = null
+            app.connectionManager.setWifiProxyActivePort(null)
+        }
         notificationUpdaterJob?.cancel()
         notificationUpdaterJob = null
         networkMonitor?.stop()
@@ -538,6 +618,7 @@ class AioVpnService : VpnService() {
         packetRouter = null
         runCatching { tunInterface?.close() }
         tunInterface = null
+        (activeEngine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
         runCatching {
             activeEngine?.stop()
             activeEngine?.release()
@@ -564,13 +645,17 @@ class AioVpnService : VpnService() {
     override fun onDestroy() {
         disconnectingFlag = true
         engineStatusWatcherJob?.cancel()
+        tuningObserverJob?.cancel()
         wifiShareObserverJob?.cancel()
         runCatching { wifiShareProxy?.close() }
+        wifiShareProxy = null
         notificationUpdaterJob?.cancel()
         networkMonitor?.stop()
         packetRouter?.stop()
         runCatching { tunInterface?.close() }
+        (activeEngine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
         runCatching { activeEngine?.release() }
+        activeEngine = null
         releaseVpnWakeLock()
         (application as? AioTunnelApplication)?.connectionManager?.clearActiveTunnel()
         serviceScope.cancel()
