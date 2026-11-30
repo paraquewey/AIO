@@ -38,7 +38,6 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -120,7 +119,6 @@ fun DiagnosticsScreen(
     onNotify: (String) -> Unit,
     onBack: (() -> Unit)? = null,
     isAdminMode: Boolean = AppBuildMode.isAdminMode,
-    onBuildBotDiagnostic: (suspend () -> String)? = null,
     modifier: Modifier = Modifier
 ) {
     if (onBack != null) {
@@ -135,12 +133,7 @@ fun DiagnosticsScreen(
     var menuSheetOpen by rememberSaveable { mutableStateOf(false) }
 
     val displayLogs = remember(logs, isAdminMode) {
-        val capped = if (logs.size > MAX_CONSOLE_VISIBLE_LINES) {
-            logs.takeLast(MAX_CONSOLE_VISIBLE_LINES)
-        } else {
-            logs
-        }
-        if (isAdminMode) capped else ClientLogSanitizer.sanitizeLogs(capped)
+        if (isAdminMode) logs else ClientLogSanitizer.sanitizeLogs(logs)
     }
     val displayChecks = remember(checks, isAdminMode) {
         if (isAdminMode) checks else checks.map(ClientLogSanitizer::sanitizeCheck)
@@ -289,27 +282,6 @@ fun DiagnosticsScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isAdminMode) {
-                            IconButton(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        val diag = onBuildBotDiagnostic?.invoke()
-                                            ?: "[BOT IA • RESUMEN DE SESIÓN]\nSin sesión activa."
-                                        clipboard.setText(AnnotatedString(diag))
-                                        onNotify("Diagnóstico Bot sanitizado copiado al portapapeles.")
-                                    }
-                                },
-                                modifier = Modifier.testTag("console_copy_bot_diagnostic_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.SmartToy,
-                                    contentDescription = "Copiar diagnóstico Bot",
-                                    tint = SpaceCyan,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
                         IconButton(
                             onClick = {
                                 val text = displayLogs.joinToString("\n") { entry ->
@@ -407,12 +379,9 @@ fun DiagnosticsScreen(
                         items = displayLogs,
                         key = { _, entry -> entry.id }
                     ) { index, entry ->
-                        val formattedTime = remember(entry.id, entry.timestampMillis) {
-                            timeFormat.format(Date(entry.timestampMillis))
-                        }
                         TerminalLogRow(
                             entry = entry,
-                            formattedTime = formattedTime
+                            formattedTime = timeFormat.format(Date(entry.timestampMillis))
                         )
                         HorizontalDivider(thickness = 0.5.dp, color = TerminalDivider)
 
@@ -823,8 +792,6 @@ private fun ConsoleToolsBottomSheetContent(
 private fun classifyTerminalLogColor(entry: LogEntry): Color {
     val msg = entry.message
     return when {
-        entry.tag == "BotIA" || msg.contains("[BOT IA]") -> SpaceCyan
-
         entry.level == LogLevel.ERROR ||
             msg.contains("error", ignoreCase = true) ||
             msg.contains("fallo", ignoreCase = true) ||
@@ -855,5 +822,3 @@ private fun classifyTerminalLogColor(entry: LogEntry): Color {
         else -> TerminalTextInfo
     }
 }
-
-private const val MAX_CONSOLE_VISIBLE_LINES = 250

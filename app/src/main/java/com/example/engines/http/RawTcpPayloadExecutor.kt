@@ -5,14 +5,12 @@ import com.example.domain.models.ProfileSecrets
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -30,189 +28,13 @@ data class HttpResponseHead(
     val contentLength: Long
 )
 
-data class BotDnsHostResolution(
-    val address: InetAddress,
-    val waitedForInterface: Boolean = false,
-    val fallbackResolver: String? = null
-)
-
 object RawTcpPayloadExecutor {
     private const val TAG = "RawTcpPayloadExecutor"
-    private val IPV4_LITERAL_REGEX = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
 
     fun resolveIpBestEffort(host: String): String {
         val clean = host.trim()
         if (clean.isEmpty()) return ""
         return runCatching { InetAddress.getByName(clean).hostAddress ?: clean }.getOrDefault(clean)
-    }
-
-    /**
-     * Rule 1 (Bot Supervisor): On initial UnknownHostException (e.g. mobile interface waking up),
-     * wait 1.5s without penalizing tunnel speed, retry carrier DNS, and fall back to protected
-     * DNS-over-TCP against 8.8.8.8 / 94.140.14.15 if system DNS fails.
-     * Never modifies the configured profile host/port/SNI/payload.
-     */
-    fun resolveHostWithBotFallback(
-        host: String,
-        protectSocket: ((Socket) -> Boolean)? = null,
-        waitMs: Long = 1_500L,
-        systemLookup: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
-        fallbackDnsEndpoints: List<Pair<String, Int>> = listOf("8.8.8.8" to 53, "94.140.14.15" to 53),
-        onBotNotice: ((String) -> Unit)? = null
-    ): BotDnsHostResolution {
-        val clean = host.trim()
-        if (clean.isEmpty()) throw UnknownHostException("Host vacío")
-        if (IPV4_LITERAL_REGEX.matches(clean) || clean.contains(':')) {
-            return BotDnsHostResolution(address = InetAddress.getByName(clean))
-        }
-
-        val firstAttempt = try {
-            systemLookup(clean).firstOrNull()
-        } catch (_: UnknownHostException) {
-            null
-        }
-        if (firstAttempt != null) {
-            return BotDnsHostResolution(address = firstAttempt)
-        }
-
-        onBotNotice?.invoke(
-            "[BOT IA] DNS inicial sin respuesta para '$clean'; esperando activación de interfaz (${waitMs} ms) sin penalizar velocidad."
-        )
-        if (waitMs > 0L) {
-            runCatching { Thread.sleep(waitMs) }
-        }
-
-        val secondAttempt = try {
-            systemLookup(clean).firstOrNull()
-        } catch (_: UnknownHostException) {
-            null
-        }
-        if (secondAttempt != null) {
-            return BotDnsHostResolution(address = secondAttempt, waitedForInterface = true)
-        }
-
-        for ((dnsIp, dnsPort) in fallbackDnsEndpoints) {
-            val resolvedIp = queryARecordViaProtectedTcp(clean, dnsIp, dnsPort, protectSocket)
-            if (resolvedIp != null) {
-                val addr = InetAddress.getByAddress(clean, parseIpv4Bytes(resolvedIp))
-                onBotNotice?.invoke(
-                    "[BOT IA] DNS del operador falló para '$clean'; resuelto vía respaldo $dnsIp ($resolvedIp)."
-                )
-                return BotDnsHostResolution(
-                    address = addr,
-                    waitedForInterface = true,
-                    fallbackResolver = dnsIp
-                )
-            }
-        }
-
-        throw UnknownHostException("No se pudo resolver '$clean' tras espera y DNS de respaldo.")
-    }
-
-    private fun queryARecordViaProtectedTcp(
-        hostname: String,
-        dnsIp: String,
-        dnsPort: Int,
-        protectSocket: ((Socket) -> Boolean)?
-    ): String? = runCatching {
-        val query = buildDnsARecordQuery(hostname)
-        val socket = Socket()
-        socket.tcpNoDelay = true
-        if (protectSocket != null && !protectSocket(socket)) {
-            socket.close()
-            return null
-        }
-        socket.use { sock ->
-            sock.soTimeout = 2_500
-            sock.connect(InetSocketAddress(InetAddress.getByName(dnsIp), dnsPort), 2_500)
-            val framed = ByteArray(2 + query.size)
-            framed[0] = ((query.size ushr 8) and 0xFF).toByte()
-            framed[1] = (query.size and 0xFF).toByte()
-            System.arraycopy(query, 0, framed, 2, query.size)
-            sock.getOutputStream().apply {
-                write(framed)
-                flush()
-            }
-            val input = sock.getInputStream()
-            val lenBuf = readExactBytes(input, 2) ?: return null
-            val respLen = ((lenBuf[0].toInt() and 0xFF) shl 8) or (lenBuf[1].toInt() and 0xFF)
-            if (respLen !in 12..65535) return null
-            val resp = readExactBytes(input, respLen) ?: return null
-            extractFirstIpv4Answer(resp)
-        }
-    }.getOrNull()
-
-    private fun buildDnsARecordQuery(domain: String): ByteArray {
-        val out = ByteArrayOutputStream()
-        out.write(0x42); out.write(0x17)
-        out.write(0x01); out.write(0x00)
-        out.write(0x00); out.write(0x01)
-        out.write(0x00); out.write(0x00)
-        out.write(0x00); out.write(0x00)
-        out.write(0x00); out.write(0x00)
-        for (label in domain.split('.').filter { it.isNotEmpty() }) {
-            val bytes = label.toByteArray(StandardCharsets.US_ASCII)
-            out.write(bytes.size)
-            out.write(bytes)
-        }
-        out.write(0x00)
-        out.write(0x00); out.write(0x01) // TYPE A
-        out.write(0x00); out.write(0x01) // CLASS IN
-        return out.toByteArray()
-    }
-
-    private fun extractFirstIpv4Answer(resp: ByteArray): String? {
-        if (resp.size < 12) return null
-        val qdCount = ((resp[4].toInt() and 0xFF) shl 8) or (resp[5].toInt() and 0xFF)
-        val anCount = ((resp[6].toInt() and 0xFF) shl 8) or (resp[7].toInt() and 0xFF)
-        if (anCount <= 0) return null
-        var pos = 12
-        repeat(qdCount) {
-            pos = skipDnsWireName(resp, pos)
-            if (pos < 0 || pos + 4 > resp.size) return null
-            pos += 4
-        }
-        repeat(anCount) {
-            pos = skipDnsWireName(resp, pos)
-            if (pos < 0 || pos + 10 > resp.size) return null
-            val rType = ((resp[pos].toInt() and 0xFF) shl 8) or (resp[pos + 1].toInt() and 0xFF)
-            val rdLen = ((resp[pos + 8].toInt() and 0xFF) shl 8) or (resp[pos + 9].toInt() and 0xFF)
-            pos += 10
-            if (pos + rdLen > resp.size) return null
-            if (rType == 1 && rdLen == 4) {
-                return "${resp[pos].toInt() and 0xFF}.${resp[pos + 1].toInt() and 0xFF}." +
-                    "${resp[pos + 2].toInt() and 0xFF}.${resp[pos + 3].toInt() and 0xFF}"
-            }
-            pos += rdLen
-        }
-        return null
-    }
-
-    private fun skipDnsWireName(buf: ByteArray, start: Int): Int {
-        var pos = start
-        while (pos < buf.size) {
-            val len = buf[pos].toInt() and 0xFF
-            if (len == 0) return pos + 1
-            if ((len and 0xC0) == 0xC0) return if (pos + 2 <= buf.size) pos + 2 else -1
-            pos += 1 + len
-        }
-        return -1
-    }
-
-    private fun readExactBytes(input: java.io.InputStream, count: Int): ByteArray? {
-        val buf = ByteArray(count)
-        var off = 0
-        while (off < count) {
-            val n = input.read(buf, off, count - off)
-            if (n == -1) return null
-            off += n
-        }
-        return buf
-    }
-
-    private fun parseIpv4Bytes(ip: String): ByteArray {
-        val parts = ip.split('.')
-        return ByteArray(4) { idx -> (parts[idx].toInt() and 0xFF).toByte() }
     }
 
     fun connectRawSocket(
@@ -223,21 +45,8 @@ object RawTcpPayloadExecutor {
         verifyTlsCertificate: Boolean = true,
         connectTimeoutMs: Int = 10_000,
         readTimeoutMs: Int = 10_000,
-        protectSocket: ((Socket) -> Boolean)? = null,
-        onBotDnsNotice: ((String, String, String) -> Unit)? = null
+        protectSocket: ((Socket) -> Boolean)? = null
     ): Socket {
-        val resolved = resolveHostWithBotFallback(
-            host = host,
-            protectSocket = protectSocket,
-            onBotNotice = { msg -> AppLogger.info("BotIA", msg) }
-        )
-        if (resolved.fallbackResolver != null) {
-            onBotDnsNotice?.invoke(
-                host,
-                resolved.address.hostAddress ?: host,
-                resolved.fallbackResolver
-            )
-        }
         val rawSocket = Socket()
         rawSocket.tcpNoDelay = true
         rawSocket.keepAlive = true
@@ -247,7 +56,7 @@ object RawTcpPayloadExecutor {
             rawSocket.close()
             throw IOException("VpnService.protect() rechazó el socket (prevención de bucle recursivo).")
         }
-        rawSocket.connect(InetSocketAddress(resolved.address, port), connectTimeoutMs)
+        rawSocket.connect(InetSocketAddress(host, port), connectTimeoutMs)
         rawSocket.soTimeout = readTimeoutMs
 
         if (!useTls) return rawSocket

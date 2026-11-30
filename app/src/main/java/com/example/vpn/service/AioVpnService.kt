@@ -18,7 +18,6 @@ import com.example.MainActivity
 import com.example.R
 import com.example.core.logger.AppLogger
 import com.example.core.network.VpnRouteHelper
-import com.example.domain.models.AppSettings
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.SplitTunnelMode
@@ -57,8 +56,6 @@ class AioVpnService : VpnService() {
     private var activeProfileId: String? = null
     private var reconnectAttempt = 0
     private var disconnectingFlag = false
-    @Volatile
-    private var latestSettingsSnapshot: AppSettings = AppSettings()
     private val wakeLockMutex = Any()
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -114,7 +111,6 @@ class AioVpnService : VpnService() {
         }
         val secrets = app.profileRepository.getSecrets(profile.id)
         val appSettings = app.settingsRepository.settings.first()
-        latestSettingsSnapshot = appSettings
         val timeoutMs = appSettings.connectionTimeoutSeconds.coerceIn(1, 999) * 1_000
 
         disconnectInternal(userRequested = false)
@@ -201,45 +197,6 @@ class AioVpnService : VpnService() {
         connMgr.setLocalSocksPort(engine.getLocalSocksPort())
         connMgr.resetRetryCounter()
 
-        if (appSettings.adaptiveAutoTuningEnabled) {
-            app.adaptiveNetworkTuner.startReactiveBotSession(
-                engine = engine,
-                dnsManager = dnsManager,
-                statisticsManager = statsMgr,
-                originalDnsConfig = dnsConfig,
-                initialSettings = appSettings,
-                settingsProvider = { latestSettingsSnapshot },
-                onUpdateEngineTuning = { cfg ->
-                    if (!disconnectingFlag && activeEngine === engine) {
-                        engine.updateTuning(cfg)
-                        router.updateTuning(cfg)
-                        dnsManager.updateTuning(cfg)
-                    }
-                },
-                onUpdateDnsConfig = { newDns ->
-                    if (!disconnectingFlag && activeEngine === engine) {
-                        router.updateDnsConfig(newDns)
-                        connMgr.updateActiveDnsConfig(newDns)
-                    }
-                },
-                onDisableUdpgw = {
-                    if (!disconnectingFlag && activeEngine === engine) {
-                        router.disableUdpgwForSession()
-                    }
-                },
-                onRestartTunnelSession = { reason ->
-                    serviceScope.launch {
-                        if (!disconnectingFlag && !connMgr.userRequestedStop && activeEngine === engine) {
-                            connMgr.setState(ConnectionState.Reconnecting(profile.name, 1, reason))
-                            disconnectInternal(userRequested = false)
-                            delay(600L)
-                            connectProfile(profile.id)
-                        }
-                    }
-                }
-            )
-        }
-
         startNetworkMonitor(profile.id)
         startWifiProxyObserver(engine, dnsManager, statsMgr, connMgr, profile.bypassLan)
         startEngineDropWatcher(engine, profile.id, profile.name, connMgr)
@@ -314,11 +271,11 @@ class AioVpnService : VpnService() {
                 app.settingsRepository.settings,
                 app.adaptiveNetworkTuner.state
             ) { settings, _ -> settings }.collect { settings ->
-                latestSettingsSnapshot = settings
-                if (!settings.adaptiveAutoTuningEnabled && app.adaptiveNetworkTuner.hasActiveBotSession()) {
-                    app.adaptiveNetworkTuner.stopReactiveBotSession()
+                val tuning = if (settings.adaptiveAutoTuningEnabled) {
+                    app.adaptiveNetworkTuner.computeForSettings(settings).effectiveConfig
+                } else {
+                    settings.toEngineTuningConfig()
                 }
-                val tuning = app.adaptiveNetworkTuner.currentEffectiveTuning(settings)
                 currentTuningRef.set(tuning)
                 if (!disconnectingFlag && activeEngine === engine) {
                     engine.updateTuning(tuning)
@@ -577,7 +534,6 @@ class AioVpnService : VpnService() {
         notificationUpdaterJob = null
         networkMonitor?.stop()
         networkMonitor = null
-        app.adaptiveNetworkTuner.stopReactiveBotSession()
         packetRouter?.stop()
         packetRouter = null
         runCatching { tunInterface?.close() }
@@ -607,7 +563,6 @@ class AioVpnService : VpnService() {
 
     override fun onDestroy() {
         disconnectingFlag = true
-        (application as? AioTunnelApplication)?.adaptiveNetworkTuner?.stopReactiveBotSession()
         engineStatusWatcherJob?.cancel()
         wifiShareObserverJob?.cancel()
         runCatching { wifiShareProxy?.close() }

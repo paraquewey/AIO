@@ -27,8 +27,3 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
-
-# Keep Native JNI Packet Bridge methods
--keepclasseswithmembers class com.example.vpn.tun.NativePacketBridge {
-    native <methods>;
-}

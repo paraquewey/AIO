@@ -117,6 +117,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val statistics by viewModel.statistics.collectAsStateWithLifecycle()
     val hostKeyChallenge by viewModel.pendingHostKeyChallenge.collectAsStateWithLifecycle()
     val wifiProxyActivePort by viewModel.wifiProxyActivePort.collectAsStateWithLifecycle()
     val isRefreshingExitIp by viewModel.isRefreshingExitIp.collectAsStateWithLifecycle()
@@ -401,7 +402,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         connectionState = connectionState,
                                         profiles = profiles,
                                         selectedProfile = selectedProfile,
-                                        sessionDurationSeconds = 0L,
+                                        sessionDurationSeconds = statistics.sessionDurationSeconds,
                                         isRefreshingExitIp = isRefreshingExitIp,
                                         onToggleConnection = startOrStopVpn,
                                         onSelectProfile = { id -> viewModel.selectProfile(id) },
@@ -414,8 +415,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onDismissError = { viewModel.clearConnectionError() },
                                         isAdminMode = isAdminMode,
                                         isInitialClientSyncing = isInitialClientSyncing,
-                                        catalogSyncError = catalogSyncError,
-                                        statisticsFlow = viewModel.statistics
+                                        catalogSyncError = catalogSyncError
                                     )
                                 }
                                 composable<AioRoute.Servers> {
@@ -495,8 +495,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onRemoveKnownHost = { host, port -> viewModel.removeKnownHost(host, port) },
                                         onNotify = { viewModel.postMessage(it) },
                                         onBack = { navController.popBackStack() },
-                                        isAdminMode = isAdminMode,
-                                        onBuildBotDiagnostic = { viewModel.buildSanitizedBotDiagnostic(selectedProfile) }
+                                        isAdminMode = isAdminMode
                                     )
                                 }
                                 composable<AioRoute.Settings> {

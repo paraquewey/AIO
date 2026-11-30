@@ -6,19 +6,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
 
 object AppLogger {
-    fun interface LogObserver {
-        fun onLogEmitted(entry: LogEntry)
-    }
-
-    internal const val MAX_ENTRIES = 250
+    private const val MAX_ENTRIES = 350
     private val sequence = AtomicLong(0L)
     private val lock = Any()
     private val buffer = ArrayDeque<LogEntry>(MAX_ENTRIES)
-    private val observers = CopyOnWriteArraySet<LogObserver>()
 
     private data class RateState(
         val lastEmitMillis: Long,
@@ -110,17 +104,6 @@ object AppLogger {
             buffer.addLast(entry)
             _logs.value = buffer.toList()
         }
-        for (observer in observers) {
-            runCatching { observer.onLogEmitted(entry) }
-        }
-    }
-
-    fun addObserver(observer: LogObserver) {
-        observers.add(observer)
-    }
-
-    fun removeObserver(observer: LogObserver) {
-        observers.remove(observer)
     }
 
     fun clear() {

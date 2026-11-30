@@ -1,4 +1,18 @@
 <resources>
+    <string name="nav_home">Inicio</string>
+    <string name="nav_servers">Servidores</string>
+    <string name="nav_configs">Perfiles</string>
+    <string name="nav_diagnostics">Diagnóstico</string>
+    <string name="nav_settings">Ajustes</string>
+
+    <string name="status_disconnected">Desconectado</string>
+    <string name="status_preparing">Preparando</string>
+    <string name="status_connecting">Conectando</string>
+    <string name="status_connected">Conectado</string>
+    <string name="status_reconnecting">Reconectando</string>
+    <string name="status_disconnecting">Desconectando</string>
+    <string name="status_error">Error</string>
+
     <string name="vpn_notification_channel_name">Estado del túnel VPN</string>
     <string name="vpn_notification_channel_desc">Notificación persistente mientras el túnel AIO Tunnel VPN está activo</string>
     <string name="vpn_action_disconnect">Desconectar</string>

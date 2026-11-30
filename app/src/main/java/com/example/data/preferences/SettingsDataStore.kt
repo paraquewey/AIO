@@ -106,9 +106,6 @@ class SettingsDataStore(private val context: Context) {
         val STRICT_KILL_SWITCH = booleanPreferencesKey("strict_kill_switch")
         val TUN_QUEUE_CAPACITY = intPreferencesKey("tun_queue_capacity")
         val SMART_DNS_CACHE_ENABLED = booleanPreferencesKey("smart_dns_cache_enabled")
-        val BOT_SUPERVISOR_MODE = stringPreferencesKey("bot_supervisor_mode")
-        val BOT_AUTO_DNS_FALLBACK = booleanPreferencesKey("bot_auto_dns_fallback")
-        val BOT_CONSOLE_LOGS = booleanPreferencesKey("bot_console_logs")
 
         // Remote Catalog Sync & Auto-Update
         val LAST_ASSIGNED_SERVER_NUMBER = intPreferencesKey("last_assigned_server_number")
@@ -190,11 +187,6 @@ class SettingsDataStore(private val context: Context) {
         strictKillSwitch = prefs[Keys.STRICT_KILL_SWITCH] ?: false,
         tunQueueCapacity = (prefs[Keys.TUN_QUEUE_CAPACITY] ?: 64).coerceIn(32, 256),
         smartDnsCacheEnabled = prefs[Keys.SMART_DNS_CACHE_ENABLED] ?: true,
-        botSupervisorMode = prefs[Keys.BOT_SUPERVISOR_MODE]?.let {
-            runCatching { com.example.domain.models.BotSupervisorMode.valueOf(it) }.getOrNull()
-        } ?: com.example.domain.models.BotSupervisorMode.SPEED_AND_STABILITY,
-        botAutoDnsFallbackEnabled = prefs[Keys.BOT_AUTO_DNS_FALLBACK] ?: true,
-        botConsoleLogsEnabled = prefs[Keys.BOT_CONSOLE_LOGS] ?: true,
         lastAssignedServerNumber = (prefs[Keys.LAST_ASSIGNED_SERVER_NUMBER] ?: 0).coerceAtLeast(0),
         catalogSyncUrl = prefs[Keys.CATALOG_SYNC_URL]?.takeIf { it.isNotBlank() } ?: AppBuildMode.DEFAULT_RAW_CATALOG_URL,
         catalogEtag = prefs[Keys.CATALOG_ETAG]?.takeIf { it.isNotBlank() },
@@ -306,9 +298,6 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.STRICT_KILL_SWITCH] = updated.strictKillSwitch
             prefs[Keys.TUN_QUEUE_CAPACITY] = updated.tunQueueCapacity
             prefs[Keys.SMART_DNS_CACHE_ENABLED] = updated.smartDnsCacheEnabled
-            prefs[Keys.BOT_SUPERVISOR_MODE] = updated.botSupervisorMode.name
-            prefs[Keys.BOT_AUTO_DNS_FALLBACK] = updated.botAutoDnsFallbackEnabled
-            prefs[Keys.BOT_CONSOLE_LOGS] = updated.botConsoleLogsEnabled
 
             prefs[Keys.LAST_ASSIGNED_SERVER_NUMBER] = updated.lastAssignedServerNumber.coerceAtLeast(0)
             prefs[Keys.CATALOG_SYNC_URL] = updated.catalogSyncUrl.ifBlank { AppBuildMode.DEFAULT_RAW_CATALOG_URL }

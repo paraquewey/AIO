@@ -14,7 +14,13 @@ val SpaceBorderLight = Color(0x24FFFFFF)
 val SpaceBorderSubtle = Color(0x0DFFFFFF)
 val SpaceDivider = Color(0xFF1F2438)
 
+val SpaceTextPrimary = Color(0xFFF3F5FA)
+val SpaceTextSecondary = Color(0xFF9BA3B8)
+val SpaceTextMuted = Color(0xFF69728C)
+
 val SpaceViolet = Color(0xFF7B61FF)
+val SpaceIndigo = Color(0xFF6C5CE7)
+val SpaceGlowViolet = Color(0xFF5B46F6)
 val SpaceEmerald = Color(0xFF00E5A8)
 val SpaceEmeraldDim = Color(0xFF10B981)
 val SpaceCyan = Color(0xFF38BDF8)

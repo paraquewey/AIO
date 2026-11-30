@@ -90,12 +90,6 @@ data class EngineContext(
     val tuningConfig: EngineTuningConfig = EngineTuningConfig()
 )
 
-interface TunnelBotCallbacks {
-    fun onChannelSaturation(activeChannels: Int, maxChannels: Int, reason: String) {}
-    fun onUdpgwUnavailable(udpgwPort: Int) {}
-    fun onInitialDnsFallback(host: String, resolvedIp: String, resolverUsed: String) {}
-}
-
 interface TunnelEngine {
     val engineFamily: EngineFamily
     val engineName: String
@@ -106,16 +100,8 @@ interface TunnelEngine {
     suspend fun start(profile: TunnelProfile, secrets: ProfileSecrets): Result<Unit>
     suspend fun stop()
     suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream
-    suspend fun openTcpTunnel(targetHost: String, targetPort: Int, isDnsPriority: Boolean): TunnelStream =
-        openTcpTunnel(targetHost, targetPort)
     suspend fun openUdpRelay(): UdpRelaySession? = null
     fun updateTuning(config: EngineTuningConfig) {}
-    fun setBotCallbacks(callbacks: TunnelBotCallbacks?) {}
-    fun evictIdleChannels(minIdleMs: Long = 1_000L): Int = 0
-    suspend fun sendKeepAliveNow(): Boolean = false
-    fun isUdpgwAvailable(): Boolean = true
-    fun activeChannelCountSnapshot(): Int = 0
-    fun maxChannelLimitSnapshot(): Int = 24
     fun getLocalSocksPort(): Int? = null
     fun getServerBanner(): String? = null
     fun getStatistics(): TunnelStatistics

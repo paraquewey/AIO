@@ -56,16 +56,8 @@ class DnsManager(
     internal val dohTrustManagerOverride: X509TrustManager? = null,
     initialSmartCacheEnabled: Boolean = true
 ) : Closeable {
-    interface DnsTelemetryListener {
-        fun onDnsServerFailure(serverIp: String, reason: String)
-        fun onDnsServerSuccess(serverIp: String)
-    }
-
     @Volatile
     private var smartCacheEnabled: Boolean = initialSmartCacheEnabled
-
-    @Volatile
-    var telemetryListener: DnsTelemetryListener? = null
 
     fun updateTuning(config: EngineTuningConfig) {
         smartCacheEnabled = config.smartDnsCacheEnabled
@@ -123,9 +115,6 @@ class DnsManager(
     private var activeBridge: TunnelSocketBridge? = null
 
     @Volatile
-    private var activeProbeBridge: TunnelSocketBridge? = null
-
-    @Volatile
     private var tunnelHttpClient: OkHttpClient? = null
 
     @Volatile
@@ -168,10 +157,8 @@ class DnsManager(
             }
             closeTunnelClientsLocked()
 
-            val bridge = TunnelSocketBridge(engine, isDnsBridge = true)
-            val probeBridge = TunnelSocketBridge(engine, isDnsBridge = false)
+            val bridge = TunnelSocketBridge(engine)
             val socketFactory = bridge.createSocketFactory()
-            val probeSocketFactory = probeBridge.createSocketFactory()
             val tunnelDns = object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> =
                     resolveHostnameSynchronouslyForBridge(hostname, engine)
@@ -198,7 +185,7 @@ class DnsManager(
                 .build()
 
             val probeClient = OkHttpClient.Builder()
-                .socketFactory(probeSocketFactory)
+                .socketFactory(socketFactory)
                 .dns(tunnelDns)
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
@@ -210,7 +197,6 @@ class DnsManager(
                 .build()
 
             activeBridge = bridge
-            activeProbeBridge = probeBridge
             tunnelHttpClient = dohClient
             tunnelProbesClient = probeClient
             return dohClient
@@ -265,8 +251,6 @@ class DnsManager(
         tunnelProbesClient = null
         runCatching { activeBridge?.close() }
         activeBridge = null
-        runCatching { activeProbeBridge?.close() }
-        activeProbeBridge = null
     }
 
     override fun close() {
@@ -599,7 +583,7 @@ class DnsManager(
             withTimeoutOrNull(timeoutMs) {
                 var stream: TunnelStream? = null
                 try {
-                    stream = engine.openTcpTunnel(dnsIp, 53, isDnsPriority = true)
+                    stream = engine.openTcpTunnel(dnsIp, 53)
                     val out = stream.outputStream
                     val framed = ByteArray(2 + queryBytes.size)
                     framed[0] = ((queryBytes.size ushr 8) and 0xFF).toByte()
@@ -619,52 +603,23 @@ class DnsManager(
                 }
             }.also { result ->
                 if (result == null) {
-                    val reason = "Timeout DNS-over-TCP ($dnsIp:53, ${timeoutMs} ms)"
-                    AppLogger.warnRateLimited(TAG, "dns_tcp_timeout_$dnsIp", reason)
-                    telemetryListener?.onDnsServerFailure(dnsIp, reason)
-                } else {
-                    telemetryListener?.onDnsServerSuccess(dnsIp)
+                    AppLogger.warnRateLimited(
+                        TAG,
+                        "dns_tcp_timeout_$dnsIp",
+                        "Timeout DNS-over-TCP ($dnsIp:53, ${timeoutMs} ms)"
+                    )
                 }
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (err: Throwable) {
-            val detail = err.message ?: err.javaClass.simpleName
-            AppLogger.warnRateLimited(TAG, "dns_tcp_err_$dnsIp", "Error DNS-over-TCP ($dnsIp:53): $detail")
-            telemetryListener?.onDnsServerFailure(dnsIp, detail)
+            AppLogger.warnRateLimited(
+                TAG,
+                "dns_tcp_err_$dnsIp",
+                "Error DNS-over-TCP ($dnsIp:53): ${err.message ?: err.javaClass.simpleName}"
+            )
             null
         }
-    }
-
-    suspend fun probeDnsServerThroughTunnel(
-        dnsIp: String,
-        engine: TunnelEngine,
-        timeoutMs: Long = 2_000L
-    ): Boolean {
-        if (dnsIp.isBlank()) return false
-        val query = buildSampleDnsQuery("example.com")
-        val resp = withTimeoutOrNull(timeoutMs) {
-            var stream: TunnelStream? = null
-            try {
-                stream = engine.openTcpTunnel(dnsIp, 53, isDnsPriority = true)
-                val out = stream.outputStream
-                val framed = ByteArray(2 + query.size)
-                framed[0] = ((query.size ushr 8) and 0xFF).toByte()
-                framed[1] = (query.size and 0xFF).toByte()
-                System.arraycopy(query, 0, framed, 2, query.size)
-                out.write(framed)
-                out.flush()
-                val lenBytes = readExactly(stream.inputStream, 2)
-                val respLen = ((lenBytes[0].toInt() and 0xFF) shl 8) or (lenBytes[1].toInt() and 0xFF)
-                if (respLen !in 12..65535) return@withTimeoutOrNull null
-                readExactly(stream.inputStream, respLen)
-            } catch (_: Throwable) {
-                null
-            } finally {
-                runCatching { stream?.close() }
-            }
-        }
-        return resp != null && resp.size >= 12
     }
 
     /**
@@ -710,7 +665,6 @@ class DnsManager(
                 }
                 if (resp != null && resp.size >= 12) {
                     if (useCache) storeCachedResponse(queryBytes, resp, scopeKey)
-                    telemetryListener?.onDnsServerSuccess(candidate.connectIp)
                     return@withContext DnsResolutionResult(
                         responseBytes = resp,
                         serverLabel = candidate.url,
@@ -720,7 +674,6 @@ class DnsManager(
                 val errMsg = "Timeout DoH (${timeoutMs} ms) hacia ${candidate.connectIp}"
                 lastError = errMsg
                 AppLogger.warnRateLimited(TAG, "dns_doh_timeout_${candidate.connectIp}", errMsg)
-                telemetryListener?.onDnsServerFailure(candidate.connectIp, errMsg)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
@@ -730,7 +683,6 @@ class DnsManager(
                     "dns_doh_err_${candidate.connectIp}",
                     "Error DoH en túnel (${candidate.connectIp}): $lastError"
                 )
-                telemetryListener?.onDnsServerFailure(candidate.connectIp, lastError ?: "DoH error")
             }
         }
 

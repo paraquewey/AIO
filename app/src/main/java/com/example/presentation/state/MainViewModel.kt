@@ -45,7 +45,6 @@ import com.example.vpn.tun.TunnelSocketBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -186,10 +185,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        refreshKnownHosts()
         viewModelScope.launch(Dispatchers.IO) {
-            // Yield briefly so the first Compose frame renders immediately without disk/network I/O contention
-            delay(120L)
-            _knownHostKeys.value = hostKeyStore.getAllRecords()
             _keystoreHardwareAvailable.value = app.cryptoManager.isKeystoreHardwareAvailable()
             _cloudAdminConfig.value = cloudAdminStore.load()
             profileRepo.backfillMissingServerNumbers()
@@ -1606,16 +1603,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearLogs() {
         AppLogger.clear()
-    }
-
-    suspend fun buildSanitizedBotDiagnostic(activeProfile: TunnelProfile?): String {
-        val secrets = activeProfile?.let { profile ->
-            withContext(Dispatchers.IO) { profileRepo.getSecrets(profile.id) }
-        }
-        return app.adaptiveNetworkTuner.buildSanitizedBotDiagnostic(
-            activeProfile = activeProfile,
-            activeSecrets = secrets
-        )
     }
 
     private fun defaultDiagnosticChecks(connected: Boolean = false): List<DiagnosticCheckResult> = listOf(

@@ -28,8 +28,7 @@ import javax.net.SocketFactory
  * (BAD_RECORD_MAC / BAD_DECRYPT) caused by concurrent or unbuffered stream access.
  */
 class TunnelSocketBridge(
-    val engine: TunnelEngine,
-    private val isDnsBridge: Boolean = false
+    val engine: TunnelEngine
 ) : Closeable {
 
     private data class PendingBridge(
@@ -191,7 +190,7 @@ class TunnelSocketBridge(
             if (targetPort !in 1..65535) throw IOException("Puerto destino inválido: $targetPort")
 
             val stream = try {
-                runBlocking { engine.openTcpTunnel(targetHost, targetPort, isDnsPriority = isDnsBridge) }
+                runBlocking { engine.openTcpTunnel(targetHost, targetPort) }
             } catch (t: Throwable) {
                 throw IOException("Error abriendo canal en túnel hacia $targetHost:$targetPort: ${t.message}", t)
             }

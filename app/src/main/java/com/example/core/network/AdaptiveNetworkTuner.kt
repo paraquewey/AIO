@@ -10,14 +10,9 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.telephony.TelephonyManager
 import com.example.core.logger.AppLogger
-import com.example.core.stats.StatisticsManager
 import com.example.domain.models.AppSettings
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.NetworkPreset
-import com.example.domain.models.ProfileSecrets
-import com.example.domain.models.TunnelProfile
-import com.example.engines.adapter.TunnelEngine
-import com.example.vpn.tun.DnsManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,12 +68,6 @@ class AdaptiveNetworkTuner(private val context: Context) {
 
     @Volatile
     private var registered = false
-
-    @Volatile
-    private var activeBotSession: BotSupervisorSession? = null
-
-    private val _lastBotSessionSummary = MutableStateFlow<String?>(null)
-    val lastBotSessionSummary: StateFlow<String?> = _lastBotSessionSummary.asStateFlow()
 
     private val _state = MutableStateFlow(
         computeAdaptiveTuning(
@@ -136,118 +125,9 @@ class AdaptiveNetworkTuner(private val context: Context) {
         refreshNow()
     }
 
-    fun startReactiveBotSession(
-        engine: TunnelEngine,
-        dnsManager: DnsManager,
-        statisticsManager: StatisticsManager,
-        originalDnsConfig: DnsManager.ResolvedDnsConfig,
-        initialSettings: AppSettings,
-        settingsProvider: () -> AppSettings,
-        onUpdateEngineTuning: (EngineTuningConfig) -> Unit,
-        onUpdateDnsConfig: (DnsManager.ResolvedDnsConfig) -> Unit,
-        onDisableUdpgw: () -> Unit,
-        onRestartTunnelSession: suspend (String) -> Unit
-    ): BotSupervisorSession? {
-        stopReactiveBotSession()
-        lastSettings = initialSettings
-        lastPreset = initialSettings.networkPreset
-        if (!initialSettings.adaptiveAutoTuningEnabled) {
-            return null
-        }
-
-        val initialComputed = computeForSettings(initialSettings).effectiveConfig
-        val session = BotSupervisorSession(
-            engine = engine,
-            dnsManager = dnsManager,
-            statisticsManager = statisticsManager,
-            originalDnsConfig = originalDnsConfig,
-            settingsProvider = settingsProvider,
-            hardwareProvider = { readHardwareProfile() },
-            signalProvider = { readSignalSnapshot() },
-            initialConfig = initialComputed,
-            onUpdateEngineTuning = onUpdateEngineTuning,
-            onUpdateDnsConfig = onUpdateDnsConfig,
-            onDisableUdpgw = onDisableUdpgw,
-            onLiveConfigChanged = { liveCfg, summaryText ->
-                _state.value = AdaptiveTuningResult(
-                    effectiveConfig = liveCfg,
-                    summaryText = summaryText,
-                    hardware = readHardwareProfile(),
-                    signal = readSignalSnapshot()
-                )
-            },
-            onRestartTunnelSession = onRestartTunnelSession,
-            onSessionSummaryFinalized = { summary ->
-                _lastBotSessionSummary.value = summary
-            }
-        )
-        activeBotSession = session
-        session.start(startLoop = true)
-        return session
-    }
-
-    fun stopReactiveBotSession() {
-        val session = activeBotSession ?: return
-        activeBotSession = null
-        val summary = session.stopAndFinalize()
-        _lastBotSessionSummary.value = summary
-        refreshNow()
-    }
-
-    fun hasActiveBotSession(): Boolean = activeBotSession != null
-
-    fun currentEffectiveTuning(settings: AppSettings): EngineTuningConfig {
-        lastSettings = settings
-        lastPreset = settings.networkPreset
-        if (!settings.adaptiveAutoTuningEnabled) {
-            return settings.toEngineTuningConfig()
-        }
-        val active = activeBotSession
-        if (active != null) {
-            return active.currentEffectiveConfig()
-        }
-        return computeForSettings(settings).effectiveConfig
-    }
-
-    fun buildSanitizedBotDiagnostic(
-        activeProfile: TunnelProfile? = null,
-        activeSecrets: ProfileSecrets? = null
-    ): String {
-        val raw = activeBotSession?.buildSessionSummary(includeHeader = true)
-            ?: _lastBotSessionSummary.value
-            ?: buildIdleBotSnapshot()
-        return BotDiagnosticSanitizer.sanitizeSummary(
-            rawSummary = raw,
-            activeProfile = activeProfile,
-            activeSecrets = activeSecrets
-        )
-    }
-
-    private fun buildIdleBotSnapshot(): String {
-        val cur = _state.value
-        return buildString {
-            appendLine("[BOT IA • ESTADO ACTUAL]")
-            appendLine("Modo: ${lastSettings.botSupervisorMode.label} · Bot activo: ${lastSettings.adaptiveAutoTuningEnabled}")
-            appendLine("Motor: Win=${cur.effectiveConfig.sshWindowKb}KB · Buf=${cur.effectiveConfig.transferBufferKb}KB · Canales=${cur.effectiveConfig.maxConcurrentSshChannels} · Cola=${cur.effectiveConfig.tunQueueCapacity} paq.")
-            appendLine("Hardware: ${cur.hardware.ramLabel} (${cur.hardware.cpuCores} núcleos) · Red: ${cur.signal.transportLabel} (${cur.signal.tier.label})")
-            append("Salidas desconocidas detectadas: Ninguna (sin sesión activa)")
-        }
-    }
-
     fun computeForSettings(settings: AppSettings): AdaptiveTuningResult {
         lastSettings = settings
         lastPreset = settings.networkPreset
-        val active = activeBotSession
-        if (active != null && settings.adaptiveAutoTuningEnabled) {
-            val result = AdaptiveTuningResult(
-                effectiveConfig = active.currentEffectiveConfig(),
-                summaryText = active.currentSummaryText(),
-                hardware = readHardwareProfile(),
-                signal = readSignalSnapshot()
-            )
-            _state.value = result
-            return result
-        }
         val result = computeAdaptiveTuning(
             preset = settings.networkPreset,
             baseSettings = settings,
@@ -262,16 +142,6 @@ class AdaptiveNetworkTuner(private val context: Context) {
         if (settings != null) {
             lastSettings = settings
             lastPreset = settings.networkPreset
-        }
-        val active = activeBotSession
-        if (active != null && lastSettings.adaptiveAutoTuningEnabled) {
-            _state.value = AdaptiveTuningResult(
-                effectiveConfig = active.currentEffectiveConfig(),
-                summaryText = active.currentSummaryText(),
-                hardware = readHardwareProfile(),
-                signal = readSignalSnapshot()
-            )
-            return
         }
         _state.value = computeAdaptiveTuning(
             preset = lastPreset,
