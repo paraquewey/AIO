@@ -1,9 +1,11 @@
 package com.example.vpn.tun
 
 import android.os.ParcelFileDescriptor
+import com.example.core.connection.TrafficStallWatchdog
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.TunEngineMode
 import com.example.engines.adapter.TunnelEngine
+import com.example.engines.ssh.UdpgwState
 
 sealed interface TunBackendStartResult {
     data object Started : TunBackendStartResult
@@ -24,4 +26,6 @@ interface TunPacketBackend {
 
     fun onTransportReconnecting(newEpoch: Long) {}
     fun onTransportRestored(newEpoch: Long, newEngine: TunnelEngine) {}
+    fun attachWatchdog(watchdog: TrafficStallWatchdog?) {}
+    fun currentUdpgwState(): UdpgwState = UdpgwState.UNKNOWN
 }

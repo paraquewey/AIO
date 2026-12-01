@@ -56,11 +56,12 @@ class AioTunnelApplication : Application() {
         engineFactory = EngineFactory(sshHostKeyStore)
         connectionManager = ConnectionManager(this, settingsRepository)
         adaptiveNetworkTuner = AdaptiveNetworkTuner(this).also { it.startObserving() }
-        val catalogDnsManager = DnsManager()
+        val catalogDnsManager = DnsManager(transportHolder = connectionManager.transportHolder)
         val socksPortProvider: () -> Int? = { connectionManager.currentLocalSocksPort() }
         val tunnelDnsResolver: (String) -> List<java.net.InetAddress>? = { hostname ->
-            val engine = connectionManager.activeEngine
-            val dnsCfg = connectionManager.activeDnsConfig
+            val gen = connectionManager.transportHolder.activeGeneration()
+            val engine = if (gen.state == com.example.engines.adapter.TransportHealthState.ACTIVE) gen.engine else null
+            val dnsCfg = gen.dnsConfig ?: connectionManager.activeDnsConfig
             if (engine != null && dnsCfg != null) {
                 kotlinx.coroutines.runBlocking {
                     catalogDnsManager.resolveHostnameAddressesThroughTunnel(hostname, dnsCfg, engine)

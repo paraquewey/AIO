@@ -16,11 +16,18 @@ import androidx.core.app.NotificationCompat
 import com.example.AioTunnelApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.core.connection.ConnectionManager
+import com.example.core.connection.ReconnectOutcome
+import com.example.core.connection.ReconnectReason
+import com.example.core.connection.TrafficStallWatchdog
 import com.example.core.logger.AppLogger
 import com.example.core.network.VpnRouteHelper
 import com.example.core.network.VpnSplitTunnelHelper
+import com.example.core.stats.StatisticsManager
 import com.example.domain.models.AppSettings
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.EngineTuningConfig
+import com.example.domain.models.ProfileSecrets
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.TunEngineMode
 import com.example.domain.models.TunReconnectPolicy
@@ -29,21 +36,15 @@ import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.TransportDropCause
 import com.example.engines.adapter.TunnelEngine
-import com.example.engines.adapter.TunnelTransportHolder
 import com.example.engines.proxy.WifiShareProxyServer
 import com.example.engines.ssh.SshTunnelEngine
+import com.example.engines.ssh.UdpgwState
 import com.example.vpn.monitor.NetworkMonitor
 import com.example.vpn.tun.DnsManager
 import com.example.vpn.tun.HevTunBackend
 import com.example.vpn.tun.KotlinTunBackend
 import com.example.vpn.tun.TunBackendStartResult
 import com.example.vpn.tun.TunPacketBackend
-import java.net.InetAddress
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.random.Random
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,15 +61,21 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class AioVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val vpnLifecycleMutex = Mutex()
     private val wifiProxyMutex = Mutex()
+
     private var tunInterface: ParcelFileDescriptor? = null
     private var tunBackend: TunPacketBackend? = null
+    @Volatile
     private var activeEngine: TunnelEngine? = null
+    private var activeDnsManager: DnsManager? = null
+    private var activeDnsConfig: DnsManager.ResolvedDnsConfig? = null
     private var networkMonitor: NetworkMonitor? = null
     private var wifiShareProxy: WifiShareProxyServer? = null
     private var wifiShareObserverJob: Job? = null
@@ -76,21 +83,59 @@ class AioVpnService : VpnService() {
     private var engineStatusWatcherJob: Job? = null
     private var notificationUpdaterJob: Job? = null
     private var activeProfileId: String? = null
-    private var reconnectAttempt = 0
+    @Volatile
     private var disconnectingFlag = false
+    @Volatile
+    private var currentEffectivePolicy: TunReconnectPolicy = TunReconnectPolicy.RELEASE_VPN
+    private var trafficStallWatchdog: TrafficStallWatchdog? = null
     private val wakeLockMutex = Any()
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        val app = application as AioTunnelApplication
+        val connMgr = app.connectionManager
+        val watchdog = TrafficStallWatchdog(
+            scope = serviceScope,
+            sshControlActivityProvider = { (activeEngine as? SshTunnelEngine)?.lastSshControlActivityMs ?: 0L },
+            activeFlowsCountProvider = { app.statisticsManager.stats.value.activeTcpConnections },
+            udpgwStateProvider = {
+                tunBackend?.currentUdpgwState() ?: UdpgwState.UNKNOWN
+            },
+            transportStateProvider = { connMgr.transportHolder.currentState },
+            tunPolicyProvider = { currentEffectivePolicy },
+            networkTypeProvider = { if (networkMonitor?.hasActiveNetworks == true) "ACTIVE" else "NONE" },
+            hasPendingBackoffProvider = { connMgr.reconnectCoordinator.currentConsecutiveFailures > 0 },
+            probeRunner = { expectedEpoch, timeoutMs ->
+                TrafficStallWatchdog.probeThroughTransportHolder(
+                    transportHolder = connMgr.transportHolder,
+                    expectedEpoch = expectedEpoch,
+                    dnsConfig = activeDnsConfig ?: connMgr.activeDnsConfig,
+                    timeoutMs = timeoutMs
+                )
+            },
+            onStableDataPlaneProgress = { epoch, continuousMs ->
+                connMgr.reconnectCoordinator.reportStableDataPlaneProgress(epoch, continuousMs)
+            },
+            onTrafficStallConfirmed = { expectedEpoch, stallDurationMs, detail ->
+                connMgr.reconnectCoordinator.onTrafficStallConfirmed(expectedEpoch, stallDurationMs, detail)
+            }
+        )
+        trafficStallWatchdog = watchdog
+        connMgr.onStopWatchdogRequested = { watchdog.stop() }
+        connMgr.reconnectCoordinator.registerExecutor { profileId, profileName, attempt, newEpoch, reason ->
+            executeReconnect(profileId, profileName, attempt, newEpoch, reason)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as AioTunnelApplication
+        val connMgr = app.connectionManager
         when (intent?.action) {
             ACTION_DISCONNECT -> {
                 serviceScope.launch {
-                    (application as AioTunnelApplication).connectionManager.markUserStopped()
+                    connMgr.markUserStopped()
                     disconnectInternal(userRequested = true)
                     stopForegroundAndSelf()
                 }
@@ -98,17 +143,21 @@ class AioVpnService : VpnService() {
             }
             ACTION_CONNECT, null -> {
                 val requestedProfileId = intent?.getStringExtra(EXTRA_PROFILE_ID)
+                val expectedEpoch = if (intent?.hasExtra(EXTRA_EXPECTED_EPOCH) == true) {
+                    intent.getLongExtra(EXTRA_EXPECTED_EPOCH, -1L).takeIf { it > 0L }
+                } else {
+                    null
+                }
                 promoteToForeground("Preparando túnel VPN...")
                 serviceScope.launch {
-                    val app = application as AioTunnelApplication
                     val profileId = requestedProfileId
                         ?: app.settingsRepository.settings.first().selectedProfileId
                     if (profileId == null) {
-                        app.connectionManager.reportError("No hay ningún perfil seleccionado para Always-on o conexión rápida.")
+                        connMgr.reportError("No hay ningún perfil seleccionado para Always-on o conexión rápida.")
                         stopForegroundAndSelf()
                         return@launch
                     }
-                    connectProfile(profileId)
+                    connectProfile(profileId, expectedEpoch)
                 }
                 return START_STICKY
             }
@@ -116,44 +165,285 @@ class AioVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private suspend fun connectProfile(profileId: String) = vpnLifecycleMutex.withLock {
+    private suspend fun connectProfile(
+        profileId: String,
+        expectedEpoch: Long?
+    ) {
         val app = application as AioTunnelApplication
         val connMgr = app.connectionManager
+        val coordinator = connMgr.reconnectCoordinator
+
+        val shouldStopService = coordinator.lifecycleMutex.withLock {
+            if (connMgr.userRequestedStop) {
+                return@withLock true
+            }
+            if (expectedEpoch != null && !coordinator.isEpochCurrent(expectedEpoch)) {
+                AppLogger.info(
+                    TAG,
+                    "connectProfile ignorado por época obsoleta (expected=$expectedEpoch, current=${coordinator.currentEpoch})"
+                )
+                return@withLock false
+            }
+
+            val profile = app.profileRepository.getProfile(profileId)
+            if (profile == null) {
+                connMgr.reportError("El perfil seleccionado ya no existe.")
+                return@withLock true
+            }
+            val epoch = expectedEpoch ?: coordinator.onExplicitConnect(profile.id, profile.name)
+            val secrets = app.profileRepository.getSecrets(profile.id)
+            val appSettings = app.settingsRepository.settings.first()
+
+            val outcome = connectProfileLocked(
+                profile = profile,
+                secrets = secrets,
+                appSettings = appSettings,
+                epoch = epoch,
+                isReconnect = false
+            )
+            if (outcome is ReconnectOutcome.Failed) {
+                connMgr.handleUnexpectedDisconnectOrFailure(
+                    profileId = profile.id,
+                    profileName = profile.name,
+                    reason = outcome.reason,
+                    expectedEpoch = epoch,
+                    initialFailure = true,
+                    reconnectReason = ReconnectReason.CONNECTION_FAILED
+                )
+                !coordinator.isReconnecting && !coordinator.isAwaitingNetworkResume
+            } else {
+                outcome is ReconnectOutcome.Aborted
+            }
+        }
+        if (shouldStopService) {
+            stopForegroundAndSelf()
+        }
+    }
+
+    private suspend fun executeReconnect(
+        profileId: String,
+        profileName: String,
+        attempt: Int,
+        newEpoch: Long,
+        reason: ReconnectReason
+    ): ReconnectOutcome {
+        val app = application as AioTunnelApplication
+        val connMgr = app.connectionManager
+        val coordinator = connMgr.reconnectCoordinator
         val statsMgr = app.statisticsManager
-        if (connMgr.userRequestedStop) {
-            stopForegroundAndSelf()
-            return@withLock
+
+        return coordinator.lifecycleMutex.withLock {
+            if (connMgr.userRequestedStop || !coordinator.isEpochCurrent(newEpoch)) {
+                return@withLock ReconnectOutcome.Aborted
+            }
+            if (!connMgr.hasValidConnectivityProvider()) {
+                return@withLock ReconnectOutcome.PausedNoNetwork
+            }
+
+            val profile = app.profileRepository.getProfile(profileId)
+                ?: return@withLock ReconnectOutcome.Aborted
+            val secrets = app.profileRepository.getSecrets(profile.id)
+            val appSettings = app.settingsRepository.settings.first()
+            val effectivePolicy = appSettings.effectiveTunReconnectPolicy()
+
+            AppLogger.info(
+                TAG,
+                "Ejecutando reconexión #$attempt (epoch=$newEpoch, reason=$reason, policy=$effectivePolicy, mode=${appSettings.tunEngineMode})"
+            )
+
+            val canHotSwap = effectivePolicy == TunReconnectPolicy.KEEP_VPN &&
+                tunBackend is KotlinTunBackend &&
+                tunInterface != null &&
+                activeDnsManager != null
+
+            if (canHotSwap) {
+                val hotSwapResult = performKeepVpnHotSwapLocked(
+                    profile = profile,
+                    secrets = secrets,
+                    appSettings = appSettings,
+                    newEpoch = newEpoch,
+                    connMgr = connMgr,
+                    statsMgr = statsMgr
+                )
+                if (hotSwapResult != null) {
+                    return@withLock hotSwapResult
+                }
+                AppLogger.warn(TAG, "Hot-swap KEEP_VPN degradado a reconstrucción completa TUN (epoch=$newEpoch)")
+            }
+
+            connectProfileLocked(
+                profile = profile,
+                secrets = secrets,
+                appSettings = appSettings,
+                epoch = newEpoch,
+                isReconnect = true
+            )
+        }
+    }
+
+    private suspend fun performKeepVpnHotSwapLocked(
+        profile: TunnelProfile,
+        secrets: ProfileSecrets,
+        appSettings: AppSettings,
+        newEpoch: Long,
+        connMgr: ConnectionManager,
+        statsMgr: StatisticsManager
+    ): ReconnectOutcome? {
+        val app = application as AioTunnelApplication
+        val coordinator = connMgr.reconnectCoordinator
+        val backend = tunBackend as? KotlinTunBackend ?: return null
+        val existingTun = tunInterface ?: return null
+        if (!existingTun.fileDescriptor.valid()) {
+            return null
         }
 
-        val profile = app.profileRepository.getProfile(profileId)
-        if (profile == null) {
-            connMgr.reportError("El perfil seleccionado ya no existe.")
-            stopForegroundAndSelf()
-            return@withLock
+        disconnectingFlag = false
+        currentEffectivePolicy = appSettings.effectiveTunReconnectPolicy()
+        engineStatusWatcherJob?.cancel()
+        engineStatusWatcherJob = null
+
+        trafficStallWatchdog?.pauseForReconnect(newEpoch)
+        backend.onTransportReconnecting(newEpoch)
+        connMgr.transportHolder.markReconnecting(newEpoch, 300L) { oldEngine ->
+            releaseEngineSafe(oldEngine)
         }
-        val secrets = app.profileRepository.getSecrets(profile.id)
-        val appSettings = app.settingsRepository.settings.first()
+        activeEngine = null
+
+        if (connMgr.userRequestedStop || !coordinator.isEpochCurrent(newEpoch)) {
+            return ReconnectOutcome.Aborted
+        }
+        if (!connMgr.hasValidConnectivityProvider()) {
+            return ReconnectOutcome.PausedNoNetwork
+        }
+
         val timeoutMs = appSettings.connectionTimeoutSeconds.coerceIn(1, 999) * 1_000
+        val adaptiveResult = if (appSettings.adaptiveAutoTuningEnabled) {
+            app.adaptiveNetworkTuner.computeForSettings(appSettings)
+        } else {
+            null
+        }
+        val tuningConfig = adaptiveResult?.effectiveConfig ?: appSettings.toEngineTuningConfig()
+        val newEngine = buildAndInitializeEngine(
+            app = app,
+            connMgr = connMgr,
+            statsMgr = statsMgr,
+            profile = profile,
+            epoch = newEpoch,
+            timeoutMs = timeoutMs,
+            tuningConfig = tuningConfig
+        )
 
-        disconnectLocked(userRequested = false)
+        updateNotification("Reconectando ${profile.name} (KEEP_VPN)...")
+        val startResult = newEngine.start(profile, secrets)
+        if (startResult.isFailure) {
+            val errMsg = startResult.exceptionOrNull()?.message ?: "Fallo al reconectar el transporte."
+            releaseEngineSafe(newEngine)
+            return if (!connMgr.hasValidConnectivityProvider()) {
+                ReconnectOutcome.PausedNoNetwork
+            } else {
+                ReconnectOutcome.Failed(errMsg)
+            }
+        }
+
+        val tunStillValid = tunInterface != null &&
+            tunInterface?.fileDescriptor?.valid() == true &&
+            tunBackend is KotlinTunBackend
+        if (connMgr.userRequestedStop || !coordinator.isEpochCurrent(newEpoch)) {
+            releaseEngineSafe(newEngine)
+            return ReconnectOutcome.Aborted
+        }
+        if (!tunStillValid) {
+            releaseEngineSafe(newEngine)
+            return null
+        }
+
+        val dnsConfig = DnsManager.resolveActiveDnsConfig(profile, appSettings)
+        val dnsManager = activeDnsManager ?: return null.also { releaseEngineSafe(newEngine) }
+        activeDnsConfig = dnsConfig
+        activeEngine = newEngine
+        connMgr.transportHolder.activate(newEngine, newEpoch, dnsConfig)
+        connMgr.setActiveTunnel(newEngine, dnsConfig, newEpoch)
+        connMgr.setLocalSocksPort(newEngine.getLocalSocksPort())
+
+        backend.updateTuning(tuningConfig)
+        newEngine.updateTuning(tuningConfig)
+        dnsManager.updateTuning(tuningConfig)
+        backend.attachWatchdog(trafficStallWatchdog)
+        backend.onTransportRestored(newEpoch, newEngine)
+        trafficStallWatchdog?.startSession(newEpoch)
+
+        startEngineDropWatcher(newEngine, newEpoch, profile.id, profile.name, connMgr)
+
+        val originalBanner = if (profile.serverMessageMode == ServerMessageMode.ORIGINAL) {
+            newEngine.getServerBanner()
+        } else {
+            null
+        }
+        connMgr.setStateIfEpochMatches(
+            newEpoch,
+            ConnectionState.Connected(
+                profileId = profile.id,
+                profileName = profile.name,
+                protocol = profile.protocol,
+                serverEndpoint = "${profile.host}:${profile.port}",
+                exitIp = null,
+                latencyMs = profile.lastLatencyMs,
+                serverMessageMode = profile.serverMessageMode,
+                customServerMessageHtml = profile.customServerMessageHtml,
+                originalServerBanner = originalBanner
+            )
+        )
+        updateNotification("Conectado · ${profile.name} (${profile.protocol.badgeCode})")
+        startNotificationTicker(profile.name)
+        launchExitIpProbe(profile, newEngine, dnsManager, newEpoch)
+        AppLogger.info(TAG, "Hot-swap KEEP_VPN completado con éxito en epoch=$newEpoch")
+        return ReconnectOutcome.Restored
+    }
+
+    private suspend fun connectProfileLocked(
+        profile: TunnelProfile,
+        secrets: ProfileSecrets,
+        appSettings: AppSettings,
+        epoch: Long,
+        isReconnect: Boolean
+    ): ReconnectOutcome {
+        val app = application as AioTunnelApplication
+        val connMgr = app.connectionManager
+        val coordinator = connMgr.reconnectCoordinator
+        val statsMgr = app.statisticsManager
+
+        if (connMgr.userRequestedStop || !coordinator.isEpochCurrent(epoch)) {
+            return ReconnectOutcome.Aborted
+        }
+
+        val timeoutMs = appSettings.connectionTimeoutSeconds.coerceIn(1, 999) * 1_000
+        disconnectLocked(
+            userRequested = false,
+            stopNetworkMonitor = !isReconnect,
+            epoch = epoch
+        )
         activeProfileId = profile.id
         disconnectingFlag = false
 
-        connMgr.setState(ConnectionState.Preparing(profile.name))
+        connMgr.setStateIfEpochMatches(epoch, ConnectionState.Preparing(profile.name))
         updateNotification("Preparando ${profile.name} (${profile.protocol.badgeCode})...")
 
-        val engine = app.engineFactory.createForProtocol(profile.protocol)
-        if (engine is SshTunnelEngine) {
-            engine.setChannelTelemetryListener { activeChannels, pendingQueue, acquireWaitMs, channelTimeout, sshError ->
-                app.adaptiveNetworkTuner.recordDataMetrics(
-                    activeChannels = activeChannels,
-                    pendingChannelQueue = pendingQueue,
-                    channelAcquireWaitMs = acquireWaitMs,
-                    channelTimeout = channelTimeout,
-                    sshError = sshError
-                )
-            }
+        val adaptiveResult = if (appSettings.adaptiveAutoTuningEnabled) {
+            app.adaptiveNetworkTuner.computeForSettings(appSettings)
+        } else {
+            null
         }
+        val tuningConfig = adaptiveResult?.effectiveConfig ?: appSettings.toEngineTuningConfig()
+
+        val engine = buildAndInitializeEngine(
+            app = app,
+            connMgr = connMgr,
+            statsMgr = statsMgr,
+            profile = profile,
+            epoch = epoch,
+            timeoutMs = timeoutMs,
+            tuningConfig = tuningConfig
+        )
         val dnsManager = DnsManager(
             protectSocket = { sock -> protect(sock) },
             protectDatagramSocket = { ds -> protect(ds) },
@@ -164,49 +454,40 @@ class AioVpnService : VpnService() {
                     isTimeout = isTimeout,
                     fallbackActive = fallbackActive
                 )
-            }
+            },
+            transportHolder = connMgr.transportHolder
         )
         val dnsConfig = DnsManager.resolveActiveDnsConfig(profile, appSettings)
-
-        val adaptiveResult = if (appSettings.adaptiveAutoTuningEnabled) {
-            app.adaptiveNetworkTuner.computeForSettings(appSettings)
-        } else {
-            null
-        }
-        val tuningConfig = adaptiveResult?.effectiveConfig ?: appSettings.toEngineTuningConfig()
-        val engineContext = EngineContext(
-            protectSocket = { sock -> protect(sock) },
-            protectDatagramSocket = { ds -> protect(ds) },
-            statisticsManager = statsMgr,
-            onSshHostKeyChallenge = { challenge ->
-                connMgr.requestSshHostKeyConfirmation(challenge)
-            },
-            connectionTimeoutMs = timeoutMs,
-            tuningConfig = tuningConfig
-        )
-        engine.initialize(engineContext)
         AppLogger.info(
             TAG,
             adaptiveResult?.summaryText ?: "Ajuste manual · Ventana ${tuningConfig.sshWindowKb} KB, Búfer ${tuningConfig.transferBufferKb} KB"
         )
 
-        connMgr.setState(ConnectionState.Connecting(profile.name, "Autenticando ${profile.host}:${profile.port}"))
+        connMgr.setStateIfEpochMatches(
+            epoch,
+            ConnectionState.Connecting(profile.name, "Autenticando ${profile.host}:${profile.port}")
+        )
         updateNotification("Conectando a ${profile.host}:${profile.port}...")
 
         val startResult = engine.start(profile, secrets)
+        if (connMgr.userRequestedStop || !coordinator.isEpochCurrent(epoch)) {
+            releaseEngineSafe(engine)
+            dnsManager.close()
+            return ReconnectOutcome.Aborted
+        }
         if (startResult.isFailure) {
             val errMsg = startResult.exceptionOrNull()?.message ?: "No se pudo iniciar el motor de túnel."
             AppLogger.error(TAG, "Conexión fallida para ${profile.name}: $errMsg")
-            (engine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
-            engine.release()
+            releaseEngineSafe(engine)
             dnsManager.close()
-            connMgr.clearActiveTunnel()
-            connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
-            stopForegroundAndSelf()
-            return@withLock
+            connMgr.clearActiveTunnel(epoch)
+            return if (!connMgr.hasValidConnectivityProvider()) {
+                ReconnectOutcome.PausedNoNetwork
+            } else {
+                ReconnectOutcome.Failed(errMsg)
+            }
         }
 
-        // Establish Android TUN interface AFTER engine authentication succeeds
         val effectiveBypassLan = !appSettings.strictKillSwitch && appSettings.bypassLan && profile.bypassLan
         val useHevCandidate = appSettings.tunEngineMode == TunEngineMode.HEV_NATIVE &&
             engine.supportsLocalSocks5Upstream &&
@@ -217,25 +498,23 @@ class AioVpnService : VpnService() {
                 "Motor Hev omitido para ${engine.engineName} (sin soporte SOCKS5 local); usando KotlinTunBackend."
             )
         }
-        // Strict IPv6 policy: keep IPv6 disabled when Hev is selected until full IPv6 upstream + DNSv6 + routes are verified.
         val effectiveEnableIpv6 = profile.enableIpv6 && !useHevCandidate
         val tunFd = establishTunInterface(profile, dnsConfig, effectiveBypassLan, effectiveEnableIpv6)
         if (tunFd == null) {
-            (engine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
-            engine.stop()
-            engine.release()
+            releaseEngineSafe(engine)
             dnsManager.close()
-            connMgr.clearActiveTunnel()
-            val errMsg = "Android rechazó la creación de la interfaz TUN (verifica permisos VPN)."
-            connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
-            stopForegroundAndSelf()
-            return@withLock
+            connMgr.clearActiveTunnel(epoch)
+            return ReconnectOutcome.Failed(
+                "Android rechazó la creación de la interfaz TUN (verifica permisos VPN)."
+            )
         }
 
         tunInterface = tunFd
         activeEngine = engine
-        reconnectAttempt = 0
+        activeDnsManager = dnsManager
+        activeDnsConfig = dnsConfig
         statsMgr.startSession()
+        connMgr.transportHolder.activate(engine, epoch, dnsConfig)
 
         val kotlinBackendFactory = {
             KotlinTunBackend(
@@ -250,7 +529,9 @@ class AioVpnService : VpnService() {
                 },
                 onThroughputSample = { bytesPerSec ->
                     app.adaptiveNetworkTuner.recordDataMetrics(throughputBytesPerSec = bytesPerSec)
-                }
+                },
+                transportHolder = connMgr.transportHolder,
+                watchdog = trafficStallWatchdog
             )
         }
 
@@ -272,17 +553,13 @@ class AioVpnService : VpnService() {
                 }
             )
             when (val res = hevBackend.start(tunFd)) {
-                is TunBackendStartResult.Started -> {
-                    selectedBackend = hevBackend
-                }
+                is TunBackendStartResult.Started -> selectedBackend = hevBackend
                 is TunBackendStartResult.Failed -> {
                     if (!res.originalTunFdIntact) {
                         val errMsg = "Error crítico al iniciar HevTunBackend (${res.reason}); abortando para proteger el TUN."
                         AppLogger.error(TAG, errMsg, res.cause)
-                        disconnectLocked(userRequested = false)
-                        connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
-                        stopForegroundAndSelf()
-                        return@withLock
+                        disconnectLocked(userRequested = false, stopNetworkMonitor = !isReconnect, epoch = epoch)
+                        return ReconnectOutcome.Failed(errMsg)
                     }
                     AppLogger.warn(TAG, "HevTunBackend no disponible (${res.reason}); activando respaldo KotlinTunBackend.")
                 }
@@ -292,36 +569,40 @@ class AioVpnService : VpnService() {
         if (selectedBackend == null) {
             val kotlinBackend = kotlinBackendFactory()
             when (val res = kotlinBackend.start(tunFd)) {
-                is TunBackendStartResult.Started -> {
-                    selectedBackend = kotlinBackend
-                }
+                is TunBackendStartResult.Started -> selectedBackend = kotlinBackend
                 is TunBackendStartResult.Failed -> {
                     val errMsg = res.reason
                     AppLogger.error(TAG, "No se pudo iniciar KotlinTunBackend: $errMsg", res.cause)
-                    disconnectLocked(userRequested = false)
-                    connMgr.handleUnexpectedDisconnectOrFailure(profile.id, profile.name, errMsg)
-                    stopForegroundAndSelf()
-                    return@withLock
+                    disconnectLocked(userRequested = false, stopNetworkMonitor = !isReconnect, epoch = epoch)
+                    return ReconnectOutcome.Failed(errMsg)
                 }
             }
         }
 
         tunBackend = selectedBackend
-        AppLogger.info(TAG, "Plano de datos TUN activo: ${selectedBackend.backendName}")
-        connMgr.setActiveTunnel(engine, dnsConfig)
+        currentEffectivePolicy = appSettings.effectiveTunReconnectPolicy()
+        AppLogger.info(TAG, "Plano de datos TUN activo: ${selectedBackend.backendName} (epoch=$epoch)")
+        connMgr.setActiveTunnel(engine, dnsConfig, epoch)
         connMgr.setLocalSocksPort(engine.getLocalSocksPort())
-        connMgr.resetRetryCounter()
 
-        startNetworkMonitor(profile.id)
-        startWifiProxyObserver(engine, dnsManager, statsMgr, connMgr, profile.bypassLan)
-        startEngineDropWatcher(engine, profile.id, profile.name, connMgr)
+        if (networkMonitor == null) {
+            startNetworkMonitor(profile.id, profile.name)
+        }
+        startWifiProxyObserver(dnsManager, statsMgr, connMgr, profile.bypassLan)
+        startEngineDropWatcher(engine, epoch, profile.id, profile.name, connMgr)
+        if (selectedBackend is KotlinTunBackend) {
+            trafficStallWatchdog?.startSession(epoch)
+        } else {
+            trafficStallWatchdog?.stop()
+        }
 
         val originalBanner = if (profile.serverMessageMode == ServerMessageMode.ORIGINAL) {
             engine.getServerBanner()
         } else {
             null
         }
-        connMgr.setState(
+        connMgr.setStateIfEpochMatches(
+            epoch,
             ConnectionState.Connected(
                 profileId = profile.id,
                 profileName = profile.name,
@@ -337,54 +618,124 @@ class AioVpnService : VpnService() {
         connMgr.setLocalSocksPort(engine.getLocalSocksPort())
         AppLogger.info(
             TAG,
-            "Túnel activo (DNS1=${dnsConfig.primaryDns}, DNS2=${dnsConfig.secondaryDns}, modo=${dnsConfig.dnsMode.name}, timeout=${appSettings.connectionTimeoutSeconds}s)"
+            "Túnel activo (DNS1=${dnsConfig.primaryDns}, DNS2=${dnsConfig.secondaryDns}, modo=${dnsConfig.dnsMode.name}, timeout=${appSettings.connectionTimeoutSeconds}s, epoch=$epoch)"
         )
         if (appSettings.wakeLockEnabled) {
             acquireVpnWakeLock()
         }
         updateNotification("Conectado · ${profile.name} (${profile.protocol.badgeCode})")
         startNotificationTicker(profile.name)
+        launchExitIpProbe(profile, engine, dnsManager, epoch)
+        return ReconnectOutcome.Restored
+    }
 
-        // Probe real exit IP + geolocation + latency asynchronously without blocking tunnel
+    private suspend fun buildAndInitializeEngine(
+        app: AioTunnelApplication,
+        connMgr: ConnectionManager,
+        statsMgr: StatisticsManager,
+        profile: TunnelProfile,
+        epoch: Long,
+        timeoutMs: Int,
+        tuningConfig: EngineTuningConfig
+    ): TunnelEngine {
+        val engine = app.engineFactory.createForProtocol(profile.protocol)
+        if (engine is SshTunnelEngine) {
+            engine.currentSessionEpoch = epoch
+            engine.onTransportDead = { cause, deadEpoch ->
+                AppLogger.warn(TAG, "Detección reactiva de caída SSH ($cause, epoch=$deadEpoch)")
+                connMgr.reconnectCoordinator.requestReconnect(
+                    reason = if (cause == TransportDropCause.NETWORK_LOST) {
+                        ReconnectReason.NETWORK_LOST
+                    } else {
+                        ReconnectReason.TRANSPORT_DEAD
+                    },
+                    expectedEpoch = deadEpoch,
+                    profileId = profile.id,
+                    profileName = profile.name,
+                    initialFailure = false
+                )
+            }
+            engine.setChannelTelemetryListener { activeChannels, pendingQueue, acquireWaitMs, channelTimeout, sshError ->
+                app.adaptiveNetworkTuner.recordDataMetrics(
+                    activeChannels = activeChannels,
+                    pendingChannelQueue = pendingQueue,
+                    channelAcquireWaitMs = acquireWaitMs,
+                    channelTimeout = channelTimeout,
+                    sshError = sshError
+                )
+            }
+        }
+        val engineContext = EngineContext(
+            protectSocket = { sock -> protect(sock) },
+            protectDatagramSocket = { ds -> protect(ds) },
+            statisticsManager = statsMgr,
+            onSshHostKeyChallenge = { challenge ->
+                connMgr.requestSshHostKeyConfirmation(challenge)
+            },
+            connectionTimeoutMs = timeoutMs,
+            tuningConfig = tuningConfig
+        )
+        engine.initialize(engineContext)
+        return engine
+    }
+
+    private fun launchExitIpProbe(
+        profile: TunnelProfile,
+        engine: TunnelEngine,
+        dnsManager: DnsManager,
+        probeEpoch: Long
+    ) {
+        val app = application as AioTunnelApplication
+        val connMgr = app.connectionManager
+        val coordinator = connMgr.reconnectCoordinator
         serviceScope.launch(Dispatchers.IO) {
             val t0 = System.currentTimeMillis()
             val exitInfo = dnsManager.fetchExitIpInfoThroughTunnel(engine)
             val measuredLatency = if (exitInfo != null) System.currentTimeMillis() - t0 else profile.lastLatencyMs
-            val current = connMgr.connectionState.value
-            if (current is ConnectionState.Connected && current.profileId == profile.id) {
-                connMgr.setState(
-                    current.copy(
-                        exitIp = exitInfo?.ip,
-                        exitCountry = exitInfo?.country,
-                        exitCountryCode = exitInfo?.countryCode,
-                        exitCity = exitInfo?.city,
-                        latencyMs = measuredLatency
-                    )
+            if (!coordinator.isEpochCurrent(probeEpoch)) {
+                AppLogger.debug(
+                    TAG,
+                    "Sonda Exit-IP/latencia descartada por época obsoleta (probeEpoch=$probeEpoch, current=${coordinator.currentEpoch})"
                 )
-                if (measuredLatency != null) {
-                    app.profileRepository.updateLatency(profile.id, measuredLatency)
-                    app.adaptiveNetworkTuner.recordDataMetrics(rttMs = measuredLatency)
+                return@launch
+            }
+            var updatedLatency = false
+            coordinator.runIfEpochMatches(probeEpoch) {
+                val current = connMgr.connectionState.value
+                if (current is ConnectionState.Connected && current.profileId == profile.id) {
+                    connMgr.setState(
+                        current.copy(
+                            exitIp = exitInfo?.ip,
+                            exitCountry = exitInfo?.country,
+                            exitCountryCode = exitInfo?.countryCode,
+                            exitCity = exitInfo?.city,
+                            latencyMs = measuredLatency
+                        )
+                    )
+                    updatedLatency = measuredLatency != null
                 }
+            }
+            if (updatedLatency && measuredLatency != null && coordinator.isEpochCurrent(probeEpoch)) {
+                app.profileRepository.updateLatency(profile.id, measuredLatency)
+                app.adaptiveNetworkTuner.recordDataMetrics(rttMs = measuredLatency)
             }
         }
     }
 
     private fun startWifiProxyObserver(
-        engine: TunnelEngine,
         dnsManager: DnsManager,
-        statsMgr: com.example.core.stats.StatisticsManager,
-        connMgr: com.example.core.connection.ConnectionManager,
+        statsMgr: StatisticsManager,
+        connMgr: ConnectionManager,
         profileBypassLan: Boolean
     ) {
         tuningObserverJob?.cancel()
         wifiShareObserverJob?.cancel()
         val app = application as AioTunnelApplication
         val bypassFlag = AtomicBoolean(profileBypassLan)
-        val currentTuningRef = AtomicReference(com.example.domain.models.EngineTuningConfig())
+        val currentTuningRef = AtomicReference(EngineTuningConfig())
 
-        // 1. Live engine/router/DNS tuning observer (decoupled from Wi-Fi Proxy socket lifecycle)
         tuningObserverJob = serviceScope.launch(Dispatchers.IO) {
-            var lastSeenSettings: com.example.domain.models.AppSettings? = null
+            var lastSeenSettings: AppSettings? = null
             combine(
                 app.settingsRepository.settings,
                 app.adaptiveNetworkTuner.state
@@ -404,10 +755,11 @@ class AioVpnService : VpnService() {
                     }
                     currentTuningRef.set(tuning)
                     bypassFlag.set(!settings.strictKillSwitch && settings.bypassLan && profileBypassLan)
-                    if (!disconnectingFlag && activeEngine === engine) {
-                        engine.updateTuning(tuning)
+                    val currentEngine = connMgr.transportHolder.currentEngine ?: activeEngine
+                    if (!disconnectingFlag && currentEngine != null) {
+                        currentEngine.updateTuning(tuning)
                         tunBackend?.updateTuning(tuning)
-                        dnsManager.updateTuning(tuning)
+                        (activeDnsManager ?: dnsManager).updateTuning(tuning)
                         if (settings.wakeLockEnabled) {
                             acquireVpnWakeLock()
                         } else {
@@ -417,7 +769,6 @@ class AioVpnService : VpnService() {
                 }
         }
 
-        // 2. Dedicated Wi-Fi Share Proxy lifecycle observer (only reacts to proxy config changes, never tuner refreshes)
         wifiShareObserverJob = serviceScope.launch(Dispatchers.IO) {
             app.settingsRepository.settings
                 .map { settings ->
@@ -429,7 +780,7 @@ class AioVpnService : VpnService() {
                 .distinctUntilChanged()
                 .collect { (desiredPort, timeoutMs) ->
                     wifiProxyMutex.withLock {
-                        if (disconnectingFlag || activeEngine !== engine) return@withLock
+                        if (disconnectingFlag) return@withLock
                         val existing = wifiShareProxy
                         if (desiredPort == null) {
                             if (existing != null) {
@@ -453,7 +804,7 @@ class AioVpnService : VpnService() {
 
                         val server = WifiShareProxyServer(
                             listenPort = desiredPort,
-                            openTunnel = { host, port -> engine.openTcpTunnel(host, port) },
+                            openTunnel = { host, port -> connMgr.transportHolder.openTcpTunnel(host, port) },
                             statisticsManager = statsMgr,
                             context = applicationContext,
                             protectSocket = { sock -> protect(sock) },
@@ -478,26 +829,29 @@ class AioVpnService : VpnService() {
 
     private fun startEngineDropWatcher(
         engine: TunnelEngine,
+        epoch: Long,
         profileId: String,
         profileName: String,
-        connMgr: com.example.core.connection.ConnectionManager
+        connMgr: ConnectionManager
     ) {
         engineStatusWatcherJob?.cancel()
         engineStatusWatcherJob = serviceScope.launch {
             engine.status.collect { st ->
+                val coordinator = connMgr.reconnectCoordinator
                 if (!disconnectingFlag &&
                     !connMgr.userRequestedStop &&
+                    coordinator.isEpochCurrent(epoch) &&
                     activeEngine === engine &&
                     (st == EngineStatus.ERROR || st == EngineStatus.IDLE)
                 ) {
-                    AppLogger.warn(TAG, "El motor del túnel se detuvo inesperadamente ($st).")
-                    disconnectInternal(userRequested = false)
-                    connMgr.handleUnexpectedDisconnectOrFailure(
+                    AppLogger.warn(TAG, "El motor del túnel se detuvo inesperadamente ($st, epoch=$epoch).")
+                    coordinator.requestReconnect(
+                        reason = ReconnectReason.TRANSPORT_DEAD,
+                        expectedEpoch = epoch,
                         profileId = profileId,
                         profileName = profileName,
-                        reason = "Conexión interrumpida"
+                        initialFailure = false
                     )
-                    stopForegroundAndSelf()
                 }
             }
         }
@@ -607,7 +961,6 @@ class AioVpnService : VpnService() {
                 }
             }
 
-            // Per-app Split Tunneling (mutually exclusive: never mix addAllowedApplication & addDisallowedApplication)
             val splitPlan = VpnSplitTunnelHelper.computePlan(
                 selfPackageName = packageName,
                 mode = profile.splitTunnelMode,
@@ -635,40 +988,54 @@ class AioVpnService : VpnService() {
         }.getOrNull()
     }
 
-    private fun startNetworkMonitor(profileId: String) {
+    private fun startNetworkMonitor(profileId: String, profileName: String) {
         networkMonitor?.stop()
+        val app = application as AioTunnelApplication
+        val connMgr = app.connectionManager
+        val coordinator = connMgr.reconnectCoordinator
         val monitor = NetworkMonitor(applicationContext) {
             serviceScope.launch {
-                val app = application as AioTunnelApplication
                 val settings = app.settingsRepository.settings.first()
                 if (!settings.autoReconnectOnNetworkChange && !settings.keepTryingToConnect) return@launch
-                if (app.connectionManager.userRequestedStop) return@launch
-                if (reconnectAttempt >= 5) {
-                    AppLogger.warn(TAG, "Límite de reconexión por cambio de red alcanzado.")
-                    return@launch
-                }
-                reconnectAttempt++
-                val profileName = app.profileRepository.getProfile(profileId)?.name ?: "Túnel"
-                app.connectionManager.setState(
-                    ConnectionState.Reconnecting(profileName, reconnectAttempt, "Cambio de red")
+                coordinator.requestReconnect(
+                    reason = ReconnectReason.NETWORK_CHANGED,
+                    expectedEpoch = coordinator.currentEpoch,
+                    profileId = profileId,
+                    profileName = profileName
                 )
-                disconnectInternal(userRequested = false)
-                delay(1200L)
-                connectProfile(profileId)
             }
+        }
+        monitor.onAllNetworksLost = {
+            coordinator.onAllNetworksLost()
+        }
+        monitor.onNetworkReadyForReconnect = {
+            coordinator.onNetworkReadyForReconnect()
         }
         monitor.start()
         networkMonitor = monitor
+        connMgr.hasValidConnectivityProvider = { monitor.hasActiveNetworks }
     }
 
-    private suspend fun disconnectInternal(userRequested: Boolean) = vpnLifecycleMutex.withLock {
-        disconnectLocked(userRequested)
+    private suspend fun disconnectInternal(userRequested: Boolean) {
+        val connMgr = (application as AioTunnelApplication).connectionManager
+        connMgr.reconnectCoordinator.lifecycleMutex.withLock {
+            disconnectLocked(
+                userRequested = userRequested,
+                stopNetworkMonitor = true,
+                epoch = connMgr.reconnectCoordinator.currentEpoch
+            )
+        }
     }
 
-    private suspend fun disconnectLocked(userRequested: Boolean) {
+    private suspend fun disconnectLocked(
+        userRequested: Boolean,
+        stopNetworkMonitor: Boolean,
+        epoch: Long
+    ) {
         disconnectingFlag = true
         val app = application as AioTunnelApplication
-        val currentState = app.connectionManager.connectionState.value
+        val connMgr = app.connectionManager
+        val currentState = connMgr.connectionState.value
         val profileLabel = when (currentState) {
             is ConnectionState.Connected -> currentState.profileName
             is ConnectionState.Connecting -> currentState.profileName
@@ -676,8 +1043,9 @@ class AioVpnService : VpnService() {
             else -> "Túnel"
         }
         if (userRequested) {
-            app.connectionManager.setState(ConnectionState.Disconnecting(profileLabel))
+            connMgr.setState(ConnectionState.Disconnecting(profileLabel))
         }
+        trafficStallWatchdog?.stop()
         engineStatusWatcherJob?.cancel()
         engineStatusWatcherJob = null
         tuningObserverJob?.cancel()
@@ -687,34 +1055,51 @@ class AioVpnService : VpnService() {
         wifiProxyMutex.withLock {
             runCatching { wifiShareProxy?.close() }
             wifiShareProxy = null
-            app.connectionManager.setWifiProxyActivePort(null)
+            connMgr.setWifiProxyActivePort(null)
         }
         notificationUpdaterJob?.cancel()
         notificationUpdaterJob = null
-        networkMonitor?.stop()
-        networkMonitor = null
+        if (stopNetworkMonitor) {
+            networkMonitor?.stop()
+            networkMonitor = null
+            connMgr.hasValidConnectivityProvider = { true }
+        }
         runCatching { tunBackend?.stop() }
         tunBackend = null
         runCatching { tunInterface?.close() }
         tunInterface = null
-        (activeEngine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
-        runCatching {
-            activeEngine?.stop()
-            activeEngine?.release()
-        }
+        runCatching { activeDnsManager?.close() }
+        activeDnsManager = null
+        activeDnsConfig = null
+        val oldEngine = activeEngine
         activeEngine = null
+        connMgr.transportHolder.markStopped(epoch) { holderEngine ->
+            releaseEngineSafe(holderEngine)
+        }
+        if (oldEngine != null) {
+            releaseEngineSafe(oldEngine)
+        }
         releaseVpnWakeLock()
-        app.connectionManager.clearActiveTunnel()
+        connMgr.clearActiveTunnel(epoch)
         app.statisticsManager.stopSession()
         if (userRequested) {
-            app.connectionManager.setState(ConnectionState.Disconnected)
+            connMgr.setState(ConnectionState.Disconnected)
         }
+    }
+
+    private fun releaseEngineSafe(engine: TunnelEngine) {
+        if (engine is SshTunnelEngine) {
+            engine.onTransportDead = null
+            engine.setChannelTelemetryListener(null)
+        }
+        runCatching { engine.release() }
     }
 
     override fun onRevoke() {
         AppLogger.warn(TAG, "Permiso VPN revocado por el sistema operativo.")
+        val connMgr = (application as AioTunnelApplication).connectionManager
+        connMgr.reconnectCoordinator.onVpnRevoked()
         serviceScope.launch {
-            (application as AioTunnelApplication).connectionManager.markUserStopped()
             disconnectInternal(userRequested = true)
             stopForegroundAndSelf()
         }
@@ -723,6 +1108,11 @@ class AioVpnService : VpnService() {
 
     override fun onDestroy() {
         disconnectingFlag = true
+        trafficStallWatchdog?.stop()
+        val connMgr = (application as? AioTunnelApplication)?.connectionManager
+        connMgr?.reconnectCoordinator?.registerExecutor(null)
+        connMgr?.onStopWatchdogRequested = null
+        connMgr?.hasValidConnectivityProvider = { true }
         engineStatusWatcherJob?.cancel()
         tuningObserverJob?.cancel()
         wifiShareObserverJob?.cancel()
@@ -730,6 +1120,7 @@ class AioVpnService : VpnService() {
         wifiShareProxy = null
         notificationUpdaterJob?.cancel()
         networkMonitor?.stop()
+        networkMonitor = null
         val activeBackend = tunBackend
         tunBackend = null
         if (activeBackend != null) {
@@ -741,11 +1132,20 @@ class AioVpnService : VpnService() {
         }
         runCatching { tunInterface?.close() }
         tunInterface = null
-        (activeEngine as? SshTunnelEngine)?.setChannelTelemetryListener(null)
-        runCatching { activeEngine?.release() }
+        runCatching { activeDnsManager?.close() }
+        activeDnsManager = null
+        val oldEngine = activeEngine
         activeEngine = null
+        if (connMgr != null) {
+            connMgr.transportHolder.markStopped(connMgr.reconnectCoordinator.currentEpoch) { holderEngine ->
+                releaseEngineSafe(holderEngine)
+            }
+        }
+        if (oldEngine != null) {
+            releaseEngineSafe(oldEngine)
+        }
         releaseVpnWakeLock()
-        (application as? AioTunnelApplication)?.connectionManager?.clearActiveTunnel()
+        connMgr?.clearActiveTunnel(connMgr.reconnectCoordinator.currentEpoch)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -868,6 +1268,20 @@ class AioVpnService : VpnService() {
         else -> "$bytesPerSec B/s"
     }
 
+    fun getSystemVpnLockdownStatus(sdkInt: Int = Build.VERSION.SDK_INT): SystemVpnLockdownStatus =
+        readSystemVpnLockdownStatus(this, sdkInt)
+
+    enum class SystemVpnCapabilityState {
+        ENABLED,
+        DISABLED,
+        UNKNOWN
+    }
+
+    data class SystemVpnLockdownStatus(
+        val alwaysOn: SystemVpnCapabilityState,
+        val lockdownEnabled: SystemVpnCapabilityState
+    )
+
     companion object {
         private const val TAG = "AioVpnService"
         private const val WAKE_LOCK_TAG = "AioTunnelVpn::VpnWakeLock"
@@ -878,5 +1292,28 @@ class AioVpnService : VpnService() {
         const val ACTION_CONNECT = "com.example.vpn.ACTION_CONNECT"
         const val ACTION_DISCONNECT = "com.example.vpn.ACTION_DISCONNECT"
         const val EXTRA_PROFILE_ID = "extra_profile_id"
+        const val EXTRA_EXPECTED_EPOCH = "extra_expected_epoch"
+
+        fun readSystemVpnLockdownStatus(
+            vpnService: VpnService,
+            sdkInt: Int = Build.VERSION.SDK_INT
+        ): SystemVpnLockdownStatus {
+            if (sdkInt < Build.VERSION_CODES.Q) {
+                return SystemVpnLockdownStatus(
+                    alwaysOn = SystemVpnCapabilityState.UNKNOWN,
+                    lockdownEnabled = SystemVpnCapabilityState.UNKNOWN
+                )
+            }
+            val alwaysOnState = runCatching {
+                if (vpnService.isAlwaysOn) SystemVpnCapabilityState.ENABLED else SystemVpnCapabilityState.DISABLED
+            }.getOrElse { SystemVpnCapabilityState.UNKNOWN }
+            val lockdownState = runCatching {
+                if (vpnService.isLockdownEnabled) SystemVpnCapabilityState.ENABLED else SystemVpnCapabilityState.DISABLED
+            }.getOrElse { SystemVpnCapabilityState.UNKNOWN }
+            return SystemVpnLockdownStatus(
+                alwaysOn = alwaysOnState,
+                lockdownEnabled = lockdownState
+            )
+        }
     }
 }

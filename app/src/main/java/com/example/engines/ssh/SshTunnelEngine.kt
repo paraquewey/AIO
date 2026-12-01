@@ -15,6 +15,7 @@ import com.example.domain.models.TunnelStatistics
 import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.LocalSocks5UpstreamEndpoint
+import com.example.engines.adapter.MonotonicClock
 import com.example.engines.adapter.TransportDropCause
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
@@ -225,7 +226,8 @@ internal class DynamicChannelLimiter(
 }
 
 class SshTunnelEngine(
-    private val hostKeyStore: SshHostKeyStore
+    private val hostKeyStore: SshHostKeyStore,
+    private val clockMs: () -> Long = { MonotonicClock.elapsedRealtimeMs() }
 ) : TunnelEngine {
     override val engineFamily: EngineFamily = EngineFamily.SSH
     override val engineName: String = "JSch SSH2 Engine (Direct & Jump Host)"
@@ -241,6 +243,10 @@ class SshTunnelEngine(
     @Volatile
     var currentSessionEpoch: Long = 0L
 
+    @Volatile
+    var lastSshControlActivityMs: Long = 0L
+        private set
+
     var onTransportDead: ((cause: TransportDropCause, sessionEpoch: Long) -> Unit)? = null
 
     fun notifyTransportDead(cause: TransportDropCause) {
@@ -252,6 +258,25 @@ class SshTunnelEngine(
         }
     }
 
+    internal fun classifyFailureCause(t: Throwable?, primaryDisconnected: Boolean, jumpDisconnected: Boolean): TransportDropCause {
+        val msg = t?.message?.lowercase().orEmpty()
+        return when {
+            jumpDisconnected -> TransportDropCause.JUMP_SESSION_CLOSED
+            primaryDisconnected -> when {
+                t is java.io.EOFException || msg.contains("eof") -> TransportDropCause.EXPLICIT_EOF
+                t is java.net.SocketTimeoutException || msg.contains("timeout") -> TransportDropCause.KEEPALIVE_TIMEOUT
+                msg.contains("reset") -> TransportDropCause.CONNECTION_RESET
+                else -> TransportDropCause.PRIMARY_SESSION_CLOSED
+            }
+            t is java.io.EOFException || msg.contains("eof") -> TransportDropCause.EXPLICIT_EOF
+            t is java.net.SocketTimeoutException || msg.contains("keepalive") -> TransportDropCause.KEEPALIVE_TIMEOUT
+            msg.contains("reset") -> TransportDropCause.CONNECTION_RESET
+            t is java.net.SocketException -> TransportDropCause.SOCKET_EXCEPTION
+            t is IOException -> TransportDropCause.IO_EXCEPTION
+            else -> TransportDropCause.UNKNOWN
+        }
+    }
+
     private fun startTransportWatchdog() {
         watchdogJob?.cancel()
         watchdogJob = engineScope.launch {
@@ -259,14 +284,14 @@ class SshTunnelEngine(
                 delay(WATCHDOG_CHECK_INTERVAL_MS)
                 val primary = primarySession
                 val jump = jumpSession
-                if (primary != null && !primary.isConnected) {
-                    AppLogger.warn(TAG, "Watchdog SSH detectó primarySession desconectada en caliente (< 500 ms)")
-                    notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
-                    break
-                }
                 if (jump != null && !jump.isConnected) {
                     AppLogger.warn(TAG, "Watchdog SSH detectó jumpSession desconectada en caliente (< 500 ms)")
-                    notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+                    notifyTransportDead(TransportDropCause.JUMP_SESSION_CLOSED)
+                    break
+                }
+                if (primary != null && !primary.isConnected) {
+                    AppLogger.warn(TAG, "Watchdog SSH detectó primarySession desconectada en caliente (< 500 ms)")
+                    notifyTransportDead(TransportDropCause.PRIMARY_SESSION_CLOSED)
                     break
                 }
             }
@@ -471,6 +496,7 @@ class SshTunnelEngine(
 
                 _status.value = EngineStatus.RUNNING
                 transportDeadFired.set(false)
+                lastSshControlActivityMs = clockMs()
                 startTransportWatchdog()
                 AppLogger.info(
                     TAG,
@@ -547,10 +573,18 @@ class SshTunnelEngine(
         isControl: Boolean,
         timeoutOverrideMs: Int? = null
     ): TunnelStream = withContext(Dispatchers.IO) {
+        val jump = jumpSession
+        if (jump != null && !jump.isConnected) {
+            notifyTransportDead(TransportDropCause.JUMP_SESSION_CLOSED)
+            throw IOException("Jump Host SSH desconectado.")
+        }
         val session = primarySession ?: throw IOException("Sesión SSH no conectada.")
         if (!session.isConnected) {
-            notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+            notifyTransportDead(TransportDropCause.PRIMARY_SESSION_CLOSED)
             throw IOException("Sesión SSH desconectada.")
+        }
+        if (isControl) {
+            lastSshControlActivityMs = clockMs()
         }
 
         val baseTimeout = timeoutOverrideMs ?: (context?.connectionTimeoutMs ?: CONNECT_TIMEOUT_MS)
@@ -652,8 +686,11 @@ class SshTunnelEngine(
             runCatching { channel?.disconnect() }
             releasePermitOnce()
             val sess = primarySession
-            if (sess == null || !sess.isConnected) {
-                notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+            val jump = jumpSession
+            val jumpDead = jump != null && !jump.isConnected
+            val primaryDead = sess == null || !sess.isConnected
+            if (jumpDead || primaryDead) {
+                notifyTransportDead(classifyFailureCause(t, primaryDead, jumpDead))
             }
             if (!isControl && t !is kotlinx.coroutines.CancellationException) {
                 reportChannelTelemetry(sshError = true)
@@ -666,17 +703,26 @@ class SshTunnelEngine(
         generationId: Long,
         onDisconnected: ((reason: String, generationId: Long) -> Unit)? = null
     ): UdpgwProbeResult = withContext(Dispatchers.IO) {
+        val jump = jumpSession
+        if (jump != null && !jump.isConnected) {
+            notifyTransportDead(TransportDropCause.JUMP_SESSION_CLOSED)
+            return@withContext UdpgwProbeResult.TransportDead(
+                TransportDropCause.JUMP_SESSION_CLOSED,
+                "Jump Host SSH desconectado"
+            )
+        }
         val session = primarySession ?: return@withContext UdpgwProbeResult.TransportDead(
-            TransportDropCause.SOCKET_EXCEPTION,
+            TransportDropCause.PRIMARY_SESSION_CLOSED,
             "Sesión SSH no conectada"
         )
         if (!session.isConnected) {
-            notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+            notifyTransportDead(TransportDropCause.PRIMARY_SESSION_CLOSED)
             return@withContext UdpgwProbeResult.TransportDead(
-                TransportDropCause.EXPLICIT_EOF,
+                TransportDropCause.PRIMARY_SESSION_CLOSED,
                 "Sesión SSH desconectada"
             )
         }
+        lastSshControlActivityMs = clockMs()
         val udpgwPort = activeProfile?.udpgwPort ?: 7300
         if (udpgwPort !in 1..65535) {
             return@withContext UdpgwProbeResult.ServerRefused("Puerto UDPGW fuera de rango: $udpgwPort")

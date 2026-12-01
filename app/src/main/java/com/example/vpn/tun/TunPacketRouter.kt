@@ -1,10 +1,14 @@
 package com.example.vpn.tun
 
 import android.os.ParcelFileDescriptor
+import com.example.core.connection.DataPlaneProgressKind
+import com.example.core.connection.OutboundDemandKind
+import com.example.core.connection.TrafficStallWatchdog
 import com.example.core.logger.AppLogger
 import com.example.core.stats.StatisticsManager
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.TunnelProfile
+import com.example.engines.adapter.MonotonicClock
 import com.example.engines.adapter.TransportHealthState
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
@@ -13,6 +17,7 @@ import com.example.engines.adapter.UdpRelaySession
 import com.example.engines.ssh.BadVpnUdpgwClient
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.engines.ssh.UdpgwProbeResult
+import com.example.engines.ssh.UdpgwState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -116,6 +121,15 @@ internal class DynamicBoundedPacketQueue(initialCapacity: Int = 64) {
         }
     }
 
+    fun pollImmediateForTest(): ByteArray? {
+        lock.lock()
+        return try {
+            urgentDeque.pollFirst() ?: deque.pollFirst()
+        } finally {
+            lock.unlock()
+        }
+    }
+
     fun clear() {
         lock.lock()
         try {
@@ -212,13 +226,26 @@ class TunPacketRouter(
     initialTuning: EngineTuningConfig = EngineTuningConfig(),
     private val onUdpgwStatusChanged: ((Boolean) -> Unit)? = null,
     private val onThroughputSample: ((Long) -> Unit)? = null,
-    transportHolder: TunnelTransportHolder? = null
+    transportHolder: TunnelTransportHolder? = null,
+    private val clockMs: () -> Long = { MonotonicClock.elapsedRealtimeMs() },
+    trafficStallWatchdog: TrafficStallWatchdog? = null
 ) {
     @Volatile
     private var tuningConfig: EngineTuningConfig = initialTuning
 
+    @Volatile
+    private var stallWatchdog: TrafficStallWatchdog? = trafficStallWatchdog
+
+    fun attachWatchdog(watchdog: TrafficStallWatchdog?) {
+        stallWatchdog = watchdog
+    }
+
     private val activeTransportHolder: TunnelTransportHolder = transportHolder ?: TunnelTransportHolder(0L).apply {
         activate(engine, 0L, dnsConfig)
+    }
+
+    init {
+        dnsManager.attachTransportHolder(activeTransportHolder)
     }
 
     @Volatile
@@ -256,7 +283,10 @@ class TunPacketRouter(
 
     @Volatile
     private var udpRelaySession: UdpRelaySession? = null
-    private val udpgwAvailable = AtomicBoolean(false)
+    @Volatile
+    private var udpRelayEpoch: Long = -1L
+    @Volatile
+    private var udpgwState: UdpgwState = UdpgwState.UNKNOWN
     private val udpgwProbeInFlight = AtomicBoolean(false)
 
     @Volatile
@@ -264,10 +294,58 @@ class TunPacketRouter(
 
     @Volatile
     private var udpgwFailureCount: Int = 0
+    @Volatile
+    private var udpgwRefusedCount: Int = 0
     private val icmpRateLimitLock = Any()
     private var lastIcmpSentAtMs: Long = 0L
     private val throughputWindowBytes = AtomicLong(0L)
     private val lastThroughputSampleMs = AtomicLong(System.currentTimeMillis())
+
+    fun currentUdpgwState(): UdpgwState = udpgwState
+
+    fun isUdpgwAvailable(): Boolean = udpgwState == UdpgwState.AVAILABLE
+
+    internal data class TcpSessionMetricsSnapshot(
+        val lastClientPayloadTxMs: Long,
+        val lastUpstreamPayloadRxMs: Long,
+        val lastTcpAckProgressMs: Long,
+        val txBytes: Long,
+        val rxBytes: Long,
+        val lastClientAckedSeq: Long
+    )
+
+    internal fun inspectFirstTcpSessionMetricsForTest(): TcpSessionMetricsSnapshot? {
+        val s = tcpSessions.values.firstOrNull() ?: return null
+        return TcpSessionMetricsSnapshot(
+            lastClientPayloadTxMs = s.lastClientPayloadTxMs,
+            lastUpstreamPayloadRxMs = s.lastUpstreamPayloadRxMs,
+            lastTcpAckProgressMs = s.lastTcpAckProgressMs,
+            txBytes = s.txBytes,
+            rxBytes = s.rxBytes,
+            lastClientAckedSeq = s.clientLastAckedSeq
+        )
+    }
+
+    internal fun nextUdpgwProbeAtMsForTest(): Long = nextUdpgwProbeAtMs
+
+    internal var udpgwProberOverride: (suspend (epoch: Long, engine: TunnelEngine, onDisconnected: (String, Long) -> Unit) -> UdpgwProbeResult)? = null
+
+    internal suspend fun runUdpgwProbeForTest(epoch: Long = activeTransportHolder.currentEpoch, engine: TunnelEngine = activeEngine) {
+        probeUdpgw(epoch, engine)
+    }
+
+    internal suspend fun injectTcpPacketForTest(packet: ByteArray) {
+        val ip = IpPacketParser.parseIpv4(packet, packet.size) ?: return
+        if (ip.protocol == IpPacketParser.PROTO_TCP) {
+            handleTcpPacket(packet, ip)
+        }
+    }
+
+    internal var allowQueueWhenStoppedForTest: Boolean = false
+
+    internal fun pollTunControlPacketForTest(): ByteArray? = tunWriteQueue.pollImmediateForTest()
+
+    internal fun activeTcpSessionCountForTest(): Int = tcpSessions.size
 
     private var udpReceiverJob: Job? = null
     private var readLoopJob: Job? = null
@@ -356,6 +434,24 @@ class TunPacketRouter(
 
         @Volatile
         var clientLastAckedSeq: Long = mySeq
+
+        @Volatile
+        var lastClientPayloadTxMs: Long = 0L
+
+        @Volatile
+        var lastUpstreamPayloadRxMs: Long = 0L
+
+        @Volatile
+        var lastTcpAckProgressMs: Long = 0L
+
+        @Volatile
+        var txBytes: Long = 0L
+
+        @Volatile
+        var rxBytes: Long = 0L
+
+        @Volatile
+        var lastIoErrorMs: Long = 0L
 
         val windowLock = ReentrantLock()
         val windowCondition = windowLock.newCondition()
@@ -464,7 +560,7 @@ class TunPacketRouter(
     }
 
     private fun enqueueTunControlPacket(packet: ByteArray) {
-        if (!running.get()) return
+        if (!running.get() && !allowQueueWhenStoppedForTest) return
         tunWriteQueue.putUrgent(packet)
     }
 
@@ -514,6 +610,11 @@ class TunPacketRouter(
             statisticsManager.recordDnsQuery()
             statisticsManager.recordBytesReceived(dnsResp.size.toLong())
             statisticsManager.recordPacketForwarded()
+            stallWatchdog?.recordDataPlaneProgress(
+                activeTransportHolder.currentEpoch,
+                DataPlaneProgressKind.DNS_RESPONSE,
+                dnsResp.size.toLong()
+            )
             val replyPacket = IpPacketParser.buildIpv4UdpPacket(
                 srcIpBytes = task.ip.dstIpBytes,
                 dstIpBytes = task.ip.srcIpBytes,
@@ -543,7 +644,7 @@ class TunPacketRouter(
                 "Error enviando UDP vía UDPGW (${task.dstIp}:${task.dstPort}): ${err.message}"
             )
             if (udpRelaySession === task.relay) {
-                markUdpgwUnavailable(task.relay)
+                markUdpgwUnavailable(task.relay, udpRelayEpoch)
             }
         }
     }
@@ -634,6 +735,8 @@ class TunPacketRouter(
                             session.pendingOutbound.pollFirst()
                         } ?: break
                         stream.outputStream.write(chunk)
+                        session.lastClientPayloadTxMs = clockMs()
+                        session.txBytes += chunk.size.toLong()
                         if (immediate) {
                             stream.outputStream.flush()
                         } else {
@@ -656,6 +759,7 @@ class TunPacketRouter(
                 }
             }
         } catch (_: Throwable) {
+            session.lastIoErrorMs = clockMs()
             if (!session.closed) sendRstAndClose(session)
         }
     }
@@ -669,7 +773,7 @@ class TunPacketRouter(
         }
     }
 
-    private fun startUdpRelayReceiver(relay: UdpRelaySession) {
+    private fun startUdpRelayReceiver(relay: UdpRelaySession, relayEpoch: Long) {
         udpReceiverJob?.cancel()
         udpReceiverJob = scope.launch {
             val buf = ByteArray(maxOf(profile.mtu + 256, 4096))
@@ -697,92 +801,162 @@ class TunPacketRouter(
                     )
                     statisticsManager.recordBytesReceived(pkt.length.toLong())
                     statisticsManager.recordPacketForwarded()
+                    val progressKind = if (pkt.remotePort == 443) {
+                        DataPlaneProgressKind.QUIC_INBOUND
+                    } else {
+                        DataPlaneProgressKind.UDP_INBOUND
+                    }
+                    stallWatchdog?.recordDataPlaneProgress(relayEpoch, progressKind, pkt.length.toLong())
                     enqueueTunWriteBlocking(replyPacket)
                 }
             } finally {
-                if (running.get() && udpRelaySession === relay) {
-                    markUdpgwUnavailable(relay)
+                if (running.get() && udpRelaySession === relay && activeTransportHolder.currentEpoch == relayEpoch) {
+                    markUdpgwUnavailable(relay, relayEpoch)
                 }
             }
         }
     }
 
-    private fun markUdpgwUnavailable(brokenRelay: UdpRelaySession?) {
+    private fun computeUdpgwBackoffMs(failureCount: Int): Long {
+        val idx = (failureCount - 1).coerceIn(0, UDPGW_BACKOFF_SCHEDULE_MS.lastIndex)
+        return UDPGW_BACKOFF_SCHEDULE_MS[idx]
+    }
+
+    private fun markUdpgwUnavailable(brokenRelay: UdpRelaySession?, expectedEpoch: Long) {
+        if (expectedEpoch != activeTransportHolder.currentEpoch) {
+            AppLogger.debug(TAG, "UDPGW disconnect de generación antigua ignorado (expected=$expectedEpoch, current=${activeTransportHolder.currentEpoch})")
+            runCatching { brokenRelay?.close() }
+            return
+        }
+        val prevState = udpgwState
         if (udpRelaySession === brokenRelay || brokenRelay == null) {
             udpRelaySession = null
         }
         runCatching { brokenRelay?.close() }
         udpgwFailureCount++
-        val backoff = (UDPGW_RECOVERY_BASE_MS shl (udpgwFailureCount - 1).coerceIn(0, 2))
-            .coerceAtMost(UDPGW_RECOVERY_MAX_MS)
-        nextUdpgwProbeAtMs = System.currentTimeMillis() + backoff
-        if (udpgwAvailable.compareAndSet(true, false)) {
-            AppLogger.warn(TAG, "UDPGW_UNAVAILABLE (reintento en ${backoff / 1000}s)")
+        val backoff = computeUdpgwBackoffMs(udpgwFailureCount)
+        nextUdpgwProbeAtMs = clockMs() + backoff
+        if (udpgwState != UdpgwState.UNAVAILABLE) {
+            udpgwState = UdpgwState.TEMPORARILY_UNAVAILABLE
+        }
+        if (prevState == UdpgwState.AVAILABLE) {
+            AppLogger.warn(TAG, "UDPGW_TEMPORARILY_UNAVAILABLE (reintento en ${backoff / 1000}s)")
             onUdpgwStatusChanged?.invoke(false)
         }
     }
 
+    fun resetUdpgwStateOnEnvironmentChange(reason: String, triggerProbe: Boolean = false) {
+        AppLogger.info(TAG, "UDPGW reset a UNKNOWN ($reason)")
+        udpgwState = UdpgwState.UNKNOWN
+        udpgwRefusedCount = 0
+        udpgwFailureCount = 0
+        nextUdpgwProbeAtMs = 0L
+        if (triggerProbe && running.get() && activeTransportHolder.currentState == TransportHealthState.ACTIVE) {
+            maybeTriggerUdpgwRecoveryProbe()
+        }
+    }
+
     private suspend fun probeUdpgw(epoch: Long, engine: TunnelEngine) {
-        if (!running.get()) return
+        if (activeTransportHolder.currentEpoch != epoch) return
+        if (activeTransportHolder.currentState != TransportHealthState.ACTIVE) return
+        udpgwState = UdpgwState.CONNECTING
         try {
-            val result = if (engine is SshTunnelEngine) {
-                engine.openUdpRelayWithResult(generationId = epoch) { reason, genId ->
-                    if (genId == epoch) {
-                        AppLogger.warn(TAG, "UDPGW desconectado en epoch=$epoch: $reason")
-                        markUdpgwUnavailable(null)
-                    } else {
-                        AppLogger.debug(TAG, "UDPGW callback obsoleto ignorado (callbackGen=$genId, activeEpoch=$epoch)")
-                    }
-                }
-            } else {
-                val relay = runCatching { engine.openUdpRelay() }.getOrNull()
-                if (relay != null) {
-                    UdpgwProbeResult.Success(relay)
+            val onDisconnectCb: (String, Long) -> Unit = { reason, genId ->
+                if (genId == activeTransportHolder.currentEpoch &&
+                    activeTransportHolder.currentState == TransportHealthState.ACTIVE
+                ) {
+                    AppLogger.warn(TAG, "UDPGW desconectado en epoch=$genId: $reason")
+                    markUdpgwUnavailable(null, genId)
                 } else {
-                    UdpgwProbeResult.ServerRefused("UDPGW no configurado")
+                    AppLogger.debug(
+                        TAG,
+                        "UDPGW callback obsoleto ignorado (callbackGen=$genId, activeEpoch=${activeTransportHolder.currentEpoch})"
+                    )
                 }
             }
+            val result = udpgwProberOverride?.invoke(epoch, engine, onDisconnectCb)
+                ?: if (engine is SshTunnelEngine) {
+                    engine.openUdpRelayWithResult(generationId = epoch, onDisconnected = onDisconnectCb)
+                } else {
+                    val relay = runCatching { engine.openUdpRelay() }.getOrNull()
+                    if (relay != null) {
+                        UdpgwProbeResult.Success(relay)
+                    } else {
+                        UdpgwProbeResult.ServerRefused("UDPGW no configurado")
+                    }
+                }
 
             when (result) {
                 is UdpgwProbeResult.Success -> {
-                    if (running.get() && activeTransportHolder.currentEpoch == epoch) {
+                    if (activeTransportHolder.currentEpoch == epoch &&
+                        activeTransportHolder.currentState == TransportHealthState.ACTIVE
+                    ) {
+                        val old = udpRelaySession
+                        if (old !== result.relay) {
+                            runCatching { old?.close() }
+                        }
                         udpRelaySession = result.relay
-                        udpgwAvailable.set(true)
+                        udpRelayEpoch = epoch
+                        udpgwState = UdpgwState.AVAILABLE
                         udpgwFailureCount = 0
+                        udpgwRefusedCount = 0
                         nextUdpgwProbeAtMs = 0L
-                        startUdpRelayReceiver(result.relay)
+                        if (running.get()) {
+                            startUdpRelayReceiver(result.relay, epoch)
+                        }
                         onUdpgwStatusChanged?.invoke(true)
-                        AppLogger.info(TAG, "UDPGW disponible en epoch=$epoch")
+                        AppLogger.info(TAG, "UDPGW_AVAILABLE en epoch=$epoch")
                     } else {
                         runCatching { result.relay.close() }
                     }
                 }
                 is UdpgwProbeResult.ServerRefused -> {
-                    AppLogger.info(TAG, "UDPGW no activo en servidor para epoch=$epoch: ${result.reason}")
-                    udpgwAvailable.set(false)
+                    if (activeTransportHolder.currentEpoch != epoch) return
+                    udpgwRefusedCount++
+                    if (udpgwRefusedCount < 2) {
+                        // Do not interpret a single SSH_OPEN_CONNECT_FAILED as permanent daemon absence
+                        udpgwFailureCount++
+                        val backoff = computeUdpgwBackoffMs(udpgwFailureCount)
+                        udpgwState = UdpgwState.TEMPORARILY_UNAVAILABLE
+                        nextUdpgwProbeAtMs = clockMs() + backoff
+                        AppLogger.info(TAG, "UDPGW rechazo inicial en epoch=$epoch; reintento en ${backoff / 1000}s: ${result.reason}")
+                    } else {
+                        udpgwState = UdpgwState.UNAVAILABLE
+                        nextUdpgwProbeAtMs = Long.MAX_VALUE
+                        AppLogger.info(TAG, "UDPGW confirmado UNAVAILABLE en epoch=$epoch: ${result.reason}")
+                    }
                     onUdpgwStatusChanged?.invoke(false)
                 }
                 is UdpgwProbeResult.Timeout,
-                is UdpgwProbeResult.TransportDead,
                 is UdpgwProbeResult.Error -> {
-                    AppLogger.warn(TAG, "Sondeo UDPGW falló en epoch=$epoch: $result")
-                    markUdpgwUnavailable(null)
+                    if (activeTransportHolder.currentEpoch != epoch) return
+                    AppLogger.warn(TAG, "Sondeo UDPGW falló temporalmente en epoch=$epoch: $result")
+                    markUdpgwUnavailable(null, epoch)
+                }
+                is UdpgwProbeResult.TransportDead -> {
+                    if (activeTransportHolder.currentEpoch == epoch) {
+                        udpgwState = UdpgwState.TEMPORARILY_UNAVAILABLE
+                        onUdpgwStatusChanged?.invoke(false)
+                    }
                 }
             }
         } catch (t: Throwable) {
             AppLogger.warn(TAG, "Excepción sondeando UDPGW: ${t.message}")
-            markUdpgwUnavailable(null)
+            markUdpgwUnavailable(null, epoch)
         }
     }
 
     private fun maybeTriggerUdpgwRecoveryProbe() {
-        if (!running.get() || udpgwAvailable.get()) return
-        val now = System.currentTimeMillis()
+        if (!running.get()) return
+        val state = udpgwState
+        if (state == UdpgwState.AVAILABLE || state == UdpgwState.UNAVAILABLE || state == UdpgwState.CONNECTING) return
+        if (activeTransportHolder.currentState != TransportHealthState.ACTIVE) return
+        val now = clockMs()
         if (now < nextUdpgwProbeAtMs) return
         if (!udpgwProbeInFlight.compareAndSet(false, true)) return
         scope.launch {
             try {
-                if (!running.get() || udpgwAvailable.get()) return@launch
+                if (!running.get() || udpgwState == UdpgwState.AVAILABLE || udpgwState == UdpgwState.UNAVAILABLE) return@launch
                 probeUdpgw(activeTransportHolder.currentEpoch, activeEngine)
             } finally {
                 udpgwProbeInFlight.set(false)
@@ -797,6 +971,11 @@ class TunPacketRouter(
         if (udp.dstPort == 53) {
             val payload = buffer.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
             statisticsManager.recordBytesSent(payload.size.toLong())
+            stallWatchdog?.recordOutboundDemand(
+                activeTransportHolder.currentEpoch,
+                OutboundDemandKind.DNS_QUERY_TX,
+                payload.size.toLong()
+            )
             // Priority fast-lane exclusively for UDP port 53 DNS queries
             if (dnsOutboundChannel.trySend(OutboundTask.DnsQuery(payload, ip, udp.srcPort)).isFailure) {
                 AppLogger.warnRateLimited(TAG, "dns_queue_full", "Cola DNS saturada; devolviendo SERVFAIL")
@@ -806,13 +985,13 @@ class TunPacketRouter(
         }
 
         val relay = udpRelaySession
-        if (relay == null || !udpgwAvailable.get()) {
+        if (relay == null || udpgwState != UdpgwState.AVAILABLE) {
             maybeTriggerUdpgwRecoveryProbe()
             if (udp.dstPort == 443) {
                 AppLogger.warnRateLimited(
                     TAG,
                     "quic_dropped_${ip.dstIp}",
-                    "QUIC_PACKET_DROPPED (${ip.dstIp}:443 sin UDPGW; forzando fallback TCP)"
+                    "QUIC_PACKET_DROPPED (${ip.dstIp}:443 sin UDPGW [$udpgwState]; forzando fallback TCP)"
                 )
                 maybeSendIcmpPortUnreachable(buffer, ip)
             }
@@ -821,6 +1000,13 @@ class TunPacketRouter(
 
         val payload = buffer.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
         statisticsManager.recordBytesSent(payload.size.toLong())
+        val isQuic = udp.dstPort == 443 ||
+            (udp.dstPort == 8443 && payload.isNotEmpty() && (payload[0].toInt() and 0x80) != 0)
+        stallWatchdog?.recordOutboundDemand(
+            activeTransportHolder.currentEpoch,
+            if (isQuic) OutboundDemandKind.QUIC_PAYLOAD_TX else OutboundDemandKind.UDP_PAYLOAD_TX,
+            payload.size.toLong()
+        )
         val flowKey = UdpFlowKey(ip.srcIp, udp.srcPort)
         udpFlowClients.putIfAbsent(flowKey, UdpClientEndpoints(ip.srcIpBytes, udp.srcPort))
         if (outboundChannel.trySend(
@@ -908,15 +1094,15 @@ class TunPacketRouter(
 
         if (isSyn && !isAck) {
             if (activeTransportHolder.currentState == TransportHealthState.RECONNECTING) {
-                val initialAck = (tcp.seqNum + 1L) and 0xFFFFFFFFL
-                val rst = IpPacketParser.buildIpv4TcpPacket(
-                    srcIpBytes = ip.dstIpBytes,
-                    dstIpBytes = ip.srcIpBytes,
-                    srcPort = tcp.dstPort,
-                    dstPort = tcp.srcPort,
-                    seqNum = 0L,
-                    ackNum = initialAck,
-                    flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
+                val rst = buildRfc9293RstForIncoming(
+                    srcIpBytes = ip.srcIpBytes,
+                    dstIpBytes = ip.dstIpBytes,
+                    srcPort = tcp.srcPort,
+                    dstPort = tcp.dstPort,
+                    incomingSeq = tcp.seqNum,
+                    incomingAck = tcp.ackNum,
+                    incomingFlags = tcp.flags,
+                    incomingPayloadLen = tcp.payloadLength
                 )
                 enqueueTunControlPacket(rst)
                 return
@@ -963,13 +1149,30 @@ class TunPacketRouter(
             return
         }
 
-        val session = tcpSessions[key] ?: return
+        val session = tcpSessions[key]
+        if (session == null) {
+            if (!isRst) {
+                val rst = buildRfc9293RstForIncoming(
+                    srcIpBytes = ip.srcIpBytes,
+                    dstIpBytes = ip.dstIpBytes,
+                    srcPort = tcp.srcPort,
+                    dstPort = tcp.dstPort,
+                    incomingSeq = tcp.seqNum,
+                    incomingAck = tcp.ackNum,
+                    incomingFlags = tcp.flags,
+                    incomingPayloadLen = tcp.payloadLength
+                )
+                enqueueTunControlPacket(rst)
+            }
+            return
+        }
         if (isRst) {
             closeSession(key)
             return
         }
 
         var notifyWindow = false
+        var ackProgressed = false
         synchronized(session.stateLock) {
             if (session.clientWindow != tcp.windowSize) {
                 session.clientWindow = tcp.windowSize
@@ -980,9 +1183,17 @@ class TunPacketRouter(
                 val withinSent = seqDiff(tcp.ackNum, session.mySeq) <= 0
                 if (ackAdvance > 0 && withinSent) {
                     session.clientLastAckedSeq = tcp.ackNum
+                    session.lastTcpAckProgressMs = clockMs()
+                    ackProgressed = true
                     notifyWindow = true
                 }
             }
+        }
+        if (ackProgressed) {
+            stallWatchdog?.recordDataPlaneProgress(
+                activeTransportHolder.currentEpoch,
+                DataPlaneProgressKind.TCP_ACK_ADVANCE
+            )
         }
         if (notifyWindow) {
             session.signalWindowChange()
@@ -990,6 +1201,12 @@ class TunPacketRouter(
 
         if (tcp.payloadLength > 0) {
             val payload = buffer.copyOfRange(tcp.payloadOffset, tcp.payloadOffset + tcp.payloadLength)
+            session.lastClientPayloadTxMs = clockMs()
+            stallWatchdog?.recordOutboundDemand(
+                activeTransportHolder.currentEpoch,
+                OutboundDemandKind.TCP_PAYLOAD_TX,
+                payload.size.toLong()
+            )
             var shouldAck = false
             var shouldFlush = false
             var seqNumForAck = 0L
@@ -1162,8 +1379,15 @@ class TunPacketRouter(
                         break
                     }
                     if (n > 0) {
+                        session.lastUpstreamPayloadRxMs = clockMs()
+                        session.rxBytes += n.toLong()
                         statisticsManager.recordBytesReceived(n.toLong())
                         recordThroughputSample(n.toLong())
+                        stallWatchdog?.recordDataPlaneProgress(
+                            activeTransportHolder.currentEpoch,
+                            DataPlaneProgressKind.TCP_UPSTREAM_RX,
+                            n.toLong()
+                        )
                         var offset = 0
                         while (offset < n && isActive && running.get() && !session.closed) {
                             val candidateLen = minOf(mss, n - offset)
@@ -1208,6 +1432,7 @@ class TunPacketRouter(
                     }
                 }
             } catch (_: Throwable) {
+                session.lastIoErrorMs = clockMs()
                 if (!session.closed && running.get()) {
                     if (session.clientFinReceived && !session.serverFinSent) {
                         runCatching { emitServerFin(session) }
@@ -1289,21 +1514,35 @@ class TunPacketRouter(
     private fun seqDiff(a: Long, b: Long): Int = ((a - b) and 0xFFFFFFFFL).toInt()
 
     fun onTransportReconnecting(newEpoch: Long) {
-        AppLogger.info(TAG, "onTransportReconnecting epoch=$newEpoch: emitiendo TCP RST a sesiones activas")
+        AppLogger.info(TAG, "onTransportReconnecting epoch=$newEpoch: cerrando flujos antiguos y emitiendo TCP RST RFC 9293")
         val sessionsToReset = tcpSessions.values.toList()
         sessionsToReset.forEach { session ->
             val rst = synchronized(session.stateLock) {
-                if (session.closed || session.rstSent) null else {
+                if (session.closed || session.rstSent) {
+                    null
+                } else {
                     session.rstSent = true
-                    IpPacketParser.buildIpv4TcpPacket(
-                        srcIpBytes = session.serverIpBytes,
-                        dstIpBytes = session.clientIpBytes,
-                        srcPort = session.key.dstPort,
-                        dstPort = session.key.srcPort,
-                        seqNum = session.mySeq,
-                        ackNum = session.clientNextSeq,
-                        flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
-                    )
+                    if (session.connected) {
+                        IpPacketParser.buildIpv4TcpPacket(
+                            srcIpBytes = session.serverIpBytes,
+                            dstIpBytes = session.clientIpBytes,
+                            srcPort = session.key.dstPort,
+                            dstPort = session.key.srcPort,
+                            seqNum = session.mySeq,
+                            ackNum = session.clientNextSeq,
+                            flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
+                        )
+                    } else {
+                        IpPacketParser.buildIpv4TcpPacket(
+                            srcIpBytes = session.serverIpBytes,
+                            dstIpBytes = session.clientIpBytes,
+                            srcPort = session.key.dstPort,
+                            dstPort = session.key.srcPort,
+                            seqNum = 0L,
+                            ackNum = session.clientNextSeq,
+                            flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
+                        )
+                    }
                 }
             }
             if (rst != null) {
@@ -1316,11 +1555,14 @@ class TunPacketRouter(
 
         val oldRelay = udpRelaySession
         udpRelaySession = null
+        udpRelayEpoch = -1L
         runCatching { oldRelay?.close() }
         udpReceiverJob?.cancel()
         udpReceiverJob = null
-        udpgwAvailable.set(false)
+        udpFlowClients.clear()
+        udpgwState = UdpgwState.TEMPORARILY_UNAVAILABLE
         udpgwFailureCount = 0
+        udpgwRefusedCount = 0
         nextUdpgwProbeAtMs = 0L
         onUdpgwStatusChanged?.invoke(false)
 
@@ -1331,9 +1573,13 @@ class TunPacketRouter(
         AppLogger.info(TAG, "onTransportRestored epoch=$newEpoch engine=${newEngine.engineName}")
         activeEngine = newEngine
         dnsManager.onTransportRestored(newEpoch, newEngine)
+        udpgwState = UdpgwState.UNKNOWN
+        udpgwRefusedCount = 0
+        udpgwFailureCount = 0
+        nextUdpgwProbeAtMs = 0L
 
-        scope.launch {
-            probeUdpgw(newEpoch, newEngine)
+        if (running.get()) {
+            maybeTriggerUdpgwRecoveryProbe()
         }
     }
 
@@ -1355,7 +1601,8 @@ class TunPacketRouter(
         statisticsManager.setActiveTcpConnections(0)
         runCatching { udpRelaySession?.close() }
         udpRelaySession = null
-        udpgwAvailable.set(false)
+        udpRelayEpoch = -1L
+        udpgwState = UdpgwState.UNKNOWN
         runCatching { dnsManager.close() }
         runCatching { inputStream.close() }
         runCatching { outputStream.close() }
@@ -1372,8 +1619,49 @@ class TunPacketRouter(
         private const val CLIENT_WINDOW_WAIT_CAP_MS = 1_200L
         private const val DNS_WORKER_COUNT = 4
         private const val OUTBOUND_WORKER_COUNT = 16
-        private const val UDPGW_RECOVERY_BASE_MS = 15_000L
-        private const val UDPGW_RECOVERY_MAX_MS = 60_000L
+        private val UDPGW_BACKOFF_SCHEDULE_MS = longArrayOf(5_000L, 15_000L, 30_000L)
         private const val ICMP_UNREACHABLE_COOLDOWN_MS = 1_200L
+
+        /**
+         * Builds an RFC 9293 §3.5.3 compliant TCP RST segment for an incoming packet that has no active session
+         * (e.g. SYN during RECONNECTING or orphaned packets from stale KEEP_VPN sessions).
+         */
+        internal fun buildRfc9293RstForIncoming(
+            srcIpBytes: ByteArray,
+            dstIpBytes: ByteArray,
+            srcPort: Int,
+            dstPort: Int,
+            incomingSeq: Long,
+            incomingAck: Long,
+            incomingFlags: Int,
+            incomingPayloadLen: Int
+        ): ByteArray {
+            val hasAck = (incomingFlags and IpPacketParser.TCP_ACK) != 0
+            return if (hasAck) {
+                IpPacketParser.buildIpv4TcpPacket(
+                    srcIpBytes = dstIpBytes,
+                    dstIpBytes = srcIpBytes,
+                    srcPort = dstPort,
+                    dstPort = srcPort,
+                    seqNum = incomingAck and 0xFFFFFFFFL,
+                    ackNum = 0L,
+                    flags = IpPacketParser.TCP_RST
+                )
+            } else {
+                val synLen = if ((incomingFlags and IpPacketParser.TCP_SYN) != 0) 1L else 0L
+                val finLen = if ((incomingFlags and IpPacketParser.TCP_FIN) != 0) 1L else 0L
+                val segLen = synLen + finLen + incomingPayloadLen.toLong()
+                val ackNum = (incomingSeq + segLen) and 0xFFFFFFFFL
+                IpPacketParser.buildIpv4TcpPacket(
+                    srcIpBytes = dstIpBytes,
+                    dstIpBytes = srcIpBytes,
+                    srcPort = dstPort,
+                    dstPort = srcPort,
+                    seqNum = 0L,
+                    ackNum = ackNum,
+                    flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK
+                )
+            }
+        }
     }
 }

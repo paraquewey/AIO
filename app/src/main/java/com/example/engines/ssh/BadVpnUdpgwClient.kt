@@ -63,6 +63,8 @@ class BadVpnUdpgwClient(
     private val onDisconnected: ((reason: String, generationId: Long) -> Unit)? = null
 ) : UdpRelaySession {
 
+    constructor(openChannel: suspend () -> TunnelStream) : this(0L, openChannel, null)
+
     data class ClientFlowKey(
         val clientIp: String,
         val clientPort: Int
@@ -269,16 +271,15 @@ class BadVpnUdpgwClient(
         }
     }
 
+    fun isClosed(): Boolean = closed.get()
+
     private suspend fun writeFrameLocked(activeStream: TunnelStream, frame: ByteArray) {
         writeMutex.withLock {
             try {
                 activeStream.outputStream.write(frame)
                 activeStream.outputStream.flush()
             } catch (e: IOException) {
-                if (stream === activeStream) {
-                    stream = null
-                }
-                runCatching { activeStream.close() }
+                handleReaderDisconnect(activeStream, e)
                 throw e
             }
         }

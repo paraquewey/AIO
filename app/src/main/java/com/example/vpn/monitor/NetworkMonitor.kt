@@ -9,8 +9,6 @@ import com.example.core.logger.AppLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-
-import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 class NetworkMonitor(
@@ -18,80 +16,180 @@ class NetworkMonitor(
     private val onUnderlyingNetworkChanged: () -> Unit
 ) {
     private val connectivityManager =
-        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    private val activeNetworks = Collections.newSetFromMap(ConcurrentHashMap<Network, Boolean>())
+    private val lock = Any()
+    private val activeNetworks = ConcurrentHashMap.newKeySet<String>()
 
-    private val _hasInternetCapability = MutableStateFlow(true)
+    private val _hasInternetCapability = MutableStateFlow(false)
     val hasInternetCapability: StateFlow<Boolean> = _hasInternetCapability.asStateFlow()
 
     var onAllNetworksLost: (() -> Unit)? = null
-    var onNetworkReadyForReconnect: ((Network) -> Unit)? = null
+    var onNetworkReadyForReconnect: (() -> Unit)? = null
 
+    @Volatile
     private var registered = false
-    private var lastNetworkId: String? = null
+    private var lastPrimaryNetworkId: String? = null
 
     val hasActiveNetworks: Boolean
         get() = activeNetworks.isNotEmpty()
 
+    private fun isValidNonVpnInternet(caps: NetworkCapabilities?): Boolean {
+        if (caps == null) return false
+        return isValidNonVpnFlags(
+            hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            isNotVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+            isVpnTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        )
+    }
+
+    private fun isValidNonVpnFlags(
+        hasInternet: Boolean,
+        isNotVpn: Boolean,
+        isVpnTransport: Boolean
+    ): Boolean = hasInternet && isNotVpn && !isVpnTransport
+
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val id = network.toString()
             val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
-            val isInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
             val isNotVpn = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
-
-            if (isInternet && isNotVpn) {
-                val wasEmpty = activeNetworks.isEmpty()
-                activeNetworks.add(network)
-                _hasInternetCapability.value = true
-                if (wasEmpty) {
-                    AppLogger.info(TAG, "Red subyacente disponible con Internet: $network")
-                    onNetworkReadyForReconnect?.invoke(network)
-                }
-            }
-
-            if (lastNetworkId != null && lastNetworkId != id) {
-                AppLogger.info(TAG, "Cambio de red subyacente detectado ($lastNetworkId -> $id)")
-                onUnderlyingNetworkChanged()
-            }
-            lastNetworkId = id
+            val isVpnTransport = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            evaluateNetworkAvailable(
+                networkId = network.toString(),
+                hasInternet = hasInternet,
+                isNotVpn = isNotVpn,
+                isVpnTransport = isVpnTransport
+            )
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            val isInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            val isNotVpn = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            if (isInternet && isNotVpn) {
-                val wasEmpty = activeNetworks.isEmpty()
-                if (activeNetworks.add(network)) {
-                    _hasInternetCapability.value = true
-                    if (wasEmpty) {
-                        AppLogger.info(TAG, "Capacidades de Internet listas en red: $network")
-                        onNetworkReadyForReconnect?.invoke(network)
-                    }
-                }
-            } else {
-                if (activeNetworks.remove(network) && activeNetworks.isEmpty()) {
-                    _hasInternetCapability.value = false
-                    AppLogger.warn(TAG, "Red $network perdió capacidad de Internet; no quedan redes activas")
-                    onAllNetworksLost?.invoke()
-                }
-            }
+            evaluateCapabilitiesChanged(
+                networkId = network.toString(),
+                hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                isNotVpn = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+                isVpnTransport = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            )
         }
 
         override fun onLost(network: Network) {
-            activeNetworks.remove(network)
-            AppLogger.warn(TAG, "Red subyacente perdida: $network (restantes: ${activeNetworks.size})")
+            evaluateNetworkLost(network.toString())
+        }
+    }
+
+    internal fun evaluateNetworkAvailable(
+        networkId: String,
+        hasInternet: Boolean,
+        isNotVpn: Boolean,
+        isVpnTransport: Boolean
+    ) {
+        if (!isValidNonVpnFlags(hasInternet, isNotVpn, isVpnTransport)) {
+            AppLogger.debug(TAG, "Red ignorada en onAvailable (no válida / VPN): $networkId")
+            return
+        }
+        var becameReady = false
+        var networkSwitched = false
+        synchronized(lock) {
+            val wasEmpty = activeNetworks.isEmpty()
+            activeNetworks.add(networkId)
+            _hasInternetCapability.value = true
+            if (wasEmpty) {
+                becameReady = true
+            } else if (lastPrimaryNetworkId != null && lastPrimaryNetworkId != networkId) {
+                networkSwitched = true
+            }
+            lastPrimaryNetworkId = networkId
+        }
+        if (becameReady) {
+            AppLogger.info(TAG, "Red subyacente disponible con Internet: $networkId")
+            onNetworkReadyForReconnect?.invoke()
+        } else if (networkSwitched) {
+            AppLogger.info(TAG, "Cambio de red subyacente detectado hacia $networkId")
+            onUnderlyingNetworkChanged()
+        }
+    }
+
+    internal fun evaluateCapabilitiesChanged(
+        networkId: String,
+        hasInternet: Boolean,
+        isNotVpn: Boolean,
+        isVpnTransport: Boolean
+    ) {
+        val valid = isValidNonVpnFlags(hasInternet, isNotVpn, isVpnTransport)
+        var becameReady = false
+        var allLost = false
+        synchronized(lock) {
+            if (valid) {
+                val wasEmpty = activeNetworks.isEmpty()
+                if (activeNetworks.add(networkId)) {
+                    _hasInternetCapability.value = true
+                    if (lastPrimaryNetworkId == null) {
+                        lastPrimaryNetworkId = networkId
+                    }
+                    if (wasEmpty) {
+                        becameReady = true
+                    }
+                }
+            } else {
+                if (activeNetworks.remove(networkId) && activeNetworks.isEmpty()) {
+                    _hasInternetCapability.value = false
+                    lastPrimaryNetworkId = null
+                    allLost = true
+                }
+            }
+        }
+        if (becameReady) {
+            AppLogger.info(TAG, "Capacidades de Internet listas en red: $networkId")
+            onNetworkReadyForReconnect?.invoke()
+        } else if (allLost) {
+            AppLogger.warn(TAG, "Red $networkId perdió capacidad de Internet; no quedan redes activas")
+            onAllNetworksLost?.invoke()
+        }
+    }
+
+    internal fun evaluateNetworkLost(networkId: String) {
+        var allLost = false
+        var failedOver = false
+        synchronized(lock) {
+            val removed = activeNetworks.remove(networkId)
             if (activeNetworks.isEmpty()) {
                 _hasInternetCapability.value = false
-                AppLogger.warn(TAG, "TODAS las redes subyacentes se han perdido")
-                onAllNetworksLost?.invoke()
+                lastPrimaryNetworkId = null
+                if (removed) {
+                    allLost = true
+                }
+            } else if (removed && lastPrimaryNetworkId == networkId) {
+                lastPrimaryNetworkId = activeNetworks.firstOrNull()
+                failedOver = lastPrimaryNetworkId != null
             }
+        }
+        if (allLost) {
+            AppLogger.warn(TAG, "TODAS las redes subyacentes se han perdido ($networkId)")
+            onAllNetworksLost?.invoke()
+        } else if (failedOver) {
+            AppLogger.info(TAG, "Red primaria perdida ($networkId); failover hacia $lastPrimaryNetworkId")
+            onUnderlyingNetworkChanged()
         }
     }
 
     fun start() {
         if (registered) return
+        synchronized(lock) {
+            activeNetworks.clear()
+            lastPrimaryNetworkId = null
+            val currentActive = runCatching { connectivityManager.activeNetwork }.getOrNull()
+            val caps = currentActive?.let { net ->
+                runCatching { connectivityManager.getNetworkCapabilities(net) }.getOrNull()
+            }
+            if (currentActive != null && isValidNonVpnInternet(caps)) {
+                val id = currentActive.toString()
+                activeNetworks.add(id)
+                lastPrimaryNetworkId = id
+                _hasInternetCapability.value = true
+            } else {
+                _hasInternetCapability.value = false
+            }
+        }
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -99,6 +197,8 @@ class NetworkMonitor(
         runCatching {
             connectivityManager.registerNetworkCallback(request, callback)
             registered = true
+        }.onFailure { err ->
+            AppLogger.warn(TAG, "No se pudo registrar NetworkCallback: ${err.message}")
         }
     }
 
@@ -106,8 +206,11 @@ class NetworkMonitor(
         if (!registered) return
         runCatching { connectivityManager.unregisterNetworkCallback(callback) }
         registered = false
-        lastNetworkId = null
-        activeNetworks.clear()
+        synchronized(lock) {
+            lastPrimaryNetworkId = null
+            activeNetworks.clear()
+            _hasInternetCapability.value = false
+        }
     }
 
     companion object {

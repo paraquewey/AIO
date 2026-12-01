@@ -7,6 +7,7 @@ import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.TunnelProfile
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
+import com.example.engines.adapter.TunnelTransportHolder
 import com.example.engines.adapter.UdpRelaySession
 import com.example.engines.ssh.SshTunnelEngine
 import kotlinx.coroutines.CancellationException
@@ -47,6 +48,7 @@ import java.security.cert.X509Certificate
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 import javax.net.ssl.HostnameVerifier
@@ -62,10 +64,18 @@ class DnsManager(
     internal val dohSslSocketFactoryOverride: SSLSocketFactory? = null,
     internal val dohTrustManagerOverride: X509TrustManager? = null,
     initialSmartCacheEnabled: Boolean = true,
-    private val onDnsTelemetry: ((dnsLatencyMs: Long?, isTimeout: Boolean, fallbackActive: Boolean) -> Unit)? = null
+    private val onDnsTelemetry: ((dnsLatencyMs: Long?, isTimeout: Boolean, fallbackActive: Boolean) -> Unit)? = null,
+    transportHolder: TunnelTransportHolder? = null
 ) : Closeable {
     @Volatile
     private var smartCacheEnabled: Boolean = initialSmartCacheEnabled
+
+    @Volatile
+    private var transportHolderRef: TunnelTransportHolder? = transportHolder
+
+    fun attachTransportHolder(holder: TunnelTransportHolder?) {
+        transportHolderRef = holder
+    }
 
     fun updateTuning(config: EngineTuningConfig) {
         smartCacheEnabled = config.smartDnsCacheEnabled
@@ -214,22 +224,30 @@ class DnsManager(
 
     private inner class PersistentTcpDnsSession(
         private val dnsIp: String,
-        private val engine: TunnelEngine
+        private val engine: TunnelEngine,
+        private val sessionEpoch: Long
     ) : Closeable {
         private val connectMutex = Mutex()
         private val writeMutex = Mutex()
         private val inFlightLock = Any()
         private val inFlightQueries = HashMap<Int, PendingDnsQuery>()
         private val txIdCursor = AtomicInteger(Random.nextInt(1, 0xFFFF))
+        private val closedFlag = AtomicBoolean(false)
 
         @Volatile
         private var activeStream: TunnelStream? = null
+        @Volatile
+        private var activeReaderStream: TunnelStream? = null
         private var readerJob: Job? = null
         private var hasEverConnected = false
         private var consecutiveTransportFailures = 0
         private var nextReconnectAllowedAtMs = 0L
+        private var queriesSentOnCurrentStream = 0
 
         suspend fun query(queryBytes: ByteArray, timeoutMs: Long): PersistentQueryOutcome {
+            if (closedFlag.get()) {
+                return PersistentQueryOutcome.Error("Sesión DNS cerrada por cambio de época", countsTowardBreaker = false)
+            }
             if (queryBytes.size < 12) {
                 return PersistentQueryOutcome.Error("Consulta DNS inválida (<12 bytes)", countsTowardBreaker = false)
             }
@@ -238,7 +256,7 @@ class DnsManager(
 
             // Allow at most 1 controlled retry ONLY if an already-reused stream closed cleanly mid-flight
             var attempt = 0
-            while (attempt < 2) {
+            while (attempt < 2 && !closedFlag.get()) {
                 attempt++
                 val remainingMs = deadlineMs - System.currentTimeMillis()
                 if (remainingMs <= 0L) {
@@ -251,7 +269,7 @@ class DnsManager(
                 if (currentStream == null) {
                     return PersistentQueryOutcome.Error(
                         "No se pudo abrir canal DNS-over-TCP hacia $dnsIp:53",
-                        countsTowardBreaker = true
+                        countsTowardBreaker = !closedFlag.get() && (transportHolderRef?.isEpochActive(sessionEpoch) != false)
                     )
                 }
 
@@ -280,6 +298,10 @@ class DnsManager(
                         val out = currentStream.outputStream
                         out.write(framed)
                         out.flush()
+                        if (activeReaderStream !== currentStream && !closedFlag.get()) {
+                            activeReaderStream = currentStream
+                            startReaderLoop(currentStream)
+                        }
                     }
                 } catch (ce: CancellationException) {
                     removeInFlightQuery(pending)
@@ -312,7 +334,7 @@ class DnsManager(
                     }
                     return PersistentQueryOutcome.Error(
                         err.message ?: err.javaClass.simpleName,
-                        countsTowardBreaker = err !is DnsInvalidResponseException
+                        countsTowardBreaker = err !is DnsInvalidResponseException && err !is DnsSessionInvalidatedException
                     )
                 }
 
@@ -330,10 +352,12 @@ class DnsManager(
         }
 
         private suspend fun ensureStreamConnected(budgetMs: Long): Pair<TunnelStream?, Boolean> {
+            if (closedFlag.get()) return null to false
             activeStream?.let { existing ->
                 return existing to true
             }
             return connectMutex.withLock {
+                if (closedFlag.get()) return@withLock null to false
                 activeStream?.let { existing ->
                     return@withLock existing to true
                 }
@@ -341,9 +365,15 @@ class DnsManager(
                 if (now < nextReconnectAllowedAtMs) {
                     return@withLock null to false
                 }
+                val holder = transportHolderRef
+                if (holder != null && (!holder.isEpochActive(sessionEpoch) || holder.currentEngine !== engine)) {
+                    return@withLock null to false
+                }
                 val opened = runCatching {
                     withTimeoutOrNull(budgetMs.coerceAtLeast(300L)) {
-                        if (engine is SshTunnelEngine) {
+                        if (holder != null) {
+                            holder.openControlTcpTunnel(dnsIp, 53, budgetMs.toInt())
+                        } else if (engine is SshTunnelEngine) {
                             engine.openControlTcpTunnel(dnsIp, 53)
                         } else {
                             engine.openTcpTunnel(dnsIp, 53)
@@ -352,22 +382,35 @@ class DnsManager(
                 }.getOrNull()
 
                 if (opened == null) {
-                    consecutiveTransportFailures++
-                    val backoffMs = computeReconnectBackoffMs(consecutiveTransportFailures)
-                    nextReconnectAllowedAtMs = System.currentTimeMillis() + backoffMs
+                    if (holder == null || holder.isEpochActive(sessionEpoch)) {
+                        consecutiveTransportFailures++
+                        if (consecutiveTransportFailures >= CIRCUIT_BREAKER_THRESHOLD) {
+                            val backoffMs = computeReconnectBackoffMs(
+                                consecutiveTransportFailures - CIRCUIT_BREAKER_THRESHOLD + 1
+                            )
+                            nextReconnectAllowedAtMs = System.currentTimeMillis() + backoffMs
+                        }
+                    }
+                    return@withLock null to false
+                }
+                if (closedFlag.get()) {
+                    runCatching { opened.close() }
                     return@withLock null to false
                 }
 
                 consecutiveTransportFailures = 0
                 nextReconnectAllowedAtMs = 0L
+                synchronized(inFlightLock) {
+                    queriesSentOnCurrentStream = 0
+                }
+                activeReaderStream = null
                 activeStream = opened
                 if (hasEverConnected) {
-                    AppLogger.info(TAG, "DNS_CHANNEL_RECONNECTED ($dnsIp:53)")
+                    AppLogger.info(TAG, "DNS_CHANNEL_RECONNECTED ($dnsIp:53, epoch=$sessionEpoch)")
                 } else {
                     hasEverConnected = true
-                    AppLogger.info(TAG, "DNS_PRIMARY_CONNECTED ($dnsIp:53)")
+                    AppLogger.info(TAG, "DNS_PRIMARY_CONNECTED ($dnsIp:53, epoch=$sessionEpoch)")
                 }
-                startReaderLoop(opened)
                 opened to false
             }
         }
@@ -414,25 +457,35 @@ class DnsManager(
         private fun dispatchResponseFrame(body: ByteArray) {
             if (body.size < 12) return
             val wireTxId = ((body[0].toInt() and 0xFF) shl 8) or (body[1].toInt() and 0xFF)
+            var matchedExact = false
             val pending = synchronized(inFlightLock) {
-                val candidate = inFlightQueries[wireTxId] ?: return
-                val respQdCount = ((body[4].toInt() and 0xFF) shl 8) or (body[5].toInt() and 0xFF)
-                if (candidate.questionKey != null && respQdCount >= 1) {
-                    val respQ = parseDnsQuestion(body)
-                    if (respQ != null && respQ != candidate.questionKey) {
-                        // Question mismatch: ignore mismatched frame or fail explicitly
-                        inFlightQueries.remove(wireTxId)
-                        candidate.deferred.completeExceptionally(
-                            DnsInvalidResponseException("Respuesta DNS no coincide con la pregunta ($dnsIp:53)")
-                        )
-                        return
+                val isPipelinedOrReused = queriesSentOnCurrentStream > 1 || inFlightQueries.size > 1
+                val candidate = inFlightQueries[wireTxId]
+                if (candidate != null) {
+                    matchedExact = true
+                    val respQdCount = ((body[4].toInt() and 0xFF) shl 8) or (body[5].toInt() and 0xFF)
+                    if (isPipelinedOrReused && candidate.questionKey != null && respQdCount >= 1) {
+                        val respQ = parseDnsQuestion(body)
+                        if (respQ != null && respQ != candidate.questionKey) {
+                            inFlightQueries.remove(wireTxId)
+                            candidate.deferred.completeExceptionally(
+                                DnsInvalidResponseException("Respuesta DNS no coincide con la pregunta ($dnsIp:53)")
+                            )
+                            return
+                        }
                     }
+                    inFlightQueries.remove(wireTxId)
+                    candidate
+                } else if (!isPipelinedOrReused && inFlightQueries.size == 1) {
+                    val sole = inFlightQueries.values.first()
+                    inFlightQueries.remove(sole.wireTxId)
+                    sole
+                } else {
+                    return
                 }
-                inFlightQueries.remove(wireTxId)
-                candidate
             }
 
-            if (pending.wireTxId != pending.originalTxId) {
+            if (!matchedExact || pending.wireTxId != pending.originalTxId) {
                 body[0] = ((pending.originalTxId ushr 8) and 0xFF).toByte()
                 body[1] = (pending.originalTxId and 0xFF).toByte()
             }
@@ -475,6 +528,9 @@ class DnsManager(
             if (activeStream === stream) {
                 activeStream = null
             }
+            if (activeReaderStream === stream) {
+                activeReaderStream = null
+            }
             runCatching { stream.close() }
             return synchronized(inFlightLock) {
                 if (inFlightQueries.isEmpty()) {
@@ -506,6 +562,7 @@ class DnsManager(
                     deferred = CompletableDeferred()
                 )
                 inFlightQueries[wireTxId] = pending
+                queriesSentOnCurrentStream++
                 return pending
             }
         }
@@ -520,22 +577,26 @@ class DnsManager(
         }
 
         override fun close() {
+            if (!closedFlag.compareAndSet(false, true)) return
             readerJob?.cancel()
             readerJob = null
             val streamToClose = activeStream
             activeStream = null
+            activeReaderStream = null
             runCatching { streamToClose?.close() }
             val pending = synchronized(inFlightLock) {
                 val list = inFlightQueries.values.toList()
                 inFlightQueries.clear()
                 list
             }
-            pending.forEach { it.deferred.cancel() }
+            val err = DnsSessionInvalidatedException("Sesión DNS invalidada por cambio de época ($sessionEpoch)")
+            pending.forEach { it.deferred.completeExceptionally(err) }
         }
     }
 
     private class DnsPendingEofException(message: String) : IOException(message)
     private class DnsInvalidResponseException(message: String) : IOException(message)
+    private class DnsSessionInvalidatedException(message: String) : IOException(message)
 
     private val cacheLock = Any()
     private val dnsCache = object : LinkedHashMap<String, CachedDnsEntry>(MAX_DNS_CACHE_ENTRIES, 0.75f, true) {
@@ -549,6 +610,7 @@ class DnsManager(
     private val tcpSessions = HashMap<String, PersistentTcpDnsSession>()
     private val circuitBreakers = ConcurrentHashMap<String, ResolverCircuitBreaker>()
     private var activeSessionEngine: TunnelEngine? = null
+    private var activeSessionEpoch: Long = -1L
     private val dohBridgeInFlightHosts = ThreadLocal.withInitial { HashSet<String>() }
     private val bridgeLock = Any()
 
@@ -593,18 +655,20 @@ class DnsManager(
     fun cacheSize(): Int = synchronized(cacheLock) { dnsCache.size }
 
     private fun getOrCreatePersistentSession(dnsIp: String, engine: TunnelEngine): PersistentTcpDnsSession {
+        val currentEpoch = transportHolderRef?.currentEpoch ?: 0L
         val oldToClose: List<PersistentTcpDnsSession>
         val session: PersistentTcpDnsSession
         synchronized(sessionsLock) {
-            if (activeSessionEngine !== engine) {
+            if (activeSessionEngine !== engine || activeSessionEpoch != currentEpoch) {
                 oldToClose = tcpSessions.values.toList()
                 tcpSessions.clear()
                 activeSessionEngine = engine
+                activeSessionEpoch = currentEpoch
             } else {
                 oldToClose = emptyList()
             }
             session = tcpSessions.getOrPut(dnsIp) {
-                PersistentTcpDnsSession(dnsIp = dnsIp, engine = engine)
+                PersistentTcpDnsSession(dnsIp = dnsIp, engine = engine, sessionEpoch = currentEpoch)
             }
         }
         oldToClose.forEach { runCatching { it.close() } }
@@ -625,7 +689,7 @@ class DnsManager(
             }
             closeTunnelClientsLocked()
 
-            val bridge = TunnelSocketBridge(engine)
+            val bridge = TunnelSocketBridge(engine, transportHolderRef)
             val socketFactory = bridge.createSocketFactory()
             val tunnelDns = object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> =
@@ -688,7 +752,7 @@ class DnsManager(
         if (!knownIps.isNullOrEmpty()) {
             return knownIps.map { ip -> ipv4ToInetAddress(clean, ip) }
         }
-        val activeHosts = dohBridgeInFlightHosts.get()
+        val activeHosts = dohBridgeInFlightHosts.get() ?: HashSet<String>().also { dohBridgeInFlightHosts.set(it) }
         val normalizedHost = clean.lowercase()
         if (!activeHosts.add(normalizedHost)) {
             throw IOException("Recursión DNS bloqueada para '$clean'")
@@ -736,6 +800,7 @@ class DnsManager(
             val list = tcpSessions.values.toList()
             tcpSessions.clear()
             activeSessionEngine = null
+            activeSessionEpoch = newEpoch
             list
         }
         toClose.forEach { runCatching { it.close() } }
@@ -749,6 +814,7 @@ class DnsManager(
         AppLogger.info("DnsManager", "onTransportRestored epoch=$newEpoch engine=${newEngine.engineName}")
         synchronized(sessionsLock) {
             activeSessionEngine = newEngine
+            activeSessionEpoch = newEpoch
         }
     }
 

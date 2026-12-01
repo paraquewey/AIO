@@ -1,12 +1,14 @@
 package com.example.vpn.tun
 
 import android.os.ParcelFileDescriptor
+import com.example.core.connection.TrafficStallWatchdog
 import com.example.core.stats.StatisticsManager
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.TunEngineMode
 import com.example.domain.models.TunnelProfile
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelTransportHolder
+import com.example.engines.ssh.UdpgwState
 
 class KotlinTunBackend(
     private val profile: TunnelProfile,
@@ -17,7 +19,8 @@ class KotlinTunBackend(
     private val initialTuning: EngineTuningConfig,
     private val onUdpgwStatusChanged: ((Boolean) -> Unit)? = null,
     private val onThroughputSample: ((Long) -> Unit)? = null,
-    private val transportHolder: TunnelTransportHolder? = null
+    private val transportHolder: TunnelTransportHolder? = null,
+    private var watchdog: TrafficStallWatchdog? = null
 ) : TunPacketBackend {
 
     override val backendName: String = "Kotlin TUN (TunPacketRouter)"
@@ -38,7 +41,8 @@ class KotlinTunBackend(
                 initialTuning = initialTuning,
                 onUdpgwStatusChanged = onUdpgwStatusChanged,
                 onThroughputSample = onThroughputSample,
-                transportHolder = transportHolder
+                transportHolder = transportHolder,
+                trafficStallWatchdog = watchdog
             )
             router = instance
             instance.start()
@@ -53,6 +57,13 @@ class KotlinTunBackend(
             )
         }
     }
+
+    override fun attachWatchdog(watchdog: TrafficStallWatchdog?) {
+        this.watchdog = watchdog
+        router?.attachWatchdog(watchdog)
+    }
+
+    override fun currentUdpgwState(): UdpgwState = router?.currentUdpgwState() ?: UdpgwState.UNKNOWN
 
     override fun updateTuning(config: EngineTuningConfig) {
         router?.updateTuning(config)

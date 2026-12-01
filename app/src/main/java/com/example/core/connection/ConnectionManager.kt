@@ -8,20 +8,19 @@ import com.example.core.logger.AppLogger
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.SshHostKeyChallenge
 import com.example.domain.repositories.SettingsRepository
+import com.example.engines.adapter.TransportHealthState
 import com.example.engines.adapter.TunnelEngine
+import com.example.engines.adapter.TunnelTransportHolder
 import com.example.vpn.service.AioVpnService
 import com.example.vpn.tun.DnsManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 
 class ConnectionManager(
     private val appContext: Context,
@@ -29,8 +28,28 @@ class ConnectionManager(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    val transportHolder = TunnelTransportHolder(0L)
+
+    @Volatile
+    var hasValidConnectivityProvider: () -> Boolean = { true }
+
+    @Volatile
+    var onStopWatchdogRequested: (() -> Unit)? = null
+
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+    val reconnectCoordinator: ReconnectCoordinator = ReconnectCoordinator(
+        scope = scope,
+        hasValidConnectivity = { hasValidConnectivityProvider() },
+        shouldAutoReconnect = {
+            runCatching {
+                settingsRepository?.settings?.first()?.keepTryingToConnect
+            }.getOrNull() ?: true
+        },
+        onStateUpdate = { state -> _connectionState.value = state },
+        onStopWatchdog = { onStopWatchdogRequested?.invoke() }
+    )
 
     private val _pendingHostKeyChallenge = MutableStateFlow<SshHostKeyChallenge?>(null)
     val pendingHostKeyChallenge: StateFlow<SshHostKeyChallenge?> = _pendingHostKeyChallenge.asStateFlow()
@@ -42,32 +61,47 @@ class ConnectionManager(
     val activeLocalSocksPort: StateFlow<Int?> = _activeLocalSocksPort.asStateFlow()
 
     @Volatile
-    var activeEngine: TunnelEngine? = null
-        private set
+    private var _activeEngine: TunnelEngine? = null
+    val activeEngine: TunnelEngine?
+        get() = transportHolder.currentEngine ?: _activeEngine
 
     @Volatile
-    var activeDnsConfig: DnsManager.ResolvedDnsConfig? = null
-        private set
+    private var _activeDnsConfig: DnsManager.ResolvedDnsConfig? = null
+    val activeDnsConfig: DnsManager.ResolvedDnsConfig?
+        get() = transportHolder.currentDnsConfig ?: _activeDnsConfig
 
-    @Volatile
-    var userRequestedStop: Boolean = false
-        private set
+    val userRequestedStop: Boolean
+        get() = reconnectCoordinator.isUserStopped
 
-    private var retryAttempt: Int = 0
-    private var reconnectJob: Job? = null
     private var hostKeyDecisionDeferred: CompletableDeferred<Boolean>? = null
 
-    fun setActiveTunnel(engine: TunnelEngine?, dnsConfig: DnsManager.ResolvedDnsConfig?) {
-        activeEngine = engine
-        activeDnsConfig = dnsConfig
+    fun setActiveTunnel(
+        engine: TunnelEngine?,
+        dnsConfig: DnsManager.ResolvedDnsConfig?,
+        epoch: Long = reconnectCoordinator.currentEpoch
+    ) {
+        _activeEngine = engine
+        _activeDnsConfig = dnsConfig
+        if (engine != null) {
+            val activeGen = transportHolder.activeGeneration()
+            if (activeGen.state != TransportHealthState.ACTIVE ||
+                activeGen.epoch != epoch ||
+                activeGen.engine !== engine
+            ) {
+                transportHolder.activate(engine, epoch, dnsConfig)
+            }
+        }
         _activeLocalSocksPort.value = engine?.getLocalSocksPort()?.takeIf { it in 1..65535 }
     }
 
-    fun clearActiveTunnel() {
-        activeEngine = null
-        activeDnsConfig = null
+    fun clearActiveTunnel(epoch: Long = reconnectCoordinator.currentEpoch) {
+        _activeEngine = null
+        _activeDnsConfig = null
         _wifiProxyActivePort.value = null
         _activeLocalSocksPort.value = null
+        if (transportHolder.currentState != TransportHealthState.STOPPED) {
+            transportHolder.markStopped(epoch)
+        }
     }
 
     fun setWifiProxyActivePort(port: Int?) {
@@ -81,7 +115,14 @@ class ConnectionManager(
     fun currentLocalSocksPort(): Int? {
         val state = _connectionState.value
         if (state !is ConnectionState.Connected) return null
-        return _activeLocalSocksPort.value?.takeIf { it in 1..65535 }
+        val gen = transportHolder.activeGeneration()
+        val holderPort = if (gen.state == TransportHealthState.ACTIVE) {
+            gen.engine?.getLocalSocksPort()?.takeIf { it in 1..65535 }
+        } else {
+            null
+        }
+        return holderPort
+            ?: _activeLocalSocksPort.value?.takeIf { it in 1..65535 }
             ?: activeEngine?.getLocalSocksPort()?.takeIf { it in 1..65535 }
     }
 
@@ -89,10 +130,10 @@ class ConnectionManager(
         _connectionState.value = state
     }
 
-    fun resetRetryCounter() {
-        retryAttempt = 0
-        reconnectJob?.cancel()
-        reconnectJob = null
+    fun setStateIfEpochMatches(expectedEpoch: Long, state: ConnectionState): Boolean {
+        return reconnectCoordinator.runIfEpochMatches(expectedEpoch) {
+            _connectionState.value = state
+        }
     }
 
     fun reportError(message: String) {
@@ -108,18 +149,16 @@ class ConnectionManager(
     fun prepareVpnIntent(): Intent? = VpnService.prepare(appContext)
 
     fun startVpn(profileId: String) {
-        userRequestedStop = false
-        retryAttempt = 0
-        reconnectJob?.cancel()
-        reconnectJob = null
-        AppLogger.info(TAG, "Solicitando inicio de AioVpnService para perfil $profileId")
-        launchVpnServiceConnect(profileId)
+        val newEpoch = reconnectCoordinator.onExplicitConnect(profileId, "Túnel")
+        AppLogger.info(TAG, "Solicitando inicio de AioVpnService para perfil $profileId (epoch=$newEpoch)")
+        launchVpnServiceConnect(profileId, newEpoch)
     }
 
-    private fun launchVpnServiceConnect(profileId: String) {
+    private fun launchVpnServiceConnect(profileId: String, expectedEpoch: Long) {
         val intent = Intent(appContext, AioVpnService::class.java).apply {
             action = AioVpnService.ACTION_CONNECT
             putExtra(AioVpnService.EXTRA_PROFILE_ID, profileId)
+            putExtra(AioVpnService.EXTRA_EXPECTED_EPOCH, expectedEpoch)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             appContext.startForegroundService(intent)
@@ -129,10 +168,7 @@ class ConnectionManager(
     }
 
     fun stopVpn() {
-        userRequestedStop = true
-        retryAttempt = 0
-        reconnectJob?.cancel()
-        reconnectJob = null
+        reconnectCoordinator.onManualDisconnect("Desconectado por el usuario")
         AppLogger.info(TAG, "Solicitando desconexión de AioVpnService")
         val intent = Intent(appContext, AioVpnService::class.java).apply {
             action = AioVpnService.ACTION_DISCONNECT
@@ -141,18 +177,18 @@ class ConnectionManager(
     }
 
     fun markUserStopped() {
-        userRequestedStop = true
-        retryAttempt = 0
-        reconnectJob?.cancel()
-        reconnectJob = null
+        reconnectCoordinator.onManualDisconnect("Detenido por el usuario")
     }
 
     suspend fun handleUnexpectedDisconnectOrFailure(
         profileId: String?,
         profileName: String,
-        reason: String
+        reason: String,
+        expectedEpoch: Long? = null,
+        initialFailure: Boolean = true,
+        reconnectReason: ReconnectReason = ReconnectReason.CONNECTION_FAILED
     ) {
-        if (userRequestedStop) {
+        if (reconnectCoordinator.isUserStopped) {
             _connectionState.value = ConnectionState.Disconnected
             return
         }
@@ -161,26 +197,17 @@ class ConnectionManager(
         }.getOrNull() ?: true
 
         if (!keepTrying || profileId == null) {
-            retryAttempt = 0
             _connectionState.value = ConnectionState.Error(reason, recoverable = true)
             return
         }
 
-        retryAttempt++
-        val attemptNow = retryAttempt
-        _connectionState.value = ConnectionState.Reconnecting(
+        reconnectCoordinator.requestReconnect(
+            reason = reconnectReason,
+            expectedEpoch = expectedEpoch,
+            profileId = profileId,
             profileName = profileName,
-            attempt = attemptNow,
-            reason = reason
+            initialFailure = initialFailure
         )
-        AppLogger.warn(TAG, "Reintento automático #$attemptNow en 2.5 s ($reason)")
-        reconnectJob?.cancel()
-        reconnectJob = scope.launch {
-            delay(AUTO_RETRY_DELAY_MS)
-            if (!userRequestedStop) {
-                launchVpnServiceConnect(profileId)
-            }
-        }
     }
 
     suspend fun requestSshHostKeyConfirmation(challenge: SshHostKeyChallenge): Boolean {
@@ -201,6 +228,5 @@ class ConnectionManager(
 
     companion object {
         private const val TAG = "ConnectionManager"
-        private const val AUTO_RETRY_DELAY_MS = 2_500L
     }
 }

@@ -2,6 +2,7 @@ package com.example.vpn.tun
 
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
+import com.example.engines.adapter.TunnelTransportHolder
 import kotlinx.coroutines.runBlocking
 import java.io.Closeable
 import java.io.IOException
@@ -28,7 +29,8 @@ import javax.net.SocketFactory
  * (BAD_RECORD_MAC / BAD_DECRYPT) caused by concurrent or unbuffered stream access.
  */
 class TunnelSocketBridge(
-    val engine: TunnelEngine
+    val engine: TunnelEngine,
+    private val transportHolder: TunnelTransportHolder? = null
 ) : Closeable {
 
     private data class PendingBridge(
@@ -190,7 +192,14 @@ class TunnelSocketBridge(
             if (targetPort !in 1..65535) throw IOException("Puerto destino inválido: $targetPort")
 
             val stream = try {
-                runBlocking { engine.openTcpTunnel(targetHost, targetPort) }
+                runBlocking {
+                    val holder = transportHolder
+                    if (holder != null && holder.currentEngine === engine) {
+                        holder.openTcpTunnel(targetHost, targetPort)
+                    } else {
+                        engine.openTcpTunnel(targetHost, targetPort)
+                    }
+                }
             } catch (t: Throwable) {
                 throw IOException("Error abriendo canal en túnel hacia $targetHost:$targetPort: ${t.message}", t)
             }
