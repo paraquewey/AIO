@@ -38,6 +38,17 @@ enum class TunEngineMode(val label: String, val subtitle: String) {
     )
 }
 
+enum class TunReconnectPolicy(val label: String, val subtitle: String) {
+    RELEASE_VPN(
+        label = "Liberar y reconstruir VPN (Predeterminado)",
+        subtitle = "Cierra la interfaz TUN y la reconstruye limpiamente. Obligatorio con motor Hev Nativo."
+    ),
+    KEEP_VPN(
+        label = "Conservar interfaz VPN (Hot-Swap)",
+        subtitle = "Mantiene la interfaz TUN activa durante micro-cortes SSH en Kotlin TUN, evitando parpadeos de conexión."
+    )
+}
+
 data class EngineTuningConfig(
     val transferBufferKb: Int = 16,
     val immediateFlush: Boolean = true,
@@ -130,6 +141,7 @@ data class AppSettings(
     val tunQueueCapacity: Int = 64,
     val smartDnsCacheEnabled: Boolean = true,
     val tunEngineMode: TunEngineMode = TunEngineMode.KOTLIN_TUN,
+    val tunReconnectPolicy: TunReconnectPolicy = TunReconnectPolicy.RELEASE_VPN,
     // Remote Encrypted Catalog Sync & Auto-Update State
     val lastAssignedServerNumber: Int = 0,
     val catalogSyncUrl: String = AppBuildMode.DEFAULT_RAW_CATALOG_URL,
@@ -139,6 +151,13 @@ data class AppSettings(
     val lastCatalogAnnouncement: String = "",
     val dismissedUpdateVersionCode: Int = 0
 ) {
+    fun effectiveTunReconnectPolicy(): TunReconnectPolicy =
+        if (tunEngineMode == TunEngineMode.HEV_NATIVE) {
+            TunReconnectPolicy.RELEASE_VPN
+        } else {
+            tunReconnectPolicy
+        }
+
     fun toEngineTuningConfig(): EngineTuningConfig = EngineTuningConfig(
         transferBufferKb = transferBufferKb,
         immediateFlush = immediateFlush,
@@ -213,7 +232,8 @@ data class AppSettings(
         adaptiveAutoTuningEnabled = true,
         bypassLan = true,
         strictTlsVerification = true,
-        tunEngineMode = TunEngineMode.KOTLIN_TUN
+        tunEngineMode = TunEngineMode.KOTLIN_TUN,
+        tunReconnectPolicy = TunReconnectPolicy.RELEASE_VPN
     )
 
     fun restoreFactoryUiDefaults(): AppSettings = copy(

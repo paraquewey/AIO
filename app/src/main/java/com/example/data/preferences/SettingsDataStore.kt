@@ -19,6 +19,7 @@ import com.example.domain.models.FontColorMode
 import com.example.domain.models.NetworkPreset
 import com.example.domain.models.TextureScaleMode
 import com.example.domain.models.TunEngineMode
+import com.example.domain.models.TunReconnectPolicy
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.WeakHashMap
@@ -108,6 +109,7 @@ class SettingsDataStore(private val context: Context) {
         val TUN_QUEUE_CAPACITY = intPreferencesKey("tun_queue_capacity")
         val SMART_DNS_CACHE_ENABLED = booleanPreferencesKey("smart_dns_cache_enabled")
         val TUN_ENGINE_MODE = stringPreferencesKey("tun_engine_mode")
+        val TUN_RECONNECT_POLICY = stringPreferencesKey("tun_reconnect_policy")
 
         // Remote Catalog Sync & Auto-Update
         val LAST_ASSIGNED_SERVER_NUMBER = intPreferencesKey("last_assigned_server_number")
@@ -192,6 +194,9 @@ class SettingsDataStore(private val context: Context) {
         tunEngineMode = prefs[Keys.TUN_ENGINE_MODE]?.let {
             runCatching { TunEngineMode.valueOf(it) }.getOrNull()
         } ?: TunEngineMode.KOTLIN_TUN,
+        tunReconnectPolicy = prefs[Keys.TUN_RECONNECT_POLICY]?.let {
+            runCatching { TunReconnectPolicy.valueOf(it) }.getOrNull()
+        } ?: TunReconnectPolicy.RELEASE_VPN,
         lastAssignedServerNumber = (prefs[Keys.LAST_ASSIGNED_SERVER_NUMBER] ?: 0).coerceAtLeast(0),
         catalogSyncUrl = prefs[Keys.CATALOG_SYNC_URL]?.takeIf { it.isNotBlank() } ?: AppBuildMode.DEFAULT_RAW_CATALOG_URL,
         catalogEtag = prefs[Keys.CATALOG_ETAG]?.takeIf { it.isNotBlank() },
@@ -304,6 +309,7 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.TUN_QUEUE_CAPACITY] = updated.tunQueueCapacity
             prefs[Keys.SMART_DNS_CACHE_ENABLED] = updated.smartDnsCacheEnabled
             prefs[Keys.TUN_ENGINE_MODE] = updated.tunEngineMode.name
+            prefs[Keys.TUN_RECONNECT_POLICY] = updated.tunReconnectPolicy.name
 
             prefs[Keys.LAST_ASSIGNED_SERVER_NUMBER] = updated.lastAssignedServerNumber.coerceAtLeast(0)
             prefs[Keys.CATALOG_SYNC_URL] = updated.catalogSyncUrl.ifBlank { AppBuildMode.DEFAULT_RAW_CATALOG_URL }

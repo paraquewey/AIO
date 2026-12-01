@@ -6,6 +6,7 @@ import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.TunEngineMode
 import com.example.domain.models.TunnelProfile
 import com.example.engines.adapter.TunnelEngine
+import com.example.engines.adapter.TunnelTransportHolder
 
 class KotlinTunBackend(
     private val profile: TunnelProfile,
@@ -15,7 +16,8 @@ class KotlinTunBackend(
     private val statisticsManager: StatisticsManager,
     private val initialTuning: EngineTuningConfig,
     private val onUdpgwStatusChanged: ((Boolean) -> Unit)? = null,
-    private val onThroughputSample: ((Long) -> Unit)? = null
+    private val onThroughputSample: ((Long) -> Unit)? = null,
+    private val transportHolder: TunnelTransportHolder? = null
 ) : TunPacketBackend {
 
     override val backendName: String = "Kotlin TUN (TunPacketRouter)"
@@ -35,7 +37,8 @@ class KotlinTunBackend(
                 statisticsManager = statisticsManager,
                 initialTuning = initialTuning,
                 onUdpgwStatusChanged = onUdpgwStatusChanged,
-                onThroughputSample = onThroughputSample
+                onThroughputSample = onThroughputSample,
+                transportHolder = transportHolder
             )
             router = instance
             instance.start()
@@ -53,6 +56,14 @@ class KotlinTunBackend(
 
     override fun updateTuning(config: EngineTuningConfig) {
         router?.updateTuning(config)
+    }
+
+    override fun onTransportReconnecting(newEpoch: Long) {
+        router?.onTransportReconnecting(newEpoch)
+    }
+
+    override fun onTransportRestored(newEpoch: Long, newEngine: TunnelEngine) {
+        router?.onTransportRestored(newEpoch, newEngine)
     }
 
     override suspend fun stop() {

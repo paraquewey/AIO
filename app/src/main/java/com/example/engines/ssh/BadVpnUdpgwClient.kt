@@ -1,6 +1,7 @@
 package com.example.engines.ssh
 
 import com.example.core.logger.AppLogger
+import com.example.engines.adapter.TransportDropCause
 import com.example.engines.adapter.TunnelStream
 import com.example.engines.adapter.UdpPacketResult
 import com.example.engines.adapter.UdpRelayInboundPacket
@@ -28,6 +29,22 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+enum class UdpgwState {
+    UNKNOWN,
+    CONNECTING,
+    AVAILABLE,
+    TEMPORARILY_UNAVAILABLE,
+    UNAVAILABLE
+}
+
+sealed interface UdpgwProbeResult {
+    data class Success(val relay: UdpRelaySession) : UdpgwProbeResult
+    data class ServerRefused(val reason: String) : UdpgwProbeResult
+    data class Timeout(val reason: String) : UdpgwProbeResult
+    data class TransportDead(val cause: TransportDropCause, val reason: String) : UdpgwProbeResult
+    data class Error(val reason: String) : UdpgwProbeResult
+}
+
 /**
  * BadVPN UDPGW client protocol implementation over an SSH `direct-tcpip` TCP stream
  * (typically targeting 127.0.0.1:7300 on the remote SSH server).
@@ -41,7 +58,9 @@ import java.util.concurrent.atomic.AtomicInteger
  *   - uint8[]   UDP payload
  */
 class BadVpnUdpgwClient(
-    private val openChannel: suspend () -> TunnelStream
+    val generationId: Long = 0L,
+    private val openChannel: suspend () -> TunnelStream,
+    private val onDisconnected: ((reason: String, generationId: Long) -> Unit)? = null
 ) : UdpRelaySession {
 
     data class ClientFlowKey(
@@ -75,7 +94,13 @@ class BadVpnUdpgwClient(
     private var readerJob: Job? = null
     private var keepAliveJob: Job? = null
 
-    suspend fun connectInitial(): Boolean {
+    suspend fun connectInitial(initialStream: TunnelStream? = null): Boolean {
+        if (initialStream != null) {
+            stream = initialStream
+            startReaderLoop(initialStream)
+            startKeepAliveLoop()
+            return true
+        }
         return ensureConnected() != null
     }
 
@@ -98,7 +123,8 @@ class BadVpnUdpgwClient(
         payload: ByteArray,
         isDns: Boolean
     ) {
-        if (closed.get() || payload.isEmpty()) return
+        if (closed.get()) throw IOException("Canal UDPGW cerrado (gen=$generationId)")
+        if (payload.isEmpty()) return
         val activeStream = ensureConnected() ?: throw IOException("Canal UDPGW no conectado.")
         val connId = getOrCreateConnId(ClientFlowKey(srcClientIp, srcClientPort))
         val flags = if (isDns) FLAG_DNS else 0
@@ -199,14 +225,35 @@ class BadVpnUdpgwClient(
                         inboundChannel.trySend(pkt)
                     }
                 }
-            } catch (_: Throwable) {
-            } finally {
-                if (stream === activeStream) {
-                    stream = null
-                }
-                runCatching { activeStream.close() }
+                handleReaderDisconnect(activeStream, null)
+            } catch (t: Throwable) {
+                handleReaderDisconnect(activeStream, t)
             }
         }
+    }
+
+    private fun handleReaderDisconnect(activeStream: TunnelStream, cause: Throwable?) {
+        if (!closed.compareAndSet(false, true)) return
+        val reason = cause?.message ?: "EOF en canal UDPGW"
+        AppLogger.info(TAG, "UDPGW_READER_DISCONNECT gen=$generationId: $reason")
+
+        if (stream === activeStream) {
+            stream = null
+        }
+        runCatching { activeStream.close() }
+        keepAliveJob?.cancel()
+
+        val pendingList = pendingDnsByConnId.values.toList()
+        pendingDnsByConnId.clear()
+        pendingList.forEach {
+            it.completeExceptionally(IOException("Canal UDPGW desconectado: $reason"))
+        }
+
+        inboundChannel.close(cause ?: EOFException(reason))
+        flowToConnId.clear()
+        connIdToFlow.clear()
+
+        onDisconnected?.invoke(reason, generationId)
     }
 
     private fun startKeepAliveLoop() {
@@ -250,7 +297,6 @@ class BadVpnUdpgwClient(
     }
 
     private fun allocateEphemeralConnId(): Int {
-        // Reserve high IDs or roll across 1..65535 avoiding collisions
         repeat(64) {
             val candidate = ((nextConnId.getAndIncrement() and 0x7FFFFFFF) % 65000) + 1
             if (!connIdToFlow.containsKey(candidate) && !pendingDnsByConnId.containsKey(candidate)) {
@@ -264,11 +310,14 @@ class BadVpnUdpgwClient(
         if (!closed.compareAndSet(false, true)) return
         keepAliveJob?.cancel()
         readerJob?.cancel()
-        pendingDnsByConnId.values.forEach { it.cancel() }
+        val pendingList = pendingDnsByConnId.values.toList()
         pendingDnsByConnId.clear()
+        pendingList.forEach { it.cancel() }
         runCatching { stream?.close() }
         stream = null
         inboundChannel.close()
+        flowToConnId.clear()
+        connIdToFlow.clear()
         scope.cancel()
     }
 

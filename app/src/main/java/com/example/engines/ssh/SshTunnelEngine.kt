@@ -15,6 +15,7 @@ import com.example.domain.models.TunnelStatistics
 import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.LocalSocks5UpstreamEndpoint
+import com.example.engines.adapter.TransportDropCause
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
 import com.example.engines.adapter.UdpRelaySession
@@ -28,11 +29,18 @@ import com.jcraft.jsch.Session
 import com.jcraft.jsch.SocketFactory
 import com.jcraft.jsch.UserInfo
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -225,6 +233,45 @@ class SshTunnelEngine(
 
     private val _status = MutableStateFlow(EngineStatus.IDLE)
     override val status: StateFlow<EngineStatus> = _status.asStateFlow()
+
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val transportDeadFired = AtomicBoolean(false)
+    private var watchdogJob: Job? = null
+
+    @Volatile
+    var currentSessionEpoch: Long = 0L
+
+    var onTransportDead: ((cause: TransportDropCause, sessionEpoch: Long) -> Unit)? = null
+
+    fun notifyTransportDead(cause: TransportDropCause) {
+        if (transportDeadFired.compareAndSet(false, true)) {
+            _status.value = EngineStatus.ERROR
+            AppLogger.warn(TAG, "SSH_TRANSPORT_DEAD cause=$cause epoch=$currentSessionEpoch")
+            val cb = onTransportDead
+            cb?.invoke(cause, currentSessionEpoch)
+        }
+    }
+
+    private fun startTransportWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = engineScope.launch {
+            while (isActive && _status.value == EngineStatus.RUNNING) {
+                delay(WATCHDOG_CHECK_INTERVAL_MS)
+                val primary = primarySession
+                val jump = jumpSession
+                if (primary != null && !primary.isConnected) {
+                    AppLogger.warn(TAG, "Watchdog SSH detectó primarySession desconectada en caliente (< 500 ms)")
+                    notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+                    break
+                }
+                if (jump != null && !jump.isConnected) {
+                    AppLogger.warn(TAG, "Watchdog SSH detectó jumpSession desconectada en caliente (< 500 ms)")
+                    notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+                    break
+                }
+            }
+        }
+    }
 
     private var context: EngineContext? = null
     private var activeProfile: TunnelProfile? = null
@@ -423,6 +470,8 @@ class SshTunnelEngine(
                 localSocksServer = socksServer
 
                 _status.value = EngineStatus.RUNNING
+                transportDeadFired.set(false)
+                startTransportWatchdog()
                 AppLogger.info(
                     TAG,
                     "Sesión SSH establecida (win=${tuningConfig.sshWindowKb}KB, buf=${tuningConfig.transferBufferKb}KB, concurrencia=${tuningConfig.clampedConcurrency}, keepAlive=${tuningConfig.sshKeepAliveSeconds}s)."
@@ -444,6 +493,8 @@ class SshTunnelEngine(
     }
 
     private fun stopInternal() {
+        watchdogJob?.cancel()
+        watchdogJob = null
         runCatching { localSocksServer?.close() }
         localSocksServer = null
         activeProfile = null
@@ -476,24 +527,34 @@ class SshTunnelEngine(
      * Opens a dedicated control/DNS direct-tcpip channel decoupled from the data-plane pool
      * so DNS resolution and control probes remain responsive even under heavy browsing concurrency.
      */
-    suspend fun openControlTcpTunnel(targetHost: String, targetPort: Int): TunnelStream =
+    suspend fun openControlTcpTunnel(
+        targetHost: String,
+        targetPort: Int,
+        timeoutOverrideMs: Int? = null
+    ): TunnelStream =
         openDirectTcpIpInternal(
             targetHost = targetHost,
             targetPort = targetPort,
             limiter = controlLimiter,
-            isControl = true
+            isControl = true,
+            timeoutOverrideMs = timeoutOverrideMs
         )
 
     private suspend fun openDirectTcpIpInternal(
         targetHost: String,
         targetPort: Int,
         limiter: DynamicChannelLimiter,
-        isControl: Boolean
+        isControl: Boolean,
+        timeoutOverrideMs: Int? = null
     ): TunnelStream = withContext(Dispatchers.IO) {
         val session = primarySession ?: throw IOException("Sesión SSH no conectada.")
-        if (!session.isConnected) throw IOException("Sesión SSH desconectada.")
+        if (!session.isConnected) {
+            notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+            throw IOException("Sesión SSH desconectada.")
+        }
 
-        val timeoutMs = (context?.connectionTimeoutMs ?: CONNECT_TIMEOUT_MS).coerceIn(1_000, 999_000)
+        val baseTimeout = timeoutOverrideMs ?: (context?.connectionTimeoutMs ?: CONNECT_TIMEOUT_MS)
+        val timeoutMs = baseTimeout.coerceIn(1_000, 999_000)
         val tuning = tuningConfig
 
         val waitMs = try {
@@ -549,7 +610,10 @@ class SshTunnelEngine(
         var channel: ChannelDirectTCPIP? = null
         try {
             val activeSession = primarySession ?: throw IOException("Sesión SSH cerrada.")
-            if (!activeSession.isConnected) throw IOException("Sesión SSH desconectada.")
+            if (!activeSession.isConnected) {
+                notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+                throw IOException("Sesión SSH desconectada.")
+            }
 
             openingChannels.incrementAndGet()
             countingAsOpening = true
@@ -587,6 +651,10 @@ class SshTunnelEngine(
         } catch (t: Throwable) {
             runCatching { channel?.disconnect() }
             releasePermitOnce()
+            val sess = primarySession
+            if (sess == null || !sess.isConnected) {
+                notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+            }
             if (!isControl && t !is kotlinx.coroutines.CancellationException) {
                 reportChannelTelemetry(sshError = true)
             }
@@ -594,26 +662,87 @@ class SshTunnelEngine(
         }
     }
 
-    override suspend fun openUdpRelay(): UdpRelaySession? = withContext(Dispatchers.IO) {
-        val session = primarySession ?: return@withContext null
-        if (!session.isConnected) return@withContext null
-        val udpgwPort = activeProfile?.udpgwPort ?: 7300
-        if (udpgwPort !in 1..65535) return@withContext null
-
-        val client = BadVpnUdpgwClient {
-            openTcpTunnel("127.0.0.1", udpgwPort)
+    suspend fun openUdpRelayWithResult(
+        generationId: Long,
+        onDisconnected: ((reason: String, generationId: Long) -> Unit)? = null
+    ): UdpgwProbeResult = withContext(Dispatchers.IO) {
+        val session = primarySession ?: return@withContext UdpgwProbeResult.TransportDead(
+            TransportDropCause.SOCKET_EXCEPTION,
+            "Sesión SSH no conectada"
+        )
+        if (!session.isConnected) {
+            notifyTransportDead(TransportDropCause.EXPLICIT_EOF)
+            return@withContext UdpgwProbeResult.TransportDead(
+                TransportDropCause.EXPLICIT_EOF,
+                "Sesión SSH desconectada"
+            )
         }
-        if (client.connectInitial()) {
-            AppLogger.info(TAG, "UDPGW conectado al puerto remoto $udpgwPort")
-            client
+        val udpgwPort = activeProfile?.udpgwPort ?: 7300
+        if (udpgwPort !in 1..65535) {
+            return@withContext UdpgwProbeResult.ServerRefused("Puerto UDPGW fuera de rango: $udpgwPort")
+        }
+
+        // Open direct-tcpip channel using controlLimiter with short timeout (3_000 ms) without reporting sshError to tuner
+        val streamResult = runCatching {
+            openDirectTcpIpInternal(
+                targetHost = "127.0.0.1",
+                targetPort = udpgwPort,
+                limiter = controlLimiter,
+                isControl = true,
+                timeoutOverrideMs = UDPGW_PROBE_TIMEOUT_MS
+            )
+        }
+
+        val rawStream = streamResult.getOrElse { err ->
+            val msg = err.message.orEmpty()
+            val isSessionDead = !session.isConnected ||
+                msg.contains("Sesión SSH desconectada", ignoreCase = true) ||
+                msg.contains("Sesión SSH cerrada", ignoreCase = true)
+            if (isSessionDead) {
+                notifyTransportDead(TransportDropCause.SOCKET_EXCEPTION)
+                return@withContext UdpgwProbeResult.TransportDead(
+                    TransportDropCause.SOCKET_EXCEPTION,
+                    "Sesión SSH caída al conectar UDPGW: $msg"
+                )
+            }
+            val isRefused = msg.contains("SSH_OPEN_CONNECT_FAILED", ignoreCase = true) ||
+                msg.contains("Connection refused", ignoreCase = true) ||
+                msg.contains("open failed", ignoreCase = true)
+            if (isRefused) {
+                return@withContext UdpgwProbeResult.ServerRefused("Demonio UDPGW no responde en 127.0.0.1:$udpgwPort ($msg)")
+            }
+            if (err is java.net.SocketTimeoutException || msg.contains("Timeout", ignoreCase = true) || err is kotlinx.coroutines.CancellationException) {
+                return@withContext UdpgwProbeResult.Timeout("Timeout conectando canal UDPGW ($msg)")
+            }
+            return@withContext UdpgwProbeResult.Error("Error abriendo UDPGW: $msg")
+        }
+
+        val client = BadVpnUdpgwClient(
+            generationId = generationId,
+            openChannel = {
+                openDirectTcpIpInternal(
+                    targetHost = "127.0.0.1",
+                    targetPort = udpgwPort,
+                    limiter = controlLimiter,
+                    isControl = true,
+                    timeoutOverrideMs = UDPGW_PROBE_TIMEOUT_MS
+                )
+            },
+            onDisconnected = onDisconnected
+        )
+
+        if (client.connectInitial(rawStream)) {
+            AppLogger.info(TAG, "UDPGW conectado al puerto remoto $udpgwPort (gen=$generationId)")
+            UdpgwProbeResult.Success(client)
         } else {
             client.close()
-            AppLogger.warn(
-                TAG,
-                "UDPGW no disponible en 127.0.0.1:$udpgwPort (DNS-over-TCP/DoH seguirá activo por direct-tcpip)"
-            )
-            null
+            UdpgwProbeResult.Error("Fallo inicializando BadVpnUdpgwClient en 127.0.0.1:$udpgwPort")
         }
+    }
+
+    override suspend fun openUdpRelay(): UdpRelaySession? {
+        val result = openUdpRelayWithResult(currentSessionEpoch)
+        return (result as? UdpgwProbeResult.Success)?.relay
     }
 
     override fun getLocalSocks5Upstream(): LocalSocks5UpstreamEndpoint? =
@@ -858,13 +987,38 @@ class SshTunnelEngine(
         context?.statisticsManager?.stats?.value ?: TunnelStatistics()
 
     override fun release() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        engineScope.cancel()
         stopInternal()
         _status.value = EngineStatus.IDLE
     }
 
+    /*
+     * Comportamiento real de JSch 2.28.8 y gestión de keepalive:
+     * 1. session.setServerAliveInterval(ms): En JSch 2.28.8, este método configura el SO_TIMEOUT
+     *    del socket de transporte subyacente. Cuando el hilo lector Session.run() pasa ese tiempo
+     *    sin recibir ningún byte de red, envía un paquete SSH keepalive global
+     *    ("keepalive@jcraft.com" con want_reply = 1).
+     * 2. Cualquier paquete SSH recibido (datos de canales, respuestas de control o keepalive) reinicia
+     *    el contador de expiraciones a 0 en JSch; no existe correlación 1:1 por mensaje ni sensibilidad
+     *    automática a tráfico saliente.
+     * 3. Si transcurren serverAliveCountMax (3) intervalos consecutivos sin recibir respuesta del servidor,
+     *    Session.run() cierra el socket y marca session.isConnected = false.
+     * 4. Compromiso entre batería y rapidez ante blackholes:
+     *    - Mantener serverAliveInterval en 10-20 s y serverAliveCountMax en 3 para evitar despertar
+     *      excesivamente la radio móvil en reposo.
+     *    - Distinción fundamental: Session.isConnected() es solo una bandera en memoria que indica
+     *      que el socket local no se ha cerrado; no garantiza que la ruta de red siga viva (blackholes).
+     *      Por ello, ante caídas silenciosas de red (blackhole), la expiración del timeout de keepalive
+     *      disparará la desconexión del Session en JSch, y nuestro watchdog reactivo (< 500 ms tras el cierre)
+     *      notificará onTransportDead(TransportDropCause.KEEPALIVE_TIMEOUT).
+     */
     companion object {
         private const val TAG = "SshTunnelEngine"
         private const val CONNECT_TIMEOUT_MS = 12_000
+        private const val UDPGW_PROBE_TIMEOUT_MS = 3_000
+        private const val WATCHDOG_CHECK_INTERVAL_MS = 250L
         private const val MAX_CONTROL_CHANNELS = 4
         internal const val SSH_LOCAL_WINDOW_BYTES = 262_144
         internal const val SSH_LOCAL_PACKET_BYTES = 32_768

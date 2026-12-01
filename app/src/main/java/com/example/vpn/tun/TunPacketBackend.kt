@@ -3,6 +3,7 @@ package com.example.vpn.tun
 import android.os.ParcelFileDescriptor
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.TunEngineMode
+import com.example.engines.adapter.TunnelEngine
 
 sealed interface TunBackendStartResult {
     data object Started : TunBackendStartResult
@@ -20,4 +21,7 @@ interface TunPacketBackend {
     suspend fun start(tunFd: ParcelFileDescriptor): TunBackendStartResult
     fun updateTuning(config: EngineTuningConfig)
     suspend fun stop()
+
+    fun onTransportReconnecting(newEpoch: Long) {}
+    fun onTransportRestored(newEpoch: Long, newEngine: TunnelEngine) {}
 }

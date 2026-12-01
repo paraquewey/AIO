@@ -730,6 +730,28 @@ class DnsManager(
         activeBridge = null
     }
 
+    fun onTransportReconnecting(newEpoch: Long) {
+        AppLogger.info("DnsManager", "onTransportReconnecting epoch=$newEpoch: purgando sesiones TCP DNS y puente DoH")
+        val toClose = synchronized(sessionsLock) {
+            val list = tcpSessions.values.toList()
+            tcpSessions.clear()
+            activeSessionEngine = null
+            list
+        }
+        toClose.forEach { runCatching { it.close() } }
+        synchronized(bridgeLock) {
+            closeTunnelClientsLocked()
+        }
+        refreshingKeys.clear()
+    }
+
+    fun onTransportRestored(newEpoch: Long, newEngine: TunnelEngine) {
+        AppLogger.info("DnsManager", "onTransportRestored epoch=$newEpoch engine=${newEngine.engineName}")
+        synchronized(sessionsLock) {
+            activeSessionEngine = newEngine
+        }
+    }
+
     override fun close() {
         swrScope.cancel()
         sessionScope.cancel()

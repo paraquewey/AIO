@@ -66,6 +66,7 @@ import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
 import com.example.domain.models.NetworkPreset
 import com.example.domain.models.TunEngineMode
+import com.example.domain.models.TunReconnectPolicy
 import com.example.presentation.components.GlassCard
 import com.example.ui.theme.LocalAioUiStyle
 import com.example.ui.theme.SpaceAmber
@@ -275,6 +276,62 @@ fun SettingsScreen(
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
                                 modifier = Modifier.testTag("settings_tun_engine_status")
+                            )
+                        }
+
+                        // Reconnection & TUN Interface Retention Policy
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Política de reconexión TUN",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = SpaceCyan
+                            )
+                            val isHevActive = settings.tunEngineMode == TunEngineMode.HEV_NATIVE
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                TunReconnectPolicy.entries.forEach { policy ->
+                                    val selected = if (isHevActive) {
+                                        policy == TunReconnectPolicy.RELEASE_VPN
+                                    } else {
+                                        settings.tunReconnectPolicy == policy
+                                    }
+                                    FilterChip(
+                                        selected = selected,
+                                        enabled = !isHevActive || policy == TunReconnectPolicy.RELEASE_VPN,
+                                        onClick = {
+                                            if (!isHevActive) {
+                                                onUpdateSettings { it.copy(tunReconnectPolicy = policy) }
+                                            }
+                                        },
+                                        label = {
+                                            Text(
+                                                when (policy) {
+                                                    TunReconnectPolicy.RELEASE_VPN -> "Liberar VPN"
+                                                    TunReconnectPolicy.KEEP_VPN -> "Conservar VPN (Hot-Swap)"
+                                                }
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .sizeIn(minHeight = 48.dp)
+                                            .testTag("settings_tun_reconnect_policy_${policy.name.lowercase()}")
+                                    )
+                                }
+                            }
+                            val policyExplanation = if (isHevActive) {
+                                "Fijada en 'Liberar VPN' para Hev Nativo (requerido para recarga completa del servicio C/lwIP)."
+                            } else {
+                                when (settings.tunReconnectPolicy) {
+                                    TunReconnectPolicy.RELEASE_VPN -> "Reconstrucción limpia de la interfaz TUN en cada reconexión SSH."
+                                    TunReconnectPolicy.KEEP_VPN -> "Hot-Swap: mantiene tun0 activa durante micro-cortes SSH emitiendo TCP RST a flujos activos para evitar parpadeos."
+                                }
+                            }
+                            Text(
+                                text = policyExplanation,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("settings_tun_reconnect_policy_status")
                             )
                         }
 
