@@ -32,6 +32,7 @@ import com.example.domain.models.LogEntry
 import com.example.domain.models.PortProbeEntry
 import com.example.domain.models.PortScannerState
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.SecretsLoadState
 import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.SpeedSample
 import com.example.domain.models.SpeedTestState
@@ -260,13 +261,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveProfile(profile: TunnelProfile, secrets: ProfileSecrets?, selectAfterSave: Boolean = true) {
         viewModelScope.launch {
-            profileRepo.saveProfile(profile, secrets)
+            saveProfileAndAwait(
+                profile = profile,
+                secrets = secrets,
+                allowClearExistingSecrets = false,
+                selectAfterSave = selectAfterSave
+            )
+        }
+    }
+
+    suspend fun saveProfileAndAwait(
+        profile: TunnelProfile,
+        secrets: ProfileSecrets?,
+        allowClearExistingSecrets: Boolean = false,
+        selectAfterSave: Boolean = true
+    ): Result<Unit> {
+        val result = withContext(Dispatchers.IO) {
+            profileRepo.saveProfileResult(
+                profile = profile,
+                secrets = secrets,
+                allowClearExistingSecrets = allowClearExistingSecrets
+            )
+        }
+        result.onSuccess {
             if (selectAfterSave) {
                 settingsRepo.selectProfile(profile.id)
             }
             AppLogger.info("Profiles", "Perfil '${profile.name}' (${profile.protocol.badgeCode}) guardado.")
             _userMessage.value = "Perfil '${profile.name}' guardado."
+        }.onFailure { err ->
+            val reason = err.message?.takeIf { it.isNotBlank() }
+                ?: "Error al guardar credenciales en el almacén seguro."
+            AppLogger.warn("Profiles", "No se pudo guardar '${profile.name}': $reason")
+            _userMessage.value = reason
         }
+        return result
     }
 
     suspend fun loadSecretsForEditorAsync(profileId: String): ProfileSecrets =
@@ -274,11 +303,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             profileRepo.getSecrets(profileId)
         }
 
+    suspend fun loadSecretsStateForEditorAsync(profileId: String): SecretsLoadState =
+        withContext(Dispatchers.IO) {
+            profileRepo.getSecretsState(profileId)
+        }
+
     fun duplicateProfile(profileId: String) {
         viewModelScope.launch {
             val copy = profileRepo.duplicateProfile(profileId)
             if (copy != null) {
                 _userMessage.value = "Perfil duplicado: '${copy.name}'."
+            } else {
+                _userMessage.value = "No se pudo duplicar el perfil porque sus credenciales no pudieron leerse."
             }
         }
     }

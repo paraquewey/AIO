@@ -52,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -71,6 +72,11 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.core.config.AppBuildMode
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.SecretsLoadState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.example.presentation.analysis.AnalysisScreen
 import com.example.presentation.components.SpaceGlassBackground
 import com.example.presentation.components.SshHostKeyDialog
@@ -574,22 +580,73 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         val args = entry.toRoute<AioRoute.ProfileEditor>()
                                         val existing = profiles.firstOrNull { it.id == args.profileId }
                                         val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
-                                        val existingSecrets by produceState(
-                                            initialValue = com.example.domain.models.ProfileSecrets(),
+                                        val secretsLoadState by produceState<SecretsLoadState>(
+                                            initialValue = if (args.profileId == null) {
+                                                SecretsLoadState.Loaded(ProfileSecrets(), hasStoredVaultEntry = false)
+                                            } else {
+                                                SecretsLoadState.Loading
+                                            },
                                             key1 = args.profileId
                                         ) {
-                                            value = args.profileId?.let { viewModel.loadSecretsForEditorAsync(it) }
-                                                ?: com.example.domain.models.ProfileSecrets()
+                                            value = if (args.profileId == null) {
+                                                SecretsLoadState.Loaded(ProfileSecrets(), hasStoredVaultEntry = false)
+                                            } else {
+                                                viewModel.loadSecretsStateForEditorAsync(args.profileId)
+                                            }
                                         }
+                                        val editorScope = rememberCoroutineScope()
+                                        var isSaving by remember(args.profileId) { mutableStateOf(false) }
+                                        var saveErrorMessage by remember(args.profileId) { mutableStateOf<String?>(null) }
+
                                         ProfileEditorScreen(
                                             existingProfile = existing,
-                                            existingSecrets = existingSecrets,
+                                            existingSecrets = (secretsLoadState as? SecretsLoadState.Loaded)?.secrets ?: ProfileSecrets(),
+                                            secretsLoadState = secretsLoadState,
+                                            expectedProfileId = args.profileId,
+                                            isSaving = isSaving,
+                                            saveErrorMessage = saveErrorMessage,
                                             appSettings = settings,
                                             installedApps = installedApps,
                                             onLoadInstalledApps = { viewModel.loadInstalledLaunchableApps() },
                                             onSave = { profile, secrets ->
-                                                viewModel.saveProfile(profile, secrets)
-                                                navController.popBackStack()
+                                                if (!isSaving) {
+                                                    isSaving = true
+                                                    saveErrorMessage = null
+                                                    editorScope.launch(Dispatchers.Main.immediate) {
+                                                        val res = viewModel.saveProfileAndAwait(profile, secrets)
+                                                        withContext(Dispatchers.Main.immediate) {
+                                                            isSaving = false
+                                                            if (res.isSuccess) {
+                                                                navController.popBackStack()
+                                                            } else {
+                                                                saveErrorMessage = res.exceptionOrNull()?.message
+                                                                    ?: "No se pudieron guardar las credenciales."
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onSaveRequest = { profile, secretsToPersist, allowClearExisting ->
+                                                if (!isSaving) {
+                                                    isSaving = true
+                                                    saveErrorMessage = null
+                                                    editorScope.launch(Dispatchers.Main.immediate) {
+                                                        val res = viewModel.saveProfileAndAwait(
+                                                            profile = profile,
+                                                            secrets = secretsToPersist,
+                                                            allowClearExistingSecrets = allowClearExisting
+                                                        )
+                                                        withContext(Dispatchers.Main.immediate) {
+                                                            isSaving = false
+                                                            if (res.isSuccess) {
+                                                                navController.popBackStack()
+                                                            } else {
+                                                                saveErrorMessage = res.exceptionOrNull()?.message
+                                                                    ?: "No se pudieron guardar las credenciales."
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             },
                                             onBack = { navController.popBackStack() }
                                         )

@@ -5,8 +5,10 @@ import com.example.data.database.toDomain
 import com.example.data.database.toEntity
 import com.example.data.security.KeystoreCryptoManager
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.SecretsLoadState
 import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.TunnelProfile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -32,11 +34,22 @@ class ProfileRepository(
     suspend fun getProfile(id: String): TunnelProfile? =
         dao.getById(id)?.toDomain()
 
+    fun getSecretsState(profileId: String): SecretsLoadState =
+        cryptoManager.loadProfileSecretsState(profileId)
+
     fun getSecrets(profileId: String): ProfileSecrets =
         cryptoManager.loadProfileSecrets(profileId)
 
     suspend fun saveProfile(profile: TunnelProfile, secrets: ProfileSecrets?) {
-        allocationMutex.withLock {
+        saveProfileResult(profile, secrets, allowClearExistingSecrets = false).getOrThrow()
+    }
+
+    suspend fun saveProfileResult(
+        profile: TunnelProfile,
+        secrets: ProfileSecrets?,
+        allowClearExistingSecrets: Boolean = false
+    ): Result<Unit> = allocationMutex.withLock {
+        try {
             val existing = dao.getById(profile.id)?.toDomain()
             val maxInDb = dao.getAllOnce().maxOfOrNull { it.serverNumber } ?: 0
             val persistedMax = settingsRepository?.settings?.first()?.lastAssignedServerNumber ?: 0
@@ -53,7 +66,6 @@ class ProfileRepository(
                 }
             }
             val newCeiling = maxOf(currentCeiling, resolvedServerNumber)
-            inMemoryMaxAssignedNumber = newCeiling
 
             val resolvedCreatedAt = existing?.createdAtMillis ?: profile.createdAtMillis
             val resolvedUpdatedAt = if (existing == null) {
@@ -73,10 +85,25 @@ class ProfileRepository(
                 updatedAtMillis = resolvedUpdatedAt,
                 editCount = resolvedEditCount
             )
-            dao.upsert(finalProfile.toEntity())
+
+            // Persist encrypted credentials atomically BEFORE committing metadata in Room so
+            // a vault IO/Keystore failure never leaves Room modified or existing .enc overwritten.
             if (secrets != null) {
-                cryptoManager.saveProfileSecrets(finalProfile.id, secrets)
+                val secretsWriteResult = cryptoManager.saveProfileSecretsResult(
+                    profileId = finalProfile.id,
+                    secrets = secrets,
+                    allowClearExisting = allowClearExistingSecrets
+                )
+                if (secretsWriteResult.isFailure) {
+                    return@withLock Result.failure(
+                        secretsWriteResult.exceptionOrNull()
+                            ?: IllegalStateException("No se pudieron guardar las credenciales cifradas.")
+                    )
+                }
             }
+
+            dao.upsert(finalProfile.toEntity())
+            inMemoryMaxAssignedNumber = newCeiling
             val settingsRepo = settingsRepository
             if (settingsRepo != null && newCeiling > persistedMax) {
                 runCatching {
@@ -85,6 +112,11 @@ class ProfileRepository(
                     }
                 }
             }
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -111,7 +143,11 @@ class ProfileRepository(
 
     suspend fun duplicateProfile(profileId: String): TunnelProfile? {
         val original = getProfile(profileId) ?: return null
-        val originalSecrets = getSecrets(profileId)
+        val secretsState = getSecretsState(profileId)
+        val originalSecrets = when (secretsState) {
+            is SecretsLoadState.Loaded -> secretsState.secrets
+            SecretsLoadState.Loading, is SecretsLoadState.Error -> return null
+        }
         val now = System.currentTimeMillis()
         val copy = original.copy(
             id = UUID.randomUUID().toString(),
@@ -125,8 +161,8 @@ class ProfileRepository(
             updatedAtMillis = now,
             editCount = 0
         )
-        saveProfile(copy, originalSecrets)
-        return getProfile(copy.id)
+        val saved = saveProfileResult(copy, originalSecrets, allowClearExistingSecrets = false)
+        return if (saved.isSuccess) getProfile(copy.id) else null
     }
 
     suspend fun deleteProfile(profileId: String) {

@@ -30,6 +30,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -63,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.SecretsLoadState
 import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.SplitTunnelMode
@@ -92,44 +94,63 @@ fun ProfileEditorScreen(
     onLoadInstalledApps: () -> Unit,
     onSave: (TunnelProfile, ProfileSecrets) -> Unit,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    secretsLoadState: SecretsLoadState = SecretsLoadState.Loaded(existingSecrets),
+    expectedProfileId: String? = existingProfile?.id,
+    isSaving: Boolean = false,
+    saveErrorMessage: String? = null,
+    onSaveRequest: ((TunnelProfile, ProfileSecrets?, Boolean) -> Unit)? = null
 ) {
     LaunchedEffect(Unit) { onLoadInstalledApps() }
 
+    val profileKey = expectedProfileId ?: existingProfile?.id ?: "__new__"
+    val initialLoadedSecrets = (secretsLoadState as? SecretsLoadState.Loaded)?.secrets
     val colorChoices = listOf(0xFF7B61FFL, 0xFF00E5A8L, 0xFF38BDF8L, 0xFFFFB800L, 0xFFFF4D6DL, 0xFFA78BFAL)
 
-    var name by remember { mutableStateOf(existingProfile?.name ?: "") }
-    var category by remember { mutableStateOf(existingProfile?.category ?: "General") }
-    var tagsRaw by remember { mutableStateOf(existingProfile?.tags?.joinToString(", ") ?: "") }
-    var colorTagHex by remember { mutableLongStateOf(existingProfile?.colorTagHex ?: 0xFF7B61FFL) }
-    var protocol by remember { mutableStateOf(existingProfile?.protocol ?: TunnelProtocol.HTTPS_PROXY) }
-    var host by remember { mutableStateOf(existingProfile?.host ?: "") }
-    var portStr by remember { mutableStateOf((existingProfile?.port ?: TunnelProtocol.HTTPS_PROXY.defaultPort).toString()) }
-    var username by remember { mutableStateOf(existingProfile?.username ?: "") }
-    var password by remember { mutableStateOf(existingSecrets.password) }
-    var authMethod by remember { mutableStateOf(existingProfile?.authMethod ?: SshAuthMethod.PASSWORD) }
-    var privateKeyPem by remember { mutableStateOf(existingSecrets.privateKeyPem) }
-    var keyPassphrase by remember { mutableStateOf(existingSecrets.keyPassphrase) }
+    var name by remember(profileKey) { mutableStateOf(existingProfile?.name ?: "") }
+    var nameDirty by remember(profileKey) { mutableStateOf(false) }
+    var category by remember(profileKey) { mutableStateOf(existingProfile?.category ?: "General") }
+    var tagsRaw by remember(profileKey) { mutableStateOf(existingProfile?.tags?.joinToString(", ") ?: "") }
+    var colorTagHex by remember(profileKey) { mutableLongStateOf(existingProfile?.colorTagHex ?: 0xFF7B61FFL) }
+    var protocol by remember(profileKey) { mutableStateOf(existingProfile?.protocol ?: TunnelProtocol.HTTPS_PROXY) }
+    var protocolDirty by remember(profileKey) { mutableStateOf(false) }
+    var host by remember(profileKey) { mutableStateOf(existingProfile?.host ?: "") }
+    var hostDirty by remember(profileKey) { mutableStateOf(false) }
+    var portStr by remember(profileKey) { mutableStateOf((existingProfile?.port ?: TunnelProtocol.HTTPS_PROXY.defaultPort).toString()) }
+    var portDirty by remember(profileKey) { mutableStateOf(false) }
+    var username by remember(profileKey) { mutableStateOf(existingProfile?.username ?: "") }
+    var usernameDirty by remember(profileKey) { mutableStateOf(false) }
 
-    var jumpEnabled by remember { mutableStateOf(existingProfile?.jumpHostEnabled ?: false) }
-    var jumpHost by remember { mutableStateOf(existingProfile?.jumpHost ?: "") }
-    var jumpPortStr by remember { mutableStateOf((existingProfile?.jumpPort ?: 22).toString()) }
-    var jumpUser by remember { mutableStateOf(existingProfile?.jumpUsername ?: "") }
-    var jumpAuthMethod by remember { mutableStateOf(existingProfile?.jumpAuthMethod ?: SshAuthMethod.PASSWORD) }
-    var jumpPassword by remember { mutableStateOf(existingSecrets.jumpPassword) }
-    var jumpKeyPem by remember { mutableStateOf(existingSecrets.jumpPrivateKeyPem) }
-    var udpgwPortStr by remember { mutableStateOf((existingProfile?.udpgwPort ?: 7300).toString()) }
+    var password by remember(profileKey) { mutableStateOf(initialLoadedSecrets?.password ?: "") }
+    var passwordDirty by remember(profileKey) { mutableStateOf(false) }
+    var authMethod by remember(profileKey) { mutableStateOf(existingProfile?.authMethod ?: SshAuthMethod.PASSWORD) }
+    var authMethodDirty by remember(profileKey) { mutableStateOf(false) }
+    var privateKeyPem by remember(profileKey) { mutableStateOf(initialLoadedSecrets?.privateKeyPem ?: "") }
+    var privateKeyDirty by remember(profileKey) { mutableStateOf(false) }
+    var keyPassphrase by remember(profileKey) { mutableStateOf(initialLoadedSecrets?.keyPassphrase ?: "") }
+    var passphraseDirty by remember(profileKey) { mutableStateOf(false) }
 
-    var transport by remember { mutableStateOf(existingProfile?.transport ?: TransportType.TCP) }
-    var tlsEnabled by remember {
+    var jumpEnabled by remember(profileKey) { mutableStateOf(existingProfile?.jumpHostEnabled ?: false) }
+    var jumpHost by remember(profileKey) { mutableStateOf(existingProfile?.jumpHost ?: "") }
+    var jumpPortStr by remember(profileKey) { mutableStateOf((existingProfile?.jumpPort ?: 22).toString()) }
+    var jumpUser by remember(profileKey) { mutableStateOf(existingProfile?.jumpUsername ?: "") }
+    var jumpAuthMethod by remember(profileKey) { mutableStateOf(existingProfile?.jumpAuthMethod ?: SshAuthMethod.PASSWORD) }
+    var jumpPassword by remember(profileKey) { mutableStateOf(initialLoadedSecrets?.jumpPassword ?: "") }
+    var jumpPasswordDirty by remember(profileKey) { mutableStateOf(false) }
+    var jumpKeyPem by remember(profileKey) { mutableStateOf(initialLoadedSecrets?.jumpPrivateKeyPem ?: "") }
+    var jumpKeyDirty by remember(profileKey) { mutableStateOf(false) }
+    var udpgwPortStr by remember(profileKey) { mutableStateOf((existingProfile?.udpgwPort ?: 7300).toString()) }
+
+    var transport by remember(profileKey) { mutableStateOf(existingProfile?.transport ?: TransportType.TCP) }
+    var tlsEnabled by remember(profileKey) {
         mutableStateOf(existingProfile?.tlsEnabled ?: (protocol == TunnelProtocol.HTTPS_PROXY))
     }
-    var tlsSni by remember { mutableStateOf(existingProfile?.tlsServerName ?: "") }
-    var verifyTls by remember { mutableStateOf(existingProfile?.verifyTlsCertificate ?: true) }
-    var rawHttpPayload by remember { mutableStateOf(existingProfile?.rawHttpPayload ?: "") }
+    var tlsSni by remember(profileKey) { mutableStateOf(existingProfile?.tlsServerName ?: "") }
+    var verifyTls by remember(profileKey) { mutableStateOf(existingProfile?.verifyTlsCertificate ?: true) }
+    var rawHttpPayload by remember(profileKey) { mutableStateOf(existingProfile?.rawHttpPayload ?: "") }
 
-    var dnsMode by remember { mutableStateOf(existingProfile?.dnsMode ?: appSettings.defaultDnsMode) }
-    var dnsServer by remember {
+    var dnsMode by remember(profileKey) { mutableStateOf(existingProfile?.dnsMode ?: appSettings.defaultDnsMode) }
+    var dnsServer by remember(profileKey) {
         mutableStateOf(
             existingProfile?.let {
                 if (it.useCustomDns || it.dnsServer != DnsManager.DEFAULT_PRIMARY_DNS) it.dnsServer
@@ -137,7 +158,7 @@ fun ProfileEditorScreen(
             } ?: appSettings.defaultDnsServer
         )
     }
-    var dnsServerSecondary by remember {
+    var dnsServerSecondary by remember(profileKey) {
         mutableStateOf(
             existingProfile?.let {
                 if (it.useCustomDns || it.dnsServerSecondary != DnsManager.DEFAULT_SECONDARY_DNS) it.dnsServerSecondary
@@ -145,7 +166,7 @@ fun ProfileEditorScreen(
             } ?: appSettings.defaultDnsServerSecondary
         )
     }
-    var dohUrl by remember {
+    var dohUrl by remember(profileKey) {
         mutableStateOf(
             existingProfile?.let {
                 if (it.useCustomDns || it.dohUrl != DnsManager.DEFAULT_DOH_URL) it.dohUrl
@@ -153,36 +174,107 @@ fun ProfileEditorScreen(
             } ?: appSettings.defaultDohUrl
         )
     }
-    var enableIpv6 by remember { mutableStateOf(existingProfile?.enableIpv6 ?: false) }
-    var bypassLan by remember { mutableStateOf(existingProfile?.bypassLan ?: true) }
-    var mtuStr by remember { mutableStateOf((existingProfile?.mtu ?: 1500).toString()) }
-    var splitMode by remember { mutableStateOf(existingProfile?.splitTunnelMode ?: SplitTunnelMode.ALL_APPS) }
-    val selectedPackages = remember {
+    var enableIpv6 by remember(profileKey) { mutableStateOf(existingProfile?.enableIpv6 ?: false) }
+    var bypassLan by remember(profileKey) { mutableStateOf(existingProfile?.bypassLan ?: true) }
+    var mtuStr by remember(profileKey) { mutableStateOf((existingProfile?.mtu ?: 1500).toString()) }
+    var splitMode by remember(profileKey) { mutableStateOf(existingProfile?.splitTunnelMode ?: SplitTunnelMode.ALL_APPS) }
+    val selectedPackages = remember(profileKey) {
         mutableStateListOf<String>().apply {
             addAll(existingProfile?.splitTunnelPackages ?: emptyList())
         }
     }
-    var serverMessageMode by remember {
+    var serverMessageMode by remember(profileKey) {
         mutableStateOf(existingProfile?.serverMessageMode ?: ServerMessageMode.ORIGINAL)
     }
-    var customServerMessageHtml by remember {
+    var customServerMessageHtml by remember(profileKey) {
         mutableStateOf(existingProfile?.customServerMessageHtml ?: "")
     }
-    var noteHtmlEnabled by remember {
+    var noteHtmlEnabled by remember(profileKey) {
         mutableStateOf(existingProfile?.noteHtmlEnabled ?: false)
     }
-    var noteHtml by remember {
+    var noteHtml by remember(profileKey) {
         mutableStateOf(existingProfile?.noteHtml ?: "")
     }
-    var expiresAtMillis by remember { mutableStateOf(existingProfile?.expiresAtMillis) }
-    var expiryDaysText by remember { mutableStateOf("") }
+    var expiresAtMillis by remember(profileKey) { mutableStateOf(existingProfile?.expiresAtMillis) }
+    var expiryDaysText by remember(profileKey) { mutableStateOf("") }
     var showAppPicker by remember { mutableStateOf(false) }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    var validationError by remember(profileKey) { mutableStateOf<String?>(null) }
+
+    var hydratedProfileId by remember(profileKey) { mutableStateOf(existingProfile?.id) }
+    var lastHydratedSecrets by remember(profileKey) { mutableStateOf(initialLoadedSecrets) }
+
+    LaunchedEffect(profileKey, existingProfile) {
+        if (existingProfile != null && hydratedProfileId != existingProfile.id) {
+            if (!nameDirty) name = existingProfile.name
+            category = existingProfile.category
+            tagsRaw = existingProfile.tags.joinToString(", ")
+            colorTagHex = existingProfile.colorTagHex
+            if (!protocolDirty) protocol = existingProfile.protocol
+            if (!hostDirty) host = existingProfile.host
+            if (!portDirty) portStr = existingProfile.port.toString()
+            if (!usernameDirty) username = existingProfile.username
+            if (!authMethodDirty) authMethod = existingProfile.authMethod
+            jumpEnabled = existingProfile.jumpHostEnabled
+            jumpHost = existingProfile.jumpHost
+            jumpPortStr = existingProfile.jumpPort.toString()
+            jumpUser = existingProfile.jumpUsername
+            jumpAuthMethod = existingProfile.jumpAuthMethod
+            udpgwPortStr = existingProfile.udpgwPort.toString()
+            transport = existingProfile.transport
+            tlsEnabled = existingProfile.tlsEnabled
+            tlsSni = existingProfile.tlsServerName
+            verifyTls = existingProfile.verifyTlsCertificate
+            rawHttpPayload = existingProfile.rawHttpPayload
+            dnsMode = existingProfile.dnsMode
+            dnsServer = if (existingProfile.useCustomDns || existingProfile.dnsServer != DnsManager.DEFAULT_PRIMARY_DNS) {
+                existingProfile.dnsServer
+            } else {
+                appSettings.defaultDnsServer
+            }
+            dnsServerSecondary = if (existingProfile.useCustomDns || existingProfile.dnsServerSecondary != DnsManager.DEFAULT_SECONDARY_DNS) {
+                existingProfile.dnsServerSecondary
+            } else {
+                appSettings.defaultDnsServerSecondary
+            }
+            dohUrl = if (existingProfile.useCustomDns || existingProfile.dohUrl != DnsManager.DEFAULT_DOH_URL) {
+                existingProfile.dohUrl
+            } else {
+                appSettings.defaultDohUrl
+            }
+            enableIpv6 = existingProfile.enableIpv6
+            bypassLan = existingProfile.bypassLan
+            mtuStr = existingProfile.mtu.toString()
+            splitMode = existingProfile.splitTunnelMode
+            selectedPackages.clear()
+            selectedPackages.addAll(existingProfile.splitTunnelPackages)
+            serverMessageMode = existingProfile.serverMessageMode
+            customServerMessageHtml = existingProfile.customServerMessageHtml
+            noteHtmlEnabled = existingProfile.noteHtmlEnabled
+            noteHtml = existingProfile.noteHtml
+            expiresAtMillis = existingProfile.expiresAtMillis
+            hydratedProfileId = existingProfile.id
+        }
+    }
+
+    LaunchedEffect(profileKey, secretsLoadState) {
+        val loaded = (secretsLoadState as? SecretsLoadState.Loaded)?.secrets
+        if (loaded != null && loaded != lastHydratedSecrets) {
+            if (!passwordDirty) password = loaded.password
+            if (!privateKeyDirty) privateKeyPem = loaded.privateKeyPem
+            if (!passphraseDirty) keyPassphrase = loaded.keyPassphrase
+            if (!jumpPasswordDirty) jumpPassword = loaded.jumpPassword
+            if (!jumpKeyDirty) jumpKeyPem = loaded.jumpPrivateKeyPem
+            lastHydratedSecrets = loaded
+        }
+    }
+
+    val awaitingExistingProfile = expectedProfileId != null && existingProfile == null
+    val canSave = !isSaving && secretsLoadState is SecretsLoadState.Loaded && !awaitingExistingProfile
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (existingProfile == null) "Nuevo perfil" else "Editar perfil") },
+                title = { Text(if (existingProfile == null && expectedProfileId == null) "Nuevo perfil" else "Editar perfil") },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("editor_back_button")) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
@@ -190,7 +282,9 @@ fun ProfileEditorScreen(
                 },
                 actions = {
                     Button(
+                        enabled = canSave,
                         onClick = {
+                            if (!canSave) return@Button
                             val parsedPort = portStr.toIntOrNull()
                             val parsedMtu = mtuStr.toIntOrNull() ?: 1500
                             val parsedJumpPort = jumpPortStr.toIntOrNull() ?: 22
@@ -304,23 +398,48 @@ fun ProfileEditorScreen(
                                 healthStatus = resolvedHealthStatus,
                                 healthFailureReason = resolvedHealthReason
                             )
-                            val secrets = ProfileSecrets(
-                                password = password,
-                                privateKeyPem = privateKeyPem,
-                                keyPassphrase = keyPassphrase,
-                                jumpPassword = jumpPassword,
-                                jumpPrivateKeyPem = jumpKeyPem
+                            val loadedSecrets = (secretsLoadState as SecretsLoadState.Loaded).secrets
+                            val resolvedSecrets = ProfileSecrets(
+                                password = if (passwordDirty) password else loadedSecrets.password,
+                                privateKeyPem = if (privateKeyDirty) privateKeyPem else loadedSecrets.privateKeyPem,
+                                keyPassphrase = if (passphraseDirty) keyPassphrase else loadedSecrets.keyPassphrase,
+                                jumpPassword = if (jumpPasswordDirty) jumpPassword else loadedSecrets.jumpPassword,
+                                jumpPrivateKeyPem = if (jumpKeyDirty) jumpKeyPem else loadedSecrets.jumpPrivateKeyPem
                             )
-                            onSave(profile, secrets)
+                            val anySecretDirty = passwordDirty || privateKeyDirty || passphraseDirty ||
+                                jumpPasswordDirty || jumpKeyDirty
+                            val secretsToPersist: ProfileSecrets? = if (existingProfile != null && !anySecretDirty) {
+                                null
+                            } else {
+                                resolvedSecrets
+                            }
+                            val allowClearExisting = existingProfile != null && anySecretDirty && !resolvedSecrets.hasAnySecret()
+
+                            validationError = null
+                            if (onSaveRequest != null) {
+                                onSaveRequest(profile, secretsToPersist, allowClearExisting)
+                            } else {
+                                onSave(profile, resolvedSecrets)
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = SpaceEmerald),
                         modifier = Modifier
                             .padding(end = 8.dp)
                             .testTag("editor_save_button")
                     ) {
-                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Guardar")
+                        if (isSaving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Guardando...")
+                        } else {
+                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Guardar")
+                        }
                     }
                 }
             )
@@ -340,6 +459,68 @@ fun ProfileEditorScreen(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (secretsLoadState is SecretsLoadState.Loading || awaitingExistingProfile) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = SpaceCyan.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, SpaceCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_secrets_loading_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = SpaceCyan
+                            )
+                            Text(
+                                text = "Cargando credenciales cifradas desde Android Keystore...",
+                                color = MaterialTheme.colorScheme.onSurface,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+
+                if (secretsLoadState is SecretsLoadState.Error) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_secrets_error_banner")
+                    ) {
+                        Text(
+                            text = "No se pudieron descifrar las credenciales guardadas (${secretsLoadState.reason}). El guardado está bloqueado para evitar sobrescribir o perder tus secretos.",
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
+                saveErrorMessage?.let { err ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_save_error_banner")
+                    ) {
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
                 validationError?.let { err ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -381,7 +562,10 @@ fun ProfileEditorScreen(
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = name,
-                        onValueChange = { name = it },
+                        onValueChange = {
+                            name = it
+                            nameDirty = true
+                        },
                         label = { Text("Nombre del perfil") },
                         singleLine = true,
                         modifier = Modifier
@@ -521,6 +705,7 @@ fun ProfileEditorScreen(
                                 onClick = {
                                     val oldDefault = protocol.defaultPort.toString()
                                     protocol = item
+                                    protocolDirty = true
                                     if (portStr == oldDefault || portStr.isBlank()) {
                                         portStr = item.defaultPort.toString()
                                     }
@@ -558,7 +743,10 @@ fun ProfileEditorScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = host,
-                            onValueChange = { host = it },
+                            onValueChange = {
+                                host = it
+                                hostDirty = true
+                            },
                             label = { Text("Host o IP") },
                             singleLine = true,
                             modifier = Modifier
@@ -567,7 +755,10 @@ fun ProfileEditorScreen(
                         )
                         OutlinedTextField(
                             value = portStr,
-                            onValueChange = { portStr = it.filter { ch -> ch.isDigit() } },
+                            onValueChange = {
+                                portStr = it.filter { ch -> ch.isDigit() }
+                                portDirty = true
+                            },
                             label = { Text("Puerto") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
@@ -579,10 +770,15 @@ fun ProfileEditorScreen(
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = username,
-                        onValueChange = { username = it },
+                        onValueChange = {
+                            username = it
+                            usernameDirty = true
+                        },
                         label = { Text("Usuario (opcional en proxy abierto)") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_username_input")
                     )
 
                     if (protocol == TunnelProtocol.SSH || protocol == TunnelProtocol.SSH_JUMP) {
@@ -590,13 +786,21 @@ fun ProfileEditorScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(
                                 selected = authMethod == SshAuthMethod.PASSWORD,
-                                onClick = { authMethod = SshAuthMethod.PASSWORD },
-                                label = { Text("Contraseña") }
+                                onClick = {
+                                    authMethod = SshAuthMethod.PASSWORD
+                                    authMethodDirty = true
+                                },
+                                label = { Text("Contraseña") },
+                                modifier = Modifier.testTag("editor_auth_method_password")
                             )
                             FilterChip(
                                 selected = authMethod == SshAuthMethod.PRIVATE_KEY,
-                                onClick = { authMethod = SshAuthMethod.PRIVATE_KEY },
-                                label = { Text("Clave privada PEM") }
+                                onClick = {
+                                    authMethod = SshAuthMethod.PRIVATE_KEY
+                                    authMethodDirty = true
+                                },
+                                label = { Text("Clave privada PEM") },
+                                modifier = Modifier.testTag("editor_auth_method_private_key")
                             )
                         }
                     }
@@ -605,30 +809,55 @@ fun ProfileEditorScreen(
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = password,
-                            onValueChange = { password = it },
+                            onValueChange = {
+                                password = it
+                                passwordDirty = true
+                            },
                             label = { Text("Contraseña (cifrada con Keystore AES-GCM)") },
+                            placeholder = if (secretsLoadState is SecretsLoadState.Loading && !passwordDirty) {
+                                { Text("Cargando credencial...") }
+                            } else {
+                                null
+                            },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("editor_password_input")
                         )
                     } else {
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = privateKeyPem,
-                            onValueChange = { privateKeyPem = it },
+                            onValueChange = {
+                                privateKeyPem = it
+                                privateKeyDirty = true
+                            },
                             label = { Text("Clave privada OpenSSH / PEM") },
+                            placeholder = if (secretsLoadState is SecretsLoadState.Loading && !privateKeyDirty) {
+                                { Text("Cargando clave cifrada...") }
+                            } else {
+                                null
+                            },
                             minLines = 3,
                             maxLines = 5,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("editor_private_key_input")
                         )
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = keyPassphrase,
-                            onValueChange = { keyPassphrase = it },
+                            onValueChange = {
+                                keyPassphrase = it
+                                passphraseDirty = true
+                            },
                             label = { Text("Passphrase de clave (opcional)") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("editor_key_passphrase_input")
                         )
                     }
                     if (protocol == TunnelProtocol.SSH || protocol == TunnelProtocol.SSH_JUMP) {
@@ -689,11 +918,21 @@ fun ProfileEditorScreen(
                             Spacer(Modifier.height(8.dp))
                             OutlinedTextField(
                                 value = jumpPassword,
-                                onValueChange = { jumpPassword = it },
+                                onValueChange = {
+                                    jumpPassword = it
+                                    jumpPasswordDirty = true
+                                },
                                 label = { Text("Contraseña Jump Host") },
+                                placeholder = if (secretsLoadState is SecretsLoadState.Loading && !jumpPasswordDirty) {
+                                    { Text("Cargando credencial...") }
+                                } else {
+                                    null
+                                },
                                 visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("editor_jump_password_input")
                             )
                         }
                     }
