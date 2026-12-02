@@ -383,6 +383,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     val isRefreshingExitIp by viewModel.isRefreshingExitIp.collectAsStateWithLifecycle()
                                     val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
                                     val catalogSyncError by viewModel.catalogSyncError.collectAsStateWithLifecycle()
+                                    val logs by viewModel.logs.collectAsStateWithLifecycle()
                                     DashboardScreen(
                                         connectionState = connectionState,
                                         profiles = profiles,
@@ -400,7 +401,10 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onDismissError = { viewModel.clearConnectionError() },
                                         isAdminMode = isAdminMode,
                                         isInitialClientSyncing = isInitialClientSyncing,
-                                        catalogSyncError = catalogSyncError
+                                        catalogSyncError = catalogSyncError,
+                                        logs = logs,
+                                        onClearLogs = { viewModel.clearLogs() },
+                                        onNotify = { viewModel.postMessage(it) }
                                     )
                                 }
                                 composable<AioRoute.Servers> {

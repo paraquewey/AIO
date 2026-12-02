@@ -156,6 +156,8 @@ object CatalogCryptoEngine {
                 passphraseSecretId = null,
                 jumpPasswordSecretId = null,
                 jumpPrivateKeySecretId = null,
+                noteHtmlEnabled = false,
+                noteHtml = "",
                 healthStatus = effectiveHealth,
                 healthFailureReason = effectiveReason
             )

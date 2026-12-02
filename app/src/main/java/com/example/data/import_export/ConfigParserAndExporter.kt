@@ -1,6 +1,7 @@
 package com.example.data.import_export
 
 import android.util.Base64
+import com.example.core.config.AppBuildMode
 import com.example.domain.models.DnsMode
 import com.example.domain.models.ProfileSecrets
 import com.example.domain.models.ServerHealthStatus
@@ -118,7 +119,10 @@ object ConfigParserAndExporter {
         }
     }
 
-    fun importFromText(rawInput: String): Result<List<ImportedProfileEntry>> {
+    fun importFromText(
+        rawInput: String,
+        isAdminMode: Boolean = AppBuildMode.isAdminMode
+    ): Result<List<ImportedProfileEntry>> {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
             return Result.failure(IllegalArgumentException("El contenido de importación está vacío."))
@@ -129,14 +133,14 @@ object ConfigParserAndExporter {
 
         // 1. Try JSON formats (AIO bundle, single profile, or sing-box config)
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-            return parseJsonImport(trimmed)
+            return parseJsonImport(trimmed, isAdminMode)
         }
 
         // 2. Try Clash YAML-subset if "proxies:" is present
         if (trimmed.contains("proxies:")) {
             val clashEntries = parseClashProxies(trimmed)
             if (clashEntries.isNotEmpty()) {
-                return validateImportedEntries(clashEntries)
+                return validateImportedEntries(clashEntries, isAdminMode)
             }
         }
 
@@ -154,11 +158,11 @@ object ConfigParserAndExporter {
         return if (entries.isEmpty()) {
             Result.failure(IllegalArgumentException("No se encontraron configuraciones válidas para importar."))
         } else {
-            validateImportedEntries(entries)
+            validateImportedEntries(entries, isAdminMode)
         }
     }
 
-    private fun parseJsonImport(rawJson: String): Result<List<ImportedProfileEntry>> {
+    private fun parseJsonImport(rawJson: String, isAdminMode: Boolean): Result<List<ImportedProfileEntry>> {
         // Check AIO Export Bundle first
         runCatching {
             val bundle = json.decodeFromString<AioExportBundle>(rawJson)
@@ -194,7 +198,7 @@ object ConfigParserAndExporter {
                         secrets = sec
                     )
                 }
-                return validateImportedEntries(imported)
+                return validateImportedEntries(imported, isAdminMode)
             }
         }
 
@@ -205,7 +209,7 @@ object ConfigParserAndExporter {
             if (outbounds != null) {
                 val parsed = parseSingBoxOutbounds(outbounds, rawJson)
                 if (parsed.isNotEmpty()) {
-                    return validateImportedEntries(parsed)
+                    return validateImportedEntries(parsed, isAdminMode)
                 }
             }
         }
@@ -227,7 +231,7 @@ object ConfigParserAndExporter {
                 ),
                 secrets = ProfileSecrets()
             )
-            return validateImportedEntries(listOf(entry))
+            return validateImportedEntries(listOf(entry), isAdminMode)
         }
 
         return Result.failure(IllegalArgumentException("JSON inválido o estructura de perfil no reconocida."))
@@ -542,8 +546,10 @@ object ConfigParserAndExporter {
     }
 
     private fun validateImportedEntries(
-        entries: List<ImportedProfileEntry>
+        entries: List<ImportedProfileEntry>,
+        isAdminMode: Boolean
     ): Result<List<ImportedProfileEntry>> {
+        val normalized = ArrayList<ImportedProfileEntry>(entries.size)
         for (entry in entries) {
             val p = entry.profile
             if (p.host.isBlank() || p.host.any { it.isWhitespace() }) {
@@ -555,8 +561,14 @@ object ConfigParserAndExporter {
             if (p.mtu !in 1200..9000) {
                 return Result.failure(IllegalArgumentException("MTU inválido (${p.mtu}) en '${p.name}'."))
             }
+            val safeProfile = if (isAdminMode) {
+                p
+            } else {
+                p.copy(noteHtmlEnabled = false, noteHtml = "")
+            }
+            normalized.add(entry.copy(profile = safeProfile))
         }
-        return Result.success(entries)
+        return Result.success(normalized)
     }
 
     private fun splitUserPass(rawUserInfo: String): Pair<String, String> {

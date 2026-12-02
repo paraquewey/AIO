@@ -58,6 +58,9 @@ data class TunnelProfile(
     // Custom Server Message (HTML/CSS/JS)
     val serverMessageMode: ServerMessageMode = ServerMessageMode.ORIGINAL,
     val customServerMessageHtml: String = "",
+    // Admin-only NOTE HTML card rendered in SSH tab (never distributed to Client)
+    val noteHtmlEnabled: Boolean = false,
+    val noteHtml: String = "",
     // Organization, Audit & Health Metadata
     val category: String = "General",
     val colorTagHex: Long = 0xFF7B61FFL,

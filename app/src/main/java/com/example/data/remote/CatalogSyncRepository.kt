@@ -138,6 +138,8 @@ class CatalogSyncRepository(
                             } else {
                                 entry.profile.healthFailureReason
                             },
+                            noteHtmlEnabled = if (AppBuildMode.isAdminMode) existing?.noteHtmlEnabled ?: false else false,
+                            noteHtml = if (AppBuildMode.isAdminMode) existing?.noteHtml.orEmpty() else "",
                             tags = mergedTags
                         )
                         profileRepository.saveProfile(

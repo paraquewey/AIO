@@ -71,6 +71,7 @@ import com.example.domain.models.TransportType
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
 import com.example.presentation.components.GlassCard
+import com.example.presentation.components.SafeNoteHtmlWebView
 import com.example.presentation.components.ServerAuditFormatters
 import com.example.presentation.state.InstalledAppInfo
 import com.example.vpn.tun.DnsManager
@@ -166,6 +167,12 @@ fun ProfileEditorScreen(
     }
     var customServerMessageHtml by remember {
         mutableStateOf(existingProfile?.customServerMessageHtml ?: "")
+    }
+    var noteHtmlEnabled by remember {
+        mutableStateOf(existingProfile?.noteHtmlEnabled ?: false)
+    }
+    var noteHtml by remember {
+        mutableStateOf(existingProfile?.noteHtml ?: "")
     }
     var expiresAtMillis by remember { mutableStateOf(existingProfile?.expiresAtMillis) }
     var expiryDaysText by remember { mutableStateOf("") }
@@ -283,6 +290,8 @@ fun ProfileEditorScreen(
                                 splitTunnelPackages = selectedPackages.toList(),
                                 serverMessageMode = serverMessageMode,
                                 customServerMessageHtml = customServerMessageHtml,
+                                noteHtmlEnabled = noteHtmlEnabled,
+                                noteHtml = noteHtml,
                                 category = category.trim().ifBlank { "General" },
                                 colorTagHex = colorTagHex,
                                 tags = tags,
@@ -896,6 +905,97 @@ fun ProfileEditorScreen(
                                 .fillMaxWidth()
                                 .testTag("editor_server_msg_html_input")
                         )
+                    }
+                }
+
+                // Admin-only NOTE HTML card rendered in Dashboard SSH tab
+                GlassCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "NOTE HTML",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = SpaceEmerald
+                            )
+                            Text(
+                                text = "Nota HTML privada visible solo en Inicio (SSH) de Admin. Nunca se exporta al cliente.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = noteHtmlEnabled,
+                            onCheckedChange = { noteHtmlEnabled = it },
+                            modifier = Modifier.testTag("editor_note_html_switch")
+                        )
+                    }
+
+                    if (noteHtmlEnabled) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = noteHtml,
+                            onValueChange = { noteHtml = it },
+                            label = { Text("Código HTML / CSS de la nota") },
+                            placeholder = {
+                                Text("<div style=\"color:#00FF87;font-weight:bold;\">Cuenta VIP · Renovación día 15</div>")
+                            },
+                            supportingText = {
+                                Text(
+                                    "Renderizado offline sin JavaScript ni acceso externo a red.",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            singleLine = false,
+                            minLines = 4,
+                            maxLines = 10,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("editor_note_html_input")
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = { noteHtml = "" },
+                                enabled = noteHtml.isNotEmpty(),
+                                modifier = Modifier.testTag("editor_note_html_clear_button")
+                            ) {
+                                Text("Limpiar")
+                            }
+                        }
+
+                        if (noteHtml.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "Vista previa segura",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF07140F),
+                                border = BorderStroke(1.dp, SpaceEmerald.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                SafeNoteHtmlWebView(
+                                    profileKey = existingProfile?.id ?: "editor_preview",
+                                    htmlContent = noteHtml,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp)
+                                        .testTag("editor_note_html_preview")
+                                )
+                            }
+                        }
                     }
                 }
             }
