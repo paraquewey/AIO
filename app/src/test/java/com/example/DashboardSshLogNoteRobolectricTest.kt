@@ -12,6 +12,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
@@ -30,6 +32,7 @@ import com.example.domain.models.ProfileSecrets
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
+import com.example.presentation.components.computeSafeNoteHeightDp
 import com.example.presentation.components.isSafeNoteSchemeAllowed
 import com.example.presentation.components.wrapSafeNoteHtml
 import com.example.presentation.configs.ProfileEditorScreen
@@ -395,10 +398,36 @@ class DashboardSshLogNoteRobolectricTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("editor_note_html_input").performScrollTo().performTextInput("<b>Final Note</b>")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("editor_note_html_preview").performScrollTo().assertExists()
         composeRule.onNodeWithTag("editor_save_button").performClick()
         composeRule.waitForIdle()
 
         assertEquals(true, savedProfile?.noteHtmlEnabled)
         assertEquals("<b>Final Note</b>", savedProfile?.noteHtml)
+    }
+
+    @Test
+    fun `safe note html computes uncapped dynamic height from contentHeight and scale without JS`() {
+        val wrapped = wrapSafeNoteHtml("<div style='height:950px'>Tall Panel</div>")
+        assertTrue(wrapped.contains("height: auto !important"))
+        assertTrue(wrapped.contains("min-height: 0 !important"))
+        assertTrue(wrapped.contains("margin: 0"))
+        assertTrue(wrapped.contains("padding: 0"))
+        assertTrue(wrapped.contains("overflow-x: hidden"))
+
+        val wrappedDoc = wrapSafeNoteHtml("<!DOCTYPE html><html lang=\"es\"><head><style>body{min-height:100vh}</style></head><body>Hi</body></html>")
+        assertTrue(wrappedDoc.contains("default-src 'none'; script-src 'none'"))
+        assertTrue(wrappedDoc.contains("height: auto !important"))
+
+        val xxhdpi = Density(density = 3.0f)
+        // Very short single-line HTML shrinks cleanly with minimum 24.dp floor
+        assertEquals(24.dp, computeSafeNoteHeightDp(contentHeightCssPx = 16, webViewScale = 3.0f, density = xxhdpi))
+        // Medium HTML matches exact content height + 2dp descender margin
+        assertEquals(122.dp, computeSafeNoteHeightDp(contentHeightCssPx = 120, webViewScale = 3.0f, density = xxhdpi))
+        // Tall HTML (> 480dp) expands without any rigid 480dp cap
+        assertEquals(1202.dp, computeSafeNoteHeightDp(contentHeightCssPx = 1200, webViewScale = 3.0f, density = xxhdpi))
+        // Non-positive contentHeight does not override current state
+        assertEquals(null, computeSafeNoteHeightDp(contentHeightCssPx = 0, webViewScale = 3.0f, density = xxhdpi))
     }
 }
