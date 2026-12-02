@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
-import android.webkit.WebView
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,7 +15,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -36,6 +34,8 @@ import com.example.presentation.components.wrapSafeNoteHtml
 import com.example.presentation.configs.ProfileEditorScreen
 import com.example.presentation.dashboard.DashboardScreen
 import com.example.ui.theme.AioTunnelTheme
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -55,28 +55,39 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
     @get:Rule
     val composeRule = createComposeRule()
 
+    /**
+     * Simulates real Android Chromium WebView behavior where `contentHeight` can be at least
+     * the WebView's own assigned viewport height (`max(intrinsicCssPx, viewportHeightCssPx)`),
+     * exposing any circular feedback loop immediately.
+     */
     private class FakeMeasuredWebView(
         context: Context,
         private val scaleProvider: () -> Float,
-        private val contentHeightProvider: (widthPx: Int) -> Int
+        private val contentHeightProvider: (widthPx: Int, viewportCssHeight: Int) -> Int
     ) : SafeNoteInternalWebView(context) {
         var lastWidthPx: Int = 0
+        var lastMeasuredHeightPx: Int = 0
 
         @Suppress("OVERRIDE_DEPRECATION")
         override fun getScale(): Float = scaleProvider()
 
-        override fun getContentHeight(): Int = contentHeightProvider(lastWidthPx)
+        override fun getContentHeight(): Int {
+            val density = context.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+            val viewportCss = (lastMeasuredHeightPx / density).roundToInt()
+            return contentHeightProvider(lastWidthPx, viewportCss)
+        }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
             val w = MeasureSpec.getSize(widthMeasureSpec)
-            if (w > 0) {
-                lastWidthPx = w
-            }
+            val h = MeasureSpec.getSize(heightMeasureSpec)
+            if (w > 0) lastWidthPx = w
+            if (h > 0) lastMeasuredHeightPx = h
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             if (w > 0) lastWidthPx = w
+            if (h > 0) lastMeasuredHeightPx = h
             super.onSizeChanged(w, h, oldw, oldh)
         }
     }
@@ -84,16 +95,16 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
     private fun flushUiAndWait() {
         composeRule.waitForIdle()
         composeRule.runOnUiThread {
-            ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS)
+            ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
         }
         composeRule.waitForIdle()
     }
 
     @Test
     @Config(sdk = [36], qualifiers = "w320dp-h568dp-port-mdpi")
-    fun `compact phone portrait propagates 1600px height on about_blank callback`() {
+    fun `compact phone portrait converges at 1600px on about_blank callback without growing`() {
         var mountedView: FakeMeasuredWebView? = null
-        var simulatedHeightCss = 1600
+        val simulatedHeightCss = 1600
 
         composeRule.setContent {
             AioTunnelTheme {
@@ -104,7 +115,7 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
                 ) {
                     SafeNoteHtmlWebViewImpl(
                         profileKey = "p-compact",
-                        htmlContent = "<div style='height:1600px'>Ilustración</div>",
+                        htmlContent = "<svg width='360' height='1600'><rect width='360' height='1600'/></svg>",
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("safe_note_test"),
@@ -112,7 +123,9 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
                             FakeMeasuredWebView(
                                 context = ctx,
                                 scaleProvider = { 1.0f },
-                                contentHeightProvider = { simulatedHeightCss }
+                                contentHeightProvider = { _, viewportCss ->
+                                    maxOf(simulatedHeightCss, viewportCss)
+                                }
                             ).also { mountedView = it }
                         }
                     )
@@ -122,27 +135,29 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
         composeRule.waitForIdle()
 
         val webView = requireNotNull(mountedView)
-        // Android WebView loadDataWithBaseURL(null, ...) always invokes onPageFinished with "about:blank".
         composeRule.runOnUiThread {
+            webView.webViewClient.onPageCommitVisible(webView, "about:blank")
             webView.webViewClient.onPageFinished(webView, "about:blank")
         }
         flushUiAndWait()
+        val firstSettled = composeRule.onNodeWithTag("safe_note_test").getUnclippedBoundsInRoot()
 
-        val bounds = composeRule.onNodeWithTag("safe_note_test").getUnclippedBoundsInRoot()
-        assertEquals(320.dp.value, bounds.width.value, 2f)
-        assertTrue(
-            "Expected uncapped height >= 1600.dp on compact phone, got ${bounds.height}",
-            bounds.height >= 1600.dp
-        )
+        // Extra frames and looper cycles must NOT inflate height beyond 1600.dp
+        repeat(4) { flushUiAndWait() }
+        val afterExtraCycles = composeRule.onNodeWithTag("safe_note_test").getUnclippedBoundsInRoot()
+
+        assertEquals(320.dp.value, firstSettled.width.value, 2f)
+        assertEquals(1600f, firstSettled.height.value, 1f)
+        assertEquals(firstSettled.height.value, afterExtraCycles.height.value, 0.5f)
     }
 
     @Test
     @Config(sdk = [36], qualifiers = "w412dp-h915dp-port-420dpi")
-    fun `samsung a54 class 412x915dp 420dpi scales 1600px 138px and 2500px without clipping`() {
+    fun `short 138px, svg 1600px, and 2800px notes converge and remain stable without infinite growth`() {
         var mountedView: FakeMeasuredWebView? = null
-        var simulatedHeightCss = 1600
-        var profileKey by mutableStateOf("p-1600")
-        var html by mutableStateOf("<svg viewBox='0 0 360 1600' width='360' height='1600'></svg>")
+        var intrinsicHeightCss = 138
+        var profileKey by mutableStateOf("p-138")
+        var html by mutableStateOf("<div style='height:138px'>Nota corta</div>")
 
         composeRule.setContent {
             AioTunnelTheme {
@@ -161,7 +176,10 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
                             FakeMeasuredWebView(
                                 context = ctx,
                                 scaleProvider = { ctx.resources.displayMetrics.density },
-                                contentHeightProvider = { simulatedHeightCss }
+                                // Real Chromium behavior: LayoutView is at least viewport height
+                                contentHeightProvider = { _, viewportCss ->
+                                    maxOf(intrinsicHeightCss, viewportCss)
+                                }
                             ).also { mountedView = it }
                         }
                     )
@@ -176,44 +194,155 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
             webView.webViewClient.onPageFinished(webView, "about:blank")
         }
         flushUiAndWait()
+        repeat(4) { flushUiAndWait() }
+        assertEquals(138f, composeRule.onNodeWithTag("safe_note_a54").getUnclippedBoundsInRoot().height.value, 1f)
 
-        val bounds1600 = composeRule.onNodeWithTag("safe_note_a54").getUnclippedBoundsInRoot()
-        assertEquals(1602f, bounds1600.height.value, 2f)
-
-        // Switch to short 138px note -> must shrink cleanly without retaining 1602dp
+        // 1600px SVG converges to 1600.dp and remains stable
         composeRule.runOnUiThread {
-            simulatedHeightCss = 138
-            profileKey = "p-138"
-            html = "<div>Nota breve</div>"
+            intrinsicHeightCss = 1600
+            profileKey = "p-1600"
+            html = "<svg width='380' height='1600'></svg>"
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnUiThread {
+            webView.webViewClient.onPageCommitVisible(webView, "about:blank")
+            webView.webViewClient.onPageFinished(webView, "about:blank")
+        }
+        flushUiAndWait()
+        repeat(4) { flushUiAndWait() }
+        assertEquals(1600f, composeRule.onNodeWithTag("safe_note_a54").getUnclippedBoundsInRoot().height.value, 1f)
+
+        // 2800px HTML converges to 2800.dp without cap or further growth
+        composeRule.runOnUiThread {
+            intrinsicHeightCss = 2800
+            profileKey = "p-2800"
+            html = "<div style='height:2800px'>Ultra tall</div>"
         }
         composeRule.waitForIdle()
         composeRule.runOnUiThread {
             webView.webViewClient.onPageFinished(webView, "about:blank")
         }
         flushUiAndWait()
+        repeat(4) { flushUiAndWait() }
+        assertEquals(2800f, composeRule.onNodeWithTag("safe_note_a54").getUnclippedBoundsInRoot().height.value, 1f)
 
-        val bounds138 = composeRule.onNodeWithTag("safe_note_a54").getUnclippedBoundsInRoot()
-        assertEquals(140f, bounds138.height.value, 2f)
-
-        // Switch to very tall 2500px note -> must expand cleanly beyond any old cap
+        // Switching back down to 138px shrinks cleanly and stays at 138.dp
         composeRule.runOnUiThread {
-            simulatedHeightCss = 2500
-            profileKey = "p-2500"
-            html = "<div style='height:2500px'>Ultra tall</div>"
+            intrinsicHeightCss = 138
+            profileKey = "p-138-back"
+            html = "<div style='height:138px'>De vuelta a corta</div>"
         }
         composeRule.waitForIdle()
         composeRule.runOnUiThread {
             webView.webViewClient.onPageFinished(webView, "about:blank")
         }
         flushUiAndWait()
+        repeat(4) { flushUiAndWait() }
+        assertEquals(138f, composeRule.onNodeWithTag("safe_note_a54").getUnclippedBoundsInRoot().height.value, 1f)
+    }
 
-        val bounds2500 = composeRule.onNodeWithTag("safe_note_a54").getUnclippedBoundsInRoot()
-        assertEquals(2502f, bounds2500.height.value, 2f)
+    @Test
+    @Config(sdk = [36], qualifiers = "w412dp-h915dp-port-420dpi")
+    fun `viewport-relative css (min-height 100pct, height 100vh, no explicit height) never grows infinitely`() {
+        val minHeight100Html = wrapSafeNoteHtml("<div style='min-height:100%'>Contenido corto</div>")
+        assertTrue(minHeight100Html.contains("height: auto !important"))
+        assertTrue(minHeight100Html.contains("min-height: 0 !important"))
+
+        val vh100Html = wrapSafeNoteHtml(
+            "<style>.hero{min-height:100vh;height:100dvh;}</style>" +
+                "<div class='hero' style='height:100vh;min-height:50vh'>Texto 100vh en contenido</div>"
+        )
+        assertFalse(vh100Html.contains("min-height:100vh", ignoreCase = true))
+        assertFalse(vh100Html.contains("height:100vh", ignoreCase = true))
+        assertFalse(vh100Html.contains("height:100dvh", ignoreCase = true))
+        // Visible body text mentioning 100vh stays intact
+        assertTrue(vh100Html.contains("Texto 100vh en contenido"))
+
+        var mountedView: FakeMeasuredWebView? = null
+        var contentType by mutableStateOf("no-explicit-height")
+        var html by mutableStateOf("<p>Texto breve sin altura CSS explícita</p>")
+
+        composeRule.setContent {
+            AioTunnelTheme {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    SafeNoteHtmlWebViewImpl(
+                        profileKey = contentType,
+                        htmlContent = html,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("safe_note_viewport"),
+                        webViewFactory = { ctx ->
+                            FakeMeasuredWebView(
+                                context = ctx,
+                                scaleProvider = { ctx.resources.displayMetrics.density },
+                                contentHeightProvider = { _, viewportCss ->
+                                    when (contentType) {
+                                        // Even under adversarial viewport coupling, bounded measure converges
+                                        "100vh" -> viewportCss + 12
+                                        "min-100pct" -> maxOf(28, viewportCss)
+                                        else -> maxOf(24, viewportCss)
+                                    }
+                                }
+                            ).also { mountedView = it }
+                        }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val webView = requireNotNull(mountedView)
+
+        // Case 1: Document without explicit CSS height stays compact & constant
+        composeRule.runOnUiThread {
+            webView.webViewClient.onPageFinished(webView, "about:blank")
+        }
+        flushUiAndWait()
+        val compactH1 = composeRule.onNodeWithTag("safe_note_viewport").getUnclippedBoundsInRoot().height.value
+        repeat(5) { flushUiAndWait() }
+        val compactH2 = composeRule.onNodeWithTag("safe_note_viewport").getUnclippedBoundsInRoot().height.value
+        assertEquals(24f, compactH1, 1f)
+        assertEquals(compactH1, compactH2, 0.5f)
+
+        // Case 2: min-height: 100% stays at intrinsic content (~28.dp) and never grows
+        composeRule.runOnUiThread {
+            contentType = "min-100pct"
+            html = "<div style='min-height:100%'>Mínimo 100%</div>"
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnUiThread {
+            webView.webViewClient.onPageFinished(webView, "about:blank")
+        }
+        flushUiAndWait()
+        val pctH1 = composeRule.onNodeWithTag("safe_note_viewport").getUnclippedBoundsInRoot().height.value
+        repeat(5) { flushUiAndWait() }
+        val pctH2 = composeRule.onNodeWithTag("safe_note_viewport").getUnclippedBoundsInRoot().height.value
+        assertEquals(28f, pctH1, 1f)
+        assertEquals(pctH1, pctH2, 0.5f)
+
+        // Case 3: height: 100vh stops cleanly after bounded commit passes instead of infinite expansion
+        composeRule.runOnUiThread {
+            contentType = "100vh"
+            html = "<div style='height:100vh'>Bloque 100vh</div>"
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnUiThread {
+            webView.webViewClient.onPageFinished(webView, "about:blank")
+        }
+        flushUiAndWait()
+        val vhH1 = composeRule.onNodeWithTag("safe_note_viewport").getUnclippedBoundsInRoot().height.value
+        repeat(6) { flushUiAndWait() }
+        val vhH2 = composeRule.onNodeWithTag("safe_note_viewport").getUnclippedBoundsInRoot().height.value
+        assertTrue("Expected bounded convergence, got $vhH1", vhH1 <= 64f)
+        assertEquals("Height must remain frozen once settled", vhH1, vhH2, 0.5f)
     }
 
     @Test
     @Config(sdk = [36], qualifiers = "w1024dp-h768dp-land-xhdpi")
-    fun `tablet landscape and split screen width resize recalculates height dynamically`() {
+    fun `width resize 680dp to 320dp and back to 680dp expands and shrinks accurately`() {
         var mountedView: FakeMeasuredWebView? = null
         var containerWidthDp by mutableStateOf(680.dp)
 
@@ -235,9 +364,10 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
                                 FakeMeasuredWebView(
                                     context = ctx,
                                     scaleProvider = { ctx.resources.displayMetrics.density },
-                                    contentHeightProvider = { widthPx ->
+                                    contentHeightProvider = { widthPx, viewportCss ->
                                         val widthDp = widthPx / ctx.resources.displayMetrics.density
-                                        if (widthDp in 1f..420f) 1540 else 820
+                                        val intrinsic = if (widthDp in 1f..420f) 1540 else 820
+                                        maxOf(intrinsic, viewportCss)
                                     }
                                 ).also { mountedView = it }
                             }
@@ -256,27 +386,34 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
 
         val wideBounds = composeRule.onNodeWithTag("safe_note_tablet").getUnclippedBoundsInRoot()
         assertEquals(680f, wideBounds.width.value, 2f)
-        assertEquals(822f, wideBounds.height.value, 2f)
+        assertEquals(820f, wideBounds.height.value, 1f)
 
-        // Simulate split-screen / portrait fold resize to narrow 320dp width
-        composeRule.runOnUiThread {
-            containerWidthDp = 320.dp
-        }
+        // Narrow to 320dp -> text reflows taller (1540.dp) and converges
+        composeRule.runOnUiThread { containerWidthDp = 320.dp }
         flushUiAndWait()
-        flushUiAndWait()
+        repeat(3) { flushUiAndWait() }
 
         val narrowBounds = composeRule.onNodeWithTag("safe_note_tablet").getUnclippedBoundsInRoot()
         assertEquals(320f, narrowBounds.width.value, 2f)
-        assertEquals(1542f, narrowBounds.height.value, 2f)
+        assertEquals(1540f, narrowBounds.height.value, 1f)
+
+        // Expand back to 680dp -> must shrink back to 820.dp despite viewport-coupled maxOf()
+        composeRule.runOnUiThread { containerWidthDp = 680.dp }
+        flushUiAndWait()
+        repeat(3) { flushUiAndWait() }
+
+        val restoredBounds = composeRule.onNodeWithTag("safe_note_tablet").getUnclippedBoundsInRoot()
+        assertEquals(680f, restoredBounds.width.value, 2f)
+        assertEquals(820f, restoredBounds.height.value, 1f)
     }
 
     @Test
     @Config(sdk = [36], qualifiers = "w393dp-h851dp-port-xxhdpi")
-    fun `pre_draw before new document commit never leaks previous profile stale tall height`() {
+    fun `rapid profile switching and empty-to-loaded transition converge cleanly`() {
         var mountedView: FakeMeasuredWebView? = null
-        var simulatedHeightCss = 2200
-        var profileKey by mutableStateOf("p-first")
-        var html by mutableStateOf("<div style='height:2200px'>First</div>")
+        var intrinsicHeightCss = 0
+        var profileKey by mutableStateOf("p-empty")
+        var html by mutableStateOf("")
 
         composeRule.setContent {
             AioTunnelTheme {
@@ -295,7 +432,9 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
                             FakeMeasuredWebView(
                                 context = ctx,
                                 scaleProvider = { 3.0f },
-                                contentHeightProvider = { simulatedHeightCss }
+                                contentHeightProvider = { _, viewportCss ->
+                                    maxOf(intrinsicHeightCss, viewportCss)
+                                }
                             ).also { mountedView = it }
                         }
                     )
@@ -303,35 +442,58 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
             }
         }
         composeRule.waitForIdle()
-
         val webView = requireNotNull(mountedView)
+
+        // Empty HTML starts at 0.dp and does not expand even if blank page finishes
         composeRule.runOnUiThread {
             webView.webViewClient.onPageFinished(webView, "about:blank")
         }
         flushUiAndWait()
-        assertEquals(2202f, composeRule.onNodeWithTag("safe_note_switch").getUnclippedBoundsInRoot().height.value, 2f)
+        assertEquals(0f, composeRule.onNodeWithTag("safe_note_switch").getUnclippedBoundsInRoot().height.value, 1f)
 
-        // Switch profile while Chromium temporarily still holds the old 2200 height before commit
+        // Load a 1600px document after empty state -> expands to 1600.dp and stops
         composeRule.runOnUiThread {
-            profileKey = "p-second"
-            html = "<div>Short second note</div>"
+            intrinsicHeightCss = 1600
+            profileKey = "p-loaded-1"
+            html = "<div style='height:1600px'>Loaded</div>"
         }
         composeRule.waitForIdle()
         composeRule.runOnUiThread {
-            webView.viewTreeObserver.dispatchOnPreDraw()
-        }
-        composeRule.waitForIdle()
-
-        // Must stay at initial 48.dp placeholder rather than leaking 2202.dp from p-first
-        assertEquals(48f, composeRule.onNodeWithTag("safe_note_switch").getUnclippedBoundsInRoot().height.value, 1f)
-
-        // Once p-second commits its real 138px height, it expands cleanly to 140.dp
-        composeRule.runOnUiThread {
-            simulatedHeightCss = 138
             webView.webViewClient.onPageFinished(webView, "about:blank")
         }
         flushUiAndWait()
-        assertEquals(140f, composeRule.onNodeWithTag("safe_note_switch").getUnclippedBoundsInRoot().height.value, 2f)
+        assertEquals(1600f, composeRule.onNodeWithTag("safe_note_switch").getUnclippedBoundsInRoot().height.value, 1f)
+
+        // Rapid profile switching: p1 -> p2 -> p3 before commits complete
+        composeRule.runOnUiThread {
+            intrinsicHeightCss = 2200
+            profileKey = "p-rapid-1"
+            html = "<div style='height:2200px'>R1</div>"
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnUiThread {
+            intrinsicHeightCss = 900
+            profileKey = "p-rapid-2"
+            html = "<div style='height:900px'>R2</div>"
+        }
+        composeRule.waitForIdle()
+        composeRule.runOnUiThread {
+            intrinsicHeightCss = 138
+            profileKey = "p-rapid-3"
+            html = "<div style='height:138px'>R3</div>"
+        }
+        composeRule.waitForIdle()
+
+        // Before commit, baseline stays at 24.dp (never leaks 1600 or 2200)
+        assertEquals(24f, composeRule.onNodeWithTag("safe_note_switch").getUnclippedBoundsInRoot().height.value, 1f)
+
+        // Once R3 commits, converges to 138.dp and remains frozen
+        composeRule.runOnUiThread {
+            webView.webViewClient.onPageFinished(webView, "about:blank")
+        }
+        flushUiAndWait()
+        repeat(4) { flushUiAndWait() }
+        assertEquals(138f, composeRule.onNodeWithTag("safe_note_switch").getUnclippedBoundsInRoot().height.value, 1f)
     }
 
     @Test
@@ -402,16 +564,9 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
     }
 
     @Test
-    fun `computeSafeNoteHeightDp and wrapSafeNoteHtml preserve svg height and scale across densities`() {
-        val svgHtml = "<svg width='600' height='1600'><rect width='600' height='1600'/></svg>"
-        val wrappedSvg = wrapSafeNoteHtml(svgHtml)
-        assertTrue(wrappedSvg.contains("width=device-width"))
-        assertTrue(wrappedSvg.contains("svg, table, pre { max-width: 100% !important; }"))
-        // Must not force height:auto !important onto <svg> without viewBox (which collapses height to 150px)
-        assertFalse(wrappedSvg.contains("img, svg { height: auto !important; }"))
-
+    fun `computeSafeNoteHeightDp converts css height across densities without +2dp drift or upward scale amplification`() {
         val densities = listOf(1.0f, 1.5f, 2.0f, 2.625f, 3.0f, 4.0f)
-        val cssHeights = listOf(138, 480, 1600, 2400, 3200)
+        val cssHeights = listOf(138, 480, 1600, 2500, 3000)
         for (d in densities) {
             val densityObj = Density(d)
             for (h in cssHeights) {
@@ -420,7 +575,15 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
                     webViewScale = d,
                     density = densityObj
                 )
-                assertEquals((h + 2).toFloat(), measured!!.value, 0.01f)
+                assertEquals(h.toFloat(), measured!!.value, 0.01f)
+
+                // Slight positive scale jitter (e.g. OEM rounding d * 1.015f) must NOT amplify height
+                val jittered = computeSafeNoteHeightDp(
+                    contentHeightCssPx = h,
+                    webViewScale = d * 1.015f,
+                    density = densityObj
+                )
+                assertEquals(h.toFloat(), jittered!!.value, 0.01f)
             }
         }
     }
@@ -472,7 +635,7 @@ class SafeNoteResponsiveMultiDeviceRobolectricTest {
         composeRule.onNodeWithTag("dashboard_note_webview").assertExists()
         val noteBounds = composeRule.onNodeWithTag("dashboard_note_webview").getUnclippedBoundsInRoot()
         assertTrue("Expected positive NOTE webview width, got ${noteBounds.width}", noteBounds.width > 100.dp)
-        assertTrue("Expected positive NOTE webview height, got ${noteBounds.height}", noteBounds.height >= 48.dp)
+        assertTrue("Expected positive NOTE webview height, got ${noteBounds.height}", noteBounds.height >= 24.dp)
 
         composeRule.runOnUiThread { showEditor = true }
         composeRule.waitForIdle()

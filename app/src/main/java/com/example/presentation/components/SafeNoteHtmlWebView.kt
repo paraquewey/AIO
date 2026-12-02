@@ -5,7 +5,6 @@ import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -37,42 +36,64 @@ private const val SAFE_NOTE_CSP =
         "frame-src 'none'; base-uri 'none'; form-action 'none'; " +
         "style-src 'unsafe-inline'; img-src data:; font-src data:;"
 
+private const val BASELINE_NOTE_HEIGHT_DP = 24f
+private const val IMAGE_SETTLE_DELAY_MS = 160L
+
+private val STYLE_BLOCK_REGEX = Regex("(?is)(<style\\b[^>]*>)(.*?)(</style>)")
+private val INLINE_STYLE_ATTR_REGEX = Regex("(?is)(\\bstyle\\s*=\\s*)([\"'])(.*?)(\\2)")
+private val CSS_MIN_HEIGHT_VH_REGEX =
+    Regex("(?i)min-height\\s*:\\s*\\d+(?:\\.\\d+)?\\s*(?:d|s|l)?vh\\b(?:\\s*!important)?")
+private val CSS_HEIGHT_VH_REGEX =
+    Regex("(?i)(?<![a-z-])height\\s*:\\s*\\d+(?:\\.\\d+)?\\s*(?:d|s|l)?vh\\b(?:\\s*!important)?")
+
 internal open class SafeNoteInternalWebView(context: Context) : WebView(context) {
-    internal var onAvailableWidthChanged: (() -> Unit)? = null
+    internal var onAvailableWidthChanged: ((Int) -> Unit)? = null
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && w != oldw) {
-            onAvailableWidthChanged?.invoke()
+        if (w > 0 && w != oldw && oldw > 0) {
+            onAvailableWidthChanged?.invoke(w)
         }
     }
 }
 
 private class SafeNoteLoadTracker {
     val generation = AtomicLong(0L)
+
     @Volatile
     var activeLoadGen: Long = 0L
+
     @Volatile
     var hasCommittedCurrentLoad: Boolean = false
+
     @Volatile
     var isClearingToBlank: Boolean = false
-    var lastMeasuredWidthPx: Int = 0
+
+    @Volatile
+    var isEmptyContent: Boolean = false
+
+    var lastHandledWidthPx: Int = 0
     var lastLoadedPair: Pair<String, String>? = null
     var webViewRef: SafeNoteInternalWebView? = null
     var density: Density = Density(1f)
     var onMeasuredHeight: (Dp) -> Unit = {}
-    var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
-    var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    var onResetToBaseline: () -> Unit = {}
     private val pendingTasks = mutableListOf<Runnable>()
 
     fun syncHeightIfValid(webView: WebView, expectedGen: Long = activeLoadGen) {
-        if (isClearingToBlank || !hasCommittedCurrentLoad || generation.get() != expectedGen) return
+        if (isClearingToBlank || isEmptyContent || !hasCommittedCurrentLoad) return
+        if (generation.get() != expectedGen) return
         val measured = measureSafeNoteHeightDp(webView, density) ?: return
         onMeasuredHeight(measured)
     }
 
-    fun scheduleHeightSyncPasses(webView: WebView, expectedGen: Long) {
-        if (isClearingToBlank || !hasCommittedCurrentLoad || generation.get() != expectedGen) return
+    fun scheduleDeterministicMeasure(
+        webView: WebView,
+        expectedGen: Long,
+        includeImageSettle: Boolean
+    ) {
+        if (isClearingToBlank || isEmptyContent || !hasCommittedCurrentLoad) return
+        if (generation.get() != expectedGen) return
         cancelPendingTasks(webView)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -88,18 +109,40 @@ private class SafeNoteLoadTracker {
             }
         }
 
-        val delaysMs = longArrayOf(0L, 60L, 180L, 420L, 900L)
-        for (delay in delaysMs) {
-            val task = Runnable {
-                syncHeightIfValid(webView, expectedGen)
-            }
-            pendingTasks.add(task)
-            if (delay == 0L) {
-                webView.post(task)
-            } else {
-                webView.postDelayed(task, delay)
-            }
+        val immediateTask = Runnable { syncHeightIfValid(webView, expectedGen) }
+        pendingTasks.add(immediateTask)
+        webView.post(immediateTask)
+
+        if (includeImageSettle) {
+            val settleTask = Runnable { syncHeightIfValid(webView, expectedGen) }
+            pendingTasks.add(settleTask)
+            webView.postDelayed(settleTask, IMAGE_SETTLE_DELAY_MS)
         }
+    }
+
+    fun handleWidthChanged(webView: WebView, newWidthPx: Int) {
+        if (newWidthPx <= 0) return
+        if (lastHandledWidthPx == 0) {
+            lastHandledWidthPx = newWidthPx
+            return
+        }
+        if (newWidthPx == lastHandledWidthPx) return
+        lastHandledWidthPx = newWidthPx
+
+        if (isEmptyContent || !hasCommittedCurrentLoad) return
+
+        val nextGen = generation.incrementAndGet()
+        activeLoadGen = nextGen
+        cancelPendingTasks(webView)
+        onResetToBaseline()
+
+        // Allow Compose one frame to commit the baseline height and new width before measuring.
+        val firstMeasure = Runnable { syncHeightIfValid(webView, nextGen) }
+        val settleMeasure = Runnable { syncHeightIfValid(webView, nextGen) }
+        pendingTasks.add(firstMeasure)
+        pendingTasks.add(settleMeasure)
+        webView.postDelayed(firstMeasure, 40L)
+        webView.postDelayed(settleMeasure, IMAGE_SETTLE_DELAY_MS)
     }
 
     fun cancelPendingTasks(webView: WebView) {
@@ -107,17 +150,6 @@ private class SafeNoteLoadTracker {
             webView.removeCallbacks(task)
         }
         pendingTasks.clear()
-    }
-
-    fun detachListeners(webView: WebView) {
-        cancelPendingTasks(webView)
-        val vto = webView.viewTreeObserver
-        if (vto.isAlive) {
-            preDrawListener?.let { vto.removeOnPreDrawListener(it) }
-            globalLayoutListener?.let { vto.removeOnGlobalLayoutListener(it) }
-        }
-        preDrawListener = null
-        globalLayoutListener = null
     }
 }
 
@@ -130,11 +162,13 @@ private class SafeNoteLoadTracker {
  * - Strict CSP blocks scripts, network connections, frames, objects, and external links.
  * - `shouldOverrideUrlLoading` blocks all link navigation.
  * - `shouldInterceptRequest` blocks every non-`about:` / non-`data:` request.
- * - Universal responsive width (`useWideViewPort = true`, `loadWithOverviewMode = false`,
- *   `width=device-width`) + uncapped dynamic JS-free height sizing via
- *   `WebView.contentHeight * WebView.scale / density`, `postVisualStateCallback`,
- *   `ViewTreeObserver`, and `onSizeChanged` width-change re-measurement.
- * - Per-load generation counter cancels/ignores stale callbacks on rapid profile switches.
+ * - Deterministic, non-circular JS-free height sizing:
+ *   - No `OnPreDrawListener`, no `OnGlobalLayoutListener`, and no artificial `+2dp` inflation.
+ *   - Measures strictly on document commit (`onPageCommitVisible` / `onPageFinished` +
+ *     `postVisualStateCallback` + one bounded `160ms` settle check for inline `data:` images)
+ *     and re-measures from baseline when available width changes.
+ *   - Neutralizes viewport-coupled CSS (`100%` / `100vh`) so `WebView.contentHeight` reflects
+ *     intrinsic document height rather than Compose's assigned viewport height.
  */
 @Composable
 fun SafeNoteHtmlWebView(
@@ -158,27 +192,37 @@ internal fun SafeNoteHtmlWebViewImpl(
     webViewFactory: (Context) -> SafeNoteInternalWebView = ::SafeNoteInternalWebView
 ) {
     val density = LocalDensity.current
+    val isBlankHtml = remember(htmlContent) { htmlContent.isBlank() }
     val defaultTextHex = remember {
         String.format("#%06X", 0xFFFFFF and EmeraldTextPrimary.toArgb())
     }
-    val wrappedHtml = remember(htmlContent, defaultTextHex) {
-        wrapSafeNoteHtml(htmlContent, defaultTextHex)
+    val wrappedHtml = remember(htmlContent, defaultTextHex, isBlankHtml) {
+        if (isBlankHtml) "" else wrapSafeNoteHtml(htmlContent, defaultTextHex)
     }
 
     val generationKey = remember(profileKey, wrappedHtml) { profileKey to wrappedHtml }
-    var contentHeightDp by remember(generationKey) { mutableStateOf(48.dp) }
+    var contentHeightDp by remember(generationKey) {
+        mutableStateOf(if (isBlankHtml) 0.dp else BASELINE_NOTE_HEIGHT_DP.dp)
+    }
     val tracker = remember { SafeNoteLoadTracker() }
     tracker.density = density
+    tracker.isEmptyContent = isBlankHtml
     tracker.onMeasuredHeight = { measuredDp ->
         if (abs(contentHeightDp.value - measuredDp.value) >= 1f) {
             contentHeightDp = measuredDp
+        }
+    }
+    tracker.onResetToBaseline = {
+        val baseline = if (isBlankHtml) 0.dp else BASELINE_NOTE_HEIGHT_DP.dp
+        if (abs(contentHeightDp.value - baseline.value) >= 1f) {
+            contentHeightDp = baseline
         }
     }
 
     DisposableEffect(tracker) {
         onDispose {
             tracker.generation.incrementAndGet()
-            tracker.webViewRef?.let { tracker.detachListeners(it) }
+            tracker.webViewRef?.let { tracker.cancelPendingTasks(it) }
         }
     }
 
@@ -186,13 +230,11 @@ internal fun SafeNoteHtmlWebViewImpl(
         modifier = modifier
             .fillMaxWidth()
             .onSizeChanged { intSize ->
-                if (intSize.width > 0 && intSize.width != tracker.lastMeasuredWidthPx) {
-                    val hadPreviousWidth = tracker.lastMeasuredWidthPx > 0
-                    tracker.lastMeasuredWidthPx = intSize.width
-                    if (hadPreviousWidth) {
-                        tracker.webViewRef?.let { wv ->
-                            tracker.scheduleHeightSyncPasses(wv, tracker.activeLoadGen)
-                        }
+                tracker.webViewRef?.let { wv ->
+                    tracker.handleWidthChanged(wv, intSize.width)
+                } ?: run {
+                    if (intSize.width > 0 && tracker.lastHandledWidthPx == 0) {
+                        tracker.lastHandledWidthPx = intSize.width
                     }
                 }
             }
@@ -234,21 +276,9 @@ internal fun SafeNoteHtmlWebViewImpl(
                     defaultTextEncodingName = "UTF-8"
                 }
 
-                onAvailableWidthChanged = {
-                    tracker.scheduleHeightSyncPasses(this, tracker.activeLoadGen)
+                onAvailableWidthChanged = { newWidthPx ->
+                    tracker.handleWidthChanged(this, newWidthPx)
                 }
-
-                val preDraw = ViewTreeObserver.OnPreDrawListener {
-                    tracker.syncHeightIfValid(this)
-                    true
-                }
-                val globalLayout = ViewTreeObserver.OnGlobalLayoutListener {
-                    tracker.syncHeightIfValid(this)
-                }
-                tracker.preDrawListener = preDraw
-                tracker.globalLayoutListener = globalLayout
-                viewTreeObserver.addOnPreDrawListener(preDraw)
-                viewTreeObserver.addOnGlobalLayoutListener(globalLayout)
 
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
@@ -274,10 +304,14 @@ internal fun SafeNoteHtmlWebViewImpl(
 
                     override fun onPageCommitVisible(view: WebView?, url: String?) {
                         super.onPageCommitVisible(view, url)
-                        if (tracker.isClearingToBlank) return
+                        if (tracker.isClearingToBlank || tracker.isEmptyContent) return
                         tracker.hasCommittedCurrentLoad = true
                         val wv = view ?: return
-                        tracker.scheduleHeightSyncPasses(wv, tracker.activeLoadGen)
+                        tracker.scheduleDeterministicMeasure(
+                            webView = wv,
+                            expectedGen = tracker.activeLoadGen,
+                            includeImageSettle = false
+                        )
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -286,9 +320,14 @@ internal fun SafeNoteHtmlWebViewImpl(
                             tracker.isClearingToBlank = false
                             return
                         }
+                        if (tracker.isEmptyContent) return
                         tracker.hasCommittedCurrentLoad = true
                         val wv = view ?: return
-                        tracker.scheduleHeightSyncPasses(wv, tracker.activeLoadGen)
+                        tracker.scheduleDeterministicMeasure(
+                            webView = wv,
+                            expectedGen = tracker.activeLoadGen,
+                            includeImageSettle = true
+                        )
                     }
                 }
             }
@@ -299,20 +338,26 @@ internal fun SafeNoteHtmlWebViewImpl(
                 val nextGen = tracker.generation.incrementAndGet()
                 tracker.activeLoadGen = nextGen
                 tracker.hasCommittedCurrentLoad = false
-                tracker.isClearingToBlank = false
                 tracker.cancelPendingTasks(webView)
                 webView.stopLoading()
                 webView.scrollTo(0, 0)
                 tracker.lastLoadedPair = generationKey
-                webView.loadDataWithBaseURL(null, wrappedHtml, "text/html", "UTF-8", null)
+                if (isBlankHtml) {
+                    tracker.isClearingToBlank = true
+                    webView.loadUrl("about:blank")
+                } else {
+                    tracker.isClearingToBlank = false
+                    webView.loadDataWithBaseURL(null, wrappedHtml, "text/html", "UTF-8", null)
+                }
             }
         },
         onRelease = { webView ->
             tracker.generation.incrementAndGet()
             tracker.hasCommittedCurrentLoad = false
-            tracker.detachListeners(webView)
+            tracker.cancelPendingTasks(webView)
             webView.onAvailableWidthChanged = null
             tracker.lastLoadedPair = null
+            tracker.lastHandledWidthPx = 0
             tracker.webViewRef = null
             runCatching {
                 webView.stopLoading()
@@ -346,13 +391,15 @@ internal fun computeSafeNoteHeightDp(
     density: Density
 ): Dp? {
     if (contentHeightCssPx <= 0) return null
-    val rawDp = if (webViewScale > 0f) {
-        val physicalPx = contentHeightCssPx.toFloat() * webViewScale
-        with(density) { physicalPx.toDp() }.value
+    val densityFactor = density.density.takeIf { it > 0f } ?: 1f
+    val effectivePageScale = if (webViewScale > 0f) {
+        val rawRatio = webViewScale / densityFactor
+        if (abs(rawRatio - 1f) < 0.02f) 1f else rawRatio.coerceIn(0.25f, 1.0f)
     } else {
-        contentHeightCssPx.toFloat()
+        1f
     }
-    return (rawDp + 2f).coerceAtLeast(24f).dp
+    val rawDp = contentHeightCssPx.toFloat() * effectivePageScale
+    return rawDp.coerceAtLeast(BASELINE_NOTE_HEIGHT_DP).dp
 }
 
 internal fun isSafeNoteSchemeAllowed(scheme: String?): Boolean {
@@ -365,10 +412,23 @@ private fun emptyBlockedWebResourceResponse(): WebResourceResponse = WebResource
     ByteArrayInputStream(ByteArray(0))
 )
 
+private fun neutralizeViewportHeightCss(cssFragment: String): String =
+    cssFragment
+        .replace(CSS_MIN_HEIGHT_VH_REGEX, "min-height: 0")
+        .replace(CSS_HEIGHT_VH_REGEX, "height: auto")
+
 internal fun wrapSafeNoteHtml(rawHtml: String, defaultTextHex: String = "#F3F7F5"): String {
-    val sanitizedInput = rawHtml.trim()
+    val strippedInput = rawHtml.trim()
         .replace(Regex("(?is)<script\\b[^>]*>.*?</script>"), "")
         .replace(Regex("(?is)<meta\\b[^>]*http-equiv\\s*=\\s*[\"']?Content-Security-Policy[\"']?[^>]*>"), "")
+
+    val sanitizedInput = strippedInput
+        .replace(STYLE_BLOCK_REGEX) { match ->
+            "${match.groupValues[1]}${neutralizeViewportHeightCss(match.groupValues[2])}${match.groupValues[3]}"
+        }
+        .replace(INLINE_STYLE_ATTR_REGEX) { match ->
+            "${match.groupValues[1]}${match.groupValues[2]}${neutralizeViewportHeightCss(match.groupValues[3])}${match.groupValues[4]}"
+        }
 
     val headSecurityAndBaseCss = """
         <meta charset="utf-8" />
@@ -383,6 +443,7 @@ internal fun wrapSafeNoteHtml(rawHtml: String, defaultTextHex: String = "#F3F7F5
             padding: 0;
             height: auto !important;
             min-height: 0 !important;
+            max-height: none !important;
             background: transparent;
             color: $defaultTextHex;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;

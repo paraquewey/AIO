@@ -423,10 +423,10 @@ class DashboardSshLogNoteRobolectricTest {
         val xxhdpi = Density(density = 3.0f)
         // Very short single-line HTML shrinks cleanly with minimum 24.dp floor
         assertEquals(24.dp, computeSafeNoteHeightDp(contentHeightCssPx = 16, webViewScale = 3.0f, density = xxhdpi))
-        // Medium HTML matches exact content height + 2dp descender margin
-        assertEquals(122.dp, computeSafeNoteHeightDp(contentHeightCssPx = 120, webViewScale = 3.0f, density = xxhdpi))
+        // Medium HTML matches exact content height without artificial +2dp inflation
+        assertEquals(120.dp, computeSafeNoteHeightDp(contentHeightCssPx = 120, webViewScale = 3.0f, density = xxhdpi))
         // Tall HTML (> 480dp) expands without any rigid 480dp cap
-        assertEquals(1202.dp, computeSafeNoteHeightDp(contentHeightCssPx = 1200, webViewScale = 3.0f, density = xxhdpi))
+        assertEquals(1200.dp, computeSafeNoteHeightDp(contentHeightCssPx = 1200, webViewScale = 3.0f, density = xxhdpi))
         // Non-positive contentHeight does not override current state
         assertEquals(null, computeSafeNoteHeightDp(contentHeightCssPx = 0, webViewScale = 3.0f, density = xxhdpi))
     }
