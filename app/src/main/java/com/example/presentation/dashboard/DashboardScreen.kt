@@ -76,20 +76,11 @@ import com.example.presentation.components.ProtocolBadge
 import com.example.presentation.components.SafeNoteHtmlWebView
 import com.example.presentation.components.formatDuration
 import com.example.presentation.components.inferCountryFlagForProfile
-import com.example.ui.theme.EmeraldBgDeep
-import com.example.ui.theme.EmeraldBorder
-import com.example.ui.theme.EmeraldBorderBright
-import com.example.ui.theme.EmeraldBorderSubtle
-import com.example.ui.theme.EmeraldCoral
-import com.example.ui.theme.EmeraldGlassSurface
-import com.example.ui.theme.EmeraldGlow
-import com.example.ui.theme.EmeraldGreen
-import com.example.ui.theme.EmeraldMutedText
-import com.example.ui.theme.EmeraldSecondary
-import com.example.ui.theme.EmeraldTextPrimary
-import com.example.ui.theme.EmeraldTextSecondary
 import com.example.ui.theme.LocalAioUiStyle
 import com.example.ui.theme.SpaceAmber
+import com.example.ui.theme.SpaceCoral
+import com.example.ui.theme.SpaceEmerald
+import com.example.ui.theme.SpaceEmeraldDim
 import com.example.vpn.tun.DnsManager
 import kotlinx.coroutines.launch
 
@@ -137,10 +128,15 @@ fun DashboardScreen(
             ?: selectedProfile?.let { inferCountryFlagForProfile(it) }
     }
 
+    val disconnectedAccent = MaterialTheme.colorScheme.onSurfaceVariant
+    val transitioningAccent = if (uiStyle.isLightForeground) SpaceAmber else Color(0xFFB45309)
+    val connectedAccent = if (uiStyle.isLightForeground) SpaceEmerald else SpaceEmeraldDim
+    val errorAccent = if (uiStyle.isLightForeground) SpaceCoral else Color(0xFFBE123C)
+
     val (statusLabel, accentColor, statusSubLabel) = when (connectionState) {
         is ConnectionState.Disconnected -> Triple(
             "DESCONECTADO",
-            EmeraldTextSecondary,
+            disconnectedAccent,
             when {
                 selectedProfile != null -> {
                     val flagPart = selectedFlagEmoji?.let { " $it" } ?: ""
@@ -151,10 +147,10 @@ fun DashboardScreen(
                 else -> "Selecciona o crea un perfil para conectar"
             }
         )
-        is ConnectionState.Preparing -> Triple("PREPARANDO", SpaceAmber, "Inicializando motor...")
+        is ConnectionState.Preparing -> Triple("PREPARANDO", transitioningAccent, "Inicializando motor...")
         is ConnectionState.Connecting -> Triple(
             "CONECTANDO",
-            EmeraldGreen,
+            transitioningAccent,
             connectionState.detail.ifBlank { "Estableciendo túnel cifrado..." }
         )
         is ConnectionState.Connected -> {
@@ -164,17 +160,17 @@ fun DashboardScreen(
             val flagPart = selectedFlagEmoji?.let { " $it" } ?: ""
             Triple(
                 "PROTEGIDO",
-                EmeraldGlow,
+                connectedAccent,
                 "Túnel cifrado activo • $countryDisplayName$flagPart"
             )
         }
         is ConnectionState.Reconnecting -> Triple(
             "RECONECTANDO",
-            SpaceAmber,
+            transitioningAccent,
             "Intento #${connectionState.attempt} (${connectionState.reason})"
         )
-        is ConnectionState.Disconnecting -> Triple("DESCONECTANDO", SpaceAmber, "Cerrando interfaz TUN...")
-        is ConnectionState.Error -> Triple("ERROR", EmeraldCoral, "Toca el botón para reintentar")
+        is ConnectionState.Disconnecting -> Triple("DESCONECTANDO", transitioningAccent, "Cerrando interfaz TUN...")
+        is ConnectionState.Error -> Triple("ERROR", errorAccent, "Toca el botón para reintentar")
     }
 
     val animatedAccent by animateColorAsState(
@@ -191,18 +187,9 @@ fun DashboardScreen(
     }
 
     BoxWithConstraints(
-        modifier = modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        EmeraldBgDeep,
-                        Color(0xFF06110B),
-                        EmeraldBgDeep
-                    )
-                )
-            )
+        modifier = modifier.fillMaxSize()
     ) {
+        val isWide = maxWidth >= 600.dp
         val viewportHeight = maxOf(maxHeight, 440.dp)
 
         Column(
@@ -216,7 +203,7 @@ fun DashboardScreen(
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
                     .height(viewportHeight)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = if (isWide) 24.dp else 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // 1. COMPACT TOP HEADER: Shield, AIO TUNNEL VPN, Status Badge & Console Button
@@ -234,8 +221,8 @@ fun DashboardScreen(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFF091F15))
-                                .border(1.dp, EmeraldBorderBright, RoundedCornerShape(10.dp)),
+                                .background(uiStyle.cardElevatedColor)
+                                .border(1.dp, uiStyle.cardBorderColor, RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             Image(
@@ -256,7 +243,7 @@ fun DashboardScreen(
                                         fontWeight = FontWeight.ExtraBold,
                                         letterSpacing = 0.5.sp
                                     ),
-                                    color = EmeraldGreen
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
                                     text = "TUNNEL VPN",
@@ -264,7 +251,7 @@ fun DashboardScreen(
                                         fontWeight = FontWeight.Bold,
                                         letterSpacing = 0.5.sp
                                     ),
-                                    color = Color.White,
+                                    color = MaterialTheme.colorScheme.onBackground,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -275,7 +262,7 @@ fun DashboardScreen(
                                     fontSize = 10.sp,
                                     letterSpacing = 0.4.sp
                                 ),
-                                color = EmeraldMutedText,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1
                             )
                         }
@@ -287,8 +274,8 @@ fun DashboardScreen(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = animatedAccent.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, animatedAccent.copy(alpha = 0.65f))
+                            color = animatedAccent.copy(alpha = if (uiStyle.isLightForeground) 0.16f else 0.12f),
+                            border = BorderStroke(1.dp, animatedAccent.copy(alpha = if (uiStyle.isLightForeground) 0.65f else 0.50f))
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -323,7 +310,7 @@ fun DashboardScreen(
                             Icon(
                                 imageVector = Icons.Default.Terminal,
                                 contentDescription = "Abrir consola",
-                                tint = EmeraldGlow,
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -394,10 +381,11 @@ private fun DashboardSegmentedTabs(
     logCount: Int,
     onSelectTab: (Int) -> Unit
 ) {
+    val uiStyle = LocalAioUiStyle.current
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = EmeraldGlassSurface,
-        border = BorderStroke(1.dp, EmeraldBorderSubtle),
+        color = uiStyle.cardBackgroundColor,
+        border = BorderStroke(1.dp, uiStyle.cardBorderSubtleColor),
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
@@ -440,11 +428,19 @@ private fun DashboardTabPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val uiStyle = LocalAioUiStyle.current
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val activeColor = if (selected) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant
+    val pillBg = if (selected) {
+        primaryColor.copy(alpha = if (uiStyle.isLightForeground) 0.20f else 0.15f)
+    } else {
+        Color.Transparent
+    }
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) EmeraldGreen.copy(alpha = 0.20f) else Color.Transparent,
-        border = if (selected) BorderStroke(1.dp, EmeraldBorderBright) else null,
+        color = pillBg,
+        border = if (selected) BorderStroke(1.dp, primaryColor.copy(alpha = 0.65f)) else null,
         modifier = modifier
     ) {
         Row(
@@ -455,7 +451,7 @@ private fun DashboardTabPill(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (selected) EmeraldGlow else EmeraldMutedText,
+                tint = activeColor,
                 modifier = Modifier.size(15.dp)
             )
             Spacer(Modifier.width(6.dp))
@@ -465,7 +461,7 @@ private fun DashboardTabPill(
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     letterSpacing = 0.8.sp
                 ),
-                color = if (selected) EmeraldGlow else EmeraldTextSecondary,
+                color = activeColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -499,6 +495,7 @@ private fun DashboardSshTabContent(
     onDismissError: () -> Unit,
     onNotify: (String) -> Unit
 ) {
+    val uiStyle = LocalAioUiStyle.current
     val coroutineScope = rememberCoroutineScope()
     val quickProfilesListState = rememberLazyListState()
 
@@ -510,8 +507,12 @@ private fun DashboardSshTabContent(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // BLOQUE B — CONNECTION CONTROL (Timer, Status Subtitle & Hero Connect/Disconnect)
+        val connectedColor = if (uiStyle.isLightForeground) SpaceEmerald else SpaceEmeraldDim
+        val timerColor = if (isConnected) connectedColor else MaterialTheme.colorScheme.onSurface
+        val subLabelColor = if (isConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+
         EmeraldGlassCard(
-            borderColor = if (isConnected) EmeraldGlow.copy(alpha = 0.60f) else EmeraldBorder,
+            borderColor = if (isConnected) connectedColor.copy(alpha = 0.60f) else null,
             contentPadding = 14.dp
         ) {
             Column(
@@ -528,7 +529,7 @@ private fun DashboardSshTabContent(
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 2.sp
                     ),
-                    color = if (isConnected) EmeraldGlow else Color.White,
+                    color = timerColor,
                     modifier = Modifier.testTag("dashboard_timer")
                 )
 
@@ -537,7 +538,7 @@ private fun DashboardSshTabContent(
                     style = MaterialTheme.typography.bodySmall.copy(
                         letterSpacing = 0.3.sp
                     ),
-                    color = if (isConnected) EmeraldTextPrimary else EmeraldMutedText,
+                    color = subLabelColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -554,19 +555,23 @@ private fun DashboardSshTabContent(
         // ERROR BANNER
         AnimatedVisibility(visible = connectionState is ConnectionState.Error) {
             val errMsg = (connectionState as? ConnectionState.Error)?.message.orEmpty()
-            EmeraldGlassCard(borderColor = EmeraldCoral.copy(alpha = 0.75f)) {
+            val errColor = if (uiStyle.isLightForeground) SpaceCoral else Color(0xFFBE123C)
+            EmeraldGlassCard(
+                borderColor = errColor.copy(alpha = 0.75f),
+                modifier = Modifier.testTag("dashboard_error_banner")
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         imageVector = Icons.Default.ErrorOutline,
                         contentDescription = "Error de conexión",
-                        tint = EmeraldCoral,
+                        tint = errColor,
                         modifier = Modifier.size(22.dp)
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = "Fallo en la conexión",
                         style = MaterialTheme.typography.titleMedium,
-                        color = EmeraldCoral
+                        color = errColor
                     )
                 }
                 Spacer(Modifier.height(6.dp))
@@ -579,11 +584,23 @@ private fun DashboardSshTabContent(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    TextButton(onClick = onOpenConsole) {
-                        Text("Abrir consola", color = EmeraldGlow)
+                    TextButton(
+                        onClick = onOpenConsole,
+                        modifier = Modifier.testTag("dashboard_open_console_error_button")
+                    ) {
+                        Text("Abrir consola", color = MaterialTheme.colorScheme.primary)
                     }
-                    TextButton(onClick = onDismissError) {
-                        Text("Cerrar", color = EmeraldMutedText)
+                    TextButton(
+                        onClick = onToggleConnection,
+                        modifier = Modifier.testTag("dashboard_retry_button")
+                    ) {
+                        Text("Reintentar", color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = onDismissError,
+                        modifier = Modifier.testTag("dashboard_dismiss_error_button")
+                    ) {
+                        Text("Cerrar", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -607,7 +624,7 @@ private fun DashboardSshTabContent(
                         Text(
                             text = "⚡",
                             fontSize = 15.sp,
-                            color = EmeraldGreen
+                            color = MaterialTheme.colorScheme.primary
                         )
                         Text(
                             text = "PERFILES RÁPIDOS",
@@ -615,7 +632,7 @@ private fun DashboardSshTabContent(
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 1.sp
                             ),
-                            color = EmeraldTextPrimary
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                     }
 
@@ -629,7 +646,7 @@ private fun DashboardSshTabContent(
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            color = EmeraldGreen
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
@@ -641,8 +658,8 @@ private fun DashboardSshTabContent(
                 ) {
                     Surface(
                         shape = CircleShape,
-                        color = Color(0xCC091E16),
-                        border = BorderStroke(1.dp, EmeraldBorderSubtle),
+                        color = uiStyle.cardElevatedColor,
+                        border = BorderStroke(1.dp, uiStyle.cardBorderSubtleColor),
                         modifier = Modifier
                             .size(34.dp)
                             .clip(CircleShape)
@@ -652,12 +669,13 @@ private fun DashboardSshTabContent(
                                     quickProfilesListState.animateScrollToItem(prev)
                                 }
                             }
+                            .testTag("dashboard_carousel_scroll_left")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Default.ChevronLeft,
                                 contentDescription = "Anterior perfil",
-                                tint = EmeraldSecondary,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -671,8 +689,12 @@ private fun DashboardSshTabContent(
                         items(profiles, key = { it.id }) { profile ->
                             val isSelected = profile.id == selectedProfile?.id
                             val flagEmoji = inferCountryFlagForProfile(profile)
-                            val pillBorderColor = if (isSelected) EmeraldGlow else EmeraldBorderSubtle
-                            val pillBg = if (isSelected) Color(0x3300E676) else Color(0xB3071610)
+                            val pillBorderColor = if (isSelected) MaterialTheme.colorScheme.primary else uiStyle.cardBorderSubtleColor
+                            val pillBg = if (isSelected) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = if (uiStyle.isLightForeground) 0.22f else 0.16f)
+                            } else {
+                                uiStyle.cardElevatedColor
+                            }
 
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
@@ -699,7 +721,7 @@ private fun DashboardSshTabContent(
                                         Icon(
                                             imageVector = Icons.Default.Public,
                                             contentDescription = null,
-                                            tint = if (isSelected) EmeraldGlow else EmeraldMutedText,
+                                            tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
@@ -709,7 +731,7 @@ private fun DashboardSshTabContent(
                                         style = MaterialTheme.typography.labelLarge.copy(
                                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                         ),
-                                        color = if (isSelected) EmeraldGlow else EmeraldTextPrimary,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.widthIn(max = 140.dp)
@@ -723,8 +745,8 @@ private fun DashboardSshTabContent(
 
                     Surface(
                         shape = CircleShape,
-                        color = Color(0xCC091E16),
-                        border = BorderStroke(1.dp, EmeraldBorderSubtle),
+                        color = uiStyle.cardElevatedColor,
+                        border = BorderStroke(1.dp, uiStyle.cardBorderSubtleColor),
                         modifier = Modifier
                             .size(34.dp)
                             .clip(CircleShape)
@@ -735,12 +757,13 @@ private fun DashboardSshTabContent(
                                     quickProfilesListState.animateScrollToItem(next)
                                 }
                             }
+                            .testTag("dashboard_carousel_scroll_right")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Default.ChevronRight,
                                 contentDescription = "Siguiente perfil",
-                                tint = EmeraldSecondary,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -749,7 +772,7 @@ private fun DashboardSshTabContent(
             }
         } else if (!isAdminMode && isInitialClientSyncing) {
             EmeraldGlassCard(
-                borderColor = EmeraldGreen.copy(alpha = 0.50f),
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
                 modifier = Modifier.testTag("dashboard_client_syncing_card")
             ) {
                 Row(
@@ -762,7 +785,7 @@ private fun DashboardSshTabContent(
                     CircularProgressIndicator(
                         modifier = Modifier.size(28.dp),
                         strokeWidth = 2.5.dp,
-                        color = EmeraldGreen
+                        color = MaterialTheme.colorScheme.primary
                     )
                     Column(
                         modifier = Modifier.weight(1f),
@@ -776,12 +799,13 @@ private fun DashboardSshTabContent(
                         Text(
                             text = "Conectando con el catálogo cifrado para seleccionar el primer nodo activo.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = EmeraldMutedText
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
             }
         } else {
+            val errorColor = if (uiStyle.isLightForeground) SpaceCoral else Color(0xFFBE123C)
             EmeraldGlassCard {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -790,7 +814,7 @@ private fun DashboardSshTabContent(
                     Text(
                         text = "Sin perfiles configurados",
                         style = MaterialTheme.typography.titleMedium,
-                        color = EmeraldTextPrimary
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -801,17 +825,15 @@ private fun DashboardSshTabContent(
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (!isAdminMode && catalogSyncError != null) {
-                            EmeraldCoral
+                            errorColor
                         } else {
-                            EmeraldMutedText
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         }
                     )
                     Spacer(Modifier.height(12.dp))
                     if (isAdminMode) {
                         AioActionButton(
                             onClick = onOpenCreateConfig,
-                            containerColor = EmeraldGreen,
-                            contentColor = Color.Black,
                             modifier = Modifier.testTag("dashboard_create_first_profile_button")
                         ) {
                             Text("Crear o importar perfil", fontWeight = FontWeight.Bold)
@@ -821,8 +843,6 @@ private fun DashboardSshTabContent(
                     } else {
                         AioActionButton(
                             onClick = onOpenServers,
-                            containerColor = EmeraldGreen,
-                            contentColor = Color.Black,
                             modifier = Modifier.testTag("dashboard_open_servers_button")
                         ) {
                             Text("Sincronizar en Servidores", fontWeight = FontWeight.Bold)
@@ -858,7 +878,7 @@ private fun DashboardSshTabContent(
         // BLOQUE C — NOTE HTML (STRICTLY Admin only; never rendered or reserved in Client)
         if (isAdminMode && selectedProfile != null && selectedProfile.noteHtmlEnabled && selectedProfile.noteHtml.isNotBlank()) {
             EmeraldGlassCard(
-                borderColor = EmeraldBorderBright,
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f),
                 contentPadding = 14.dp,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -872,7 +892,7 @@ private fun DashboardSshTabContent(
                         modifier = Modifier
                             .width(3.dp)
                             .height(14.dp)
-                            .background(EmeraldGlow, RoundedCornerShape(2.dp))
+                            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
                     )
                     Text(
                         text = "NOTE",
@@ -880,17 +900,38 @@ private fun DashboardSshTabContent(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.1.sp
                         ),
-                        color = EmeraldGlow
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
                 Spacer(Modifier.height(8.dp))
-                SafeNoteHtmlWebView(
-                    profileKey = selectedProfile.id,
-                    htmlContent = selectedProfile.noteHtml,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dashboard_note_webview")
-                )
+                // When in light theme or bright background (!isLightForeground), wrap in a dark translucent glass container
+                // so the safe note HTML (which defaults to light text #F3F7F5) remains perfectly readable and high contrast.
+                if (!uiStyle.isLightForeground) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xE00D111E),
+                        border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(modifier = Modifier.padding(10.dp)) {
+                            SafeNoteHtmlWebView(
+                                profileKey = selectedProfile.id,
+                                htmlContent = selectedProfile.noteHtml,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dashboard_note_webview")
+                            )
+                        }
+                    }
+                } else {
+                    SafeNoteHtmlWebView(
+                        profileKey = selectedProfile.id,
+                        htmlContent = selectedProfile.noteHtml,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_note_webview")
+                    )
+                }
             }
         }
 

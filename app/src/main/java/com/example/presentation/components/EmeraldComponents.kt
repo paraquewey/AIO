@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
+import com.example.domain.models.TextureScaleMode
 import com.example.ui.theme.EmeraldBorder
 import com.example.ui.theme.EmeraldBorderBright
 import com.example.ui.theme.EmeraldBorderSubtle
@@ -67,9 +68,16 @@ import com.example.ui.theme.EmeraldGlow
 import com.example.ui.theme.EmeraldGreen
 import com.example.ui.theme.EmeraldSecondary
 import com.example.ui.theme.EmeraldTextPrimary
+import com.example.ui.theme.LocalAioUiStyle
+import com.example.ui.theme.SpaceEmerald
+import com.example.ui.theme.SpaceEmeraldDim
+import com.example.ui.theme.SpaceGlassHighlight
+import com.example.ui.theme.TextureOverlayLayer
+import com.example.ui.theme.TextureSlot
 
 /**
  * Premium Emerald Space Glass card container with cyber-glow borders and subtle glass highlight.
+ * Adapts dynamically to global theme, custom wallpapers, dimmer, and component textures.
  */
 @Composable
 fun EmeraldGlassCard(
@@ -80,24 +88,46 @@ fun EmeraldGlassCard(
     contentPadding: Dp = 16.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val effectiveBorderColor = borderColor ?: EmeraldBorder
-    val borderBrush = remember(effectiveBorderColor) {
-        Brush.verticalGradient(
-            listOf(
-                effectiveBorderColor.copy(alpha = (effectiveBorderColor.alpha * 1.25f).coerceAtMost(1f)),
-                effectiveBorderColor.copy(alpha = (effectiveBorderColor.alpha * 0.45f).coerceAtLeast(0.1f))
+    val uiStyle = LocalAioUiStyle.current
+    val effectiveBorderColor = borderColor ?: uiStyle.cardBorderColor
+    val borderBrush = remember(effectiveBorderColor, uiStyle.cardBorderSubtleColor) {
+        if (borderColor != null) {
+            Brush.verticalGradient(
+                listOf(
+                    borderColor.copy(alpha = (borderColor.alpha * 1.25f).coerceAtMost(1f)),
+                    borderColor.copy(alpha = (borderColor.alpha * 0.35f).coerceAtLeast(0.08f))
+                )
             )
-        )
+        } else {
+            Brush.verticalGradient(
+                listOf(
+                    uiStyle.cardBorderColor,
+                    uiStyle.cardBorderSubtleColor
+                )
+            )
+        }
     }
 
     Surface(
         shape = shape,
-        color = EmeraldGlassSurface,
+        color = uiStyle.cardBackgroundColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(borderWidth, borderBrush),
         modifier = modifier
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
-            // Subtle top edge glass specular highlight
+            // Texture overlay for CARD slot (supports CROP, FILL, TILE and alpha)
+            TextureOverlayLayer(
+                texturePath = uiStyle.cardTexturePath,
+                textureVersion = uiStyle.cardTextureVersion,
+                textureAlpha = uiStyle.cardTextureAlpha,
+                scaleMode = uiStyle.cardTextureMode,
+                maxDimensionPx = TextureSlot.CARD.maxDimensionPx,
+                isLightForeground = uiStyle.isLightForeground,
+                modifier = Modifier.matchParentSize()
+            )
+
+            // Top edge glass specular highlight (adaptive)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -106,9 +136,9 @@ fun EmeraldGlassCard(
                         Brush.horizontalGradient(
                             listOf(
                                 Color.Transparent,
-                                EmeraldGlassHighlight,
-                                EmeraldGlow.copy(alpha = 0.25f),
-                                EmeraldGlassHighlight,
+                                if (uiStyle.isLightForeground) EmeraldGlassHighlight else Color.White.copy(alpha = 0.35f),
+                                MaterialTheme.colorScheme.primary.copy(alpha = if (uiStyle.isLightForeground) 0.25f else 0.18f),
+                                if (uiStyle.isLightForeground) EmeraldGlassHighlight else Color.White.copy(alpha = 0.35f),
                                 Color.Transparent
                             )
                         )
@@ -519,9 +549,9 @@ fun AnimatedRabbit(
 /**
  * Speed rabbit hero button:
  * - Seamless animated neon running rabbit from `aio_rabbit_running.gif`
- * - Preserved transparent background, proportions, and lighting
- * - Subtle glass vertical divider
- * - Dynamic action label ("CONECTAR", "DETENER", "CONECTANDO...")
+ * - Preserved transparent background, proportions, and lighting without ColorFilter
+ * - TextureOverlayLayer support for HERO_BUTTON texture slot
+ * - Governed dynamically by primaryAccent when disconnected and semantic green when connected
  * - Forward chevron and breathing pulse bloom
  */
 @Composable
@@ -532,6 +562,11 @@ fun EmeraldPillHeroButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val uiStyle = LocalAioUiStyle.current
+    val primaryAccent = MaterialTheme.colorScheme.primary
+    val semanticGreen = if (uiStyle.isLightForeground) SpaceEmerald else SpaceEmeraldDim
+    val heroColor = if (isConnected) semanticGreen else primaryAccent
+
     val haloPulse = if (isConnected || isTransitioning) {
         val transition = rememberInfiniteTransition(label = "heroPillPulse")
         transition.animateFloat(
@@ -547,12 +582,20 @@ fun EmeraldPillHeroButton(
         null
     }
 
-    val pillBorderBrush = remember(isConnected) {
+    val pillBorderBrush = remember(isConnected, primaryAccent, semanticGreen, uiStyle.cardBorderColor) {
         Brush.horizontalGradient(
             colors = if (isConnected) {
-                listOf(EmeraldGlow, EmeraldGreen, EmeraldSecondary)
+                listOf(
+                    semanticGreen,
+                    semanticGreen.copy(alpha = 0.70f),
+                    semanticGreen.copy(alpha = 0.40f)
+                )
             } else {
-                listOf(EmeraldBorderBright, EmeraldGreen, EmeraldBorder)
+                listOf(
+                    primaryAccent,
+                    primaryAccent.copy(alpha = 0.65f),
+                    uiStyle.cardBorderColor
+                )
             }
         )
     }
@@ -577,7 +620,7 @@ fun EmeraldPillHeroButton(
                 .background(
                     Brush.radialGradient(
                         colors = listOf(
-                            (if (isConnected) EmeraldGlow else EmeraldGreen).copy(alpha = 0.22f),
+                            heroColor.copy(alpha = if (isConnected) (if (uiStyle.isLightForeground) 0.22f else 0.16f) else 0.14f),
                             Color.Transparent
                         )
                     )
@@ -587,7 +630,7 @@ fun EmeraldPillHeroButton(
         // Pill button surface
         Surface(
             shape = RoundedCornerShape(50),
-            color = EmeraldGlassSurfaceElevated,
+            color = uiStyle.cardElevatedColor,
             border = BorderStroke(1.5.dp, pillBorderBrush),
             modifier = Modifier
                 .width(290.dp)
@@ -596,48 +639,84 @@ fun EmeraldPillHeroButton(
                 .clickable(onClick = onClick)
                 .testTag("dashboard_connect_button")
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                // Left: Running Rabbit Animated GIF
-                AnimatedRabbit(
+            Box(modifier = Modifier.fillMaxSize()) {
+                // Texture overlay for HERO_BUTTON slot
+                TextureOverlayLayer(
+                    texturePath = uiStyle.heroButtonTexturePath,
+                    textureVersion = uiStyle.heroButtonTextureVersion,
+                    textureAlpha = uiStyle.heroButtonTextureAlpha,
+                    scaleMode = TextureScaleMode.CROP,
+                    maxDimensionPx = TextureSlot.HERO_BUTTON.maxDimensionPx,
+                    isLightForeground = uiStyle.isLightForeground,
                     modifier = Modifier
-                        .size(width = 46.dp, height = 36.dp)
-                        .padding(end = 4.dp)
+                        .matchParentSize()
+                        .clip(RoundedCornerShape(50))
                 )
 
-                // Vertical glass divider
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(26.dp)
-                        .background(EmeraldBorder)
-                )
-
-                // Center/Right: Action text + Chevron
                 Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.4.sp
-                        ),
-                        color = if (isConnected) EmeraldGlow else EmeraldTextPrimary
+                    // Left: Running Rabbit Animated GIF
+                    // Preserved 100% untouched without ColorFilter or tint.
+                    // When in light foreground (!isLightForeground), an unobtrusive dark translucent micro-capsule
+                    // provides high contrast background so the neon emerald rabbit stays luminous and crisp.
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .then(
+                                if (!uiStyle.isLightForeground) {
+                                    Modifier
+                                        .background(Color(0xCC08121A))
+                                        .padding(horizontal = 3.dp, vertical = 2.dp)
+                                } else {
+                                    Modifier
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AnimatedRabbit(
+                            modifier = Modifier
+                                .size(width = 46.dp, height = 36.dp)
+                                .testTag("dashboard_rabbit_anim")
+                        )
+                    }
+
+                    // Vertical glass divider
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(26.dp)
+                            .background(
+                                if (isConnected) semanticGreen.copy(alpha = 0.40f) else uiStyle.cardBorderColor
+                            )
                     )
 
-                    Icon(
-                        imageVector = Icons.Default.ChevronRight,
-                        contentDescription = null,
-                        tint = EmeraldGlow,
-                        modifier = Modifier.size(24.dp)
-                    )
+                    // Center/Right: Action text + Chevron governed by primary / semanticGreen
+                    val actionColor = if (isConnected) semanticGreen else primaryAccent
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.4.sp
+                            ),
+                            color = actionColor
+                        )
+
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = actionColor,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
         }
@@ -646,6 +725,7 @@ fun EmeraldPillHeroButton(
 
 /**
  * Square glass action button for console, menu or utility actions.
+ * Consumes cardElevatedColor, cardBorderColor and TextureOverlayLayer(ACTION_BUTTON).
  */
 @Composable
 fun EmeraldSquareIconButton(
@@ -655,10 +735,11 @@ fun EmeraldSquareIconButton(
     testTag: String? = null,
     content: @Composable () -> Unit
 ) {
+    val uiStyle = LocalAioUiStyle.current
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = EmeraldGlassSurfaceElevated,
-        border = BorderStroke(1.dp, EmeraldBorder),
+        color = uiStyle.cardElevatedColor,
+        border = BorderStroke(1.dp, uiStyle.cardBorderColor),
         modifier = modifier
             .sizeIn(minWidth = 46.dp, minHeight = 46.dp)
             .clip(RoundedCornerShape(14.dp))
@@ -669,6 +750,17 @@ fun EmeraldSquareIconButton(
             modifier = Modifier.size(46.dp),
             contentAlignment = Alignment.Center
         ) {
+            TextureOverlayLayer(
+                texturePath = uiStyle.actionButtonTexturePath,
+                textureVersion = uiStyle.actionButtonTextureVersion,
+                textureAlpha = uiStyle.actionButtonTextureAlpha,
+                scaleMode = TextureScaleMode.CROP,
+                maxDimensionPx = TextureSlot.ACTION_BUTTON.maxDimensionPx,
+                isLightForeground = uiStyle.isLightForeground,
+                modifier = Modifier
+                    .matchParentSize()
+                    .clip(RoundedCornerShape(14.dp))
+            )
             content()
         }
     }

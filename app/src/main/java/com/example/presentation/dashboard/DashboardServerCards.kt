@@ -50,17 +50,12 @@ import com.example.presentation.components.EmeraldGlassCard
 import com.example.presentation.components.ProtocolBadge
 import com.example.presentation.components.ServerAuditFormatters
 import com.example.presentation.components.inferCountryFlagForProfile
-import com.example.ui.theme.EmeraldBorder
-import com.example.ui.theme.EmeraldBorderSubtle
-import com.example.ui.theme.EmeraldCoral
-import com.example.ui.theme.EmeraldGlow
-import com.example.ui.theme.EmeraldGreen
-import com.example.ui.theme.EmeraldMutedText
-import com.example.ui.theme.EmeraldSecondary
-import com.example.ui.theme.EmeraldTextPrimary
-import com.example.ui.theme.EmeraldTextSecondary
 import com.example.ui.theme.LocalAioUiStyle
 import com.example.ui.theme.SpaceAmber
+import com.example.ui.theme.SpaceCoral
+import com.example.ui.theme.SpaceEmerald
+import com.example.ui.theme.SpaceEmeraldDim
+import com.example.ui.theme.computeRelativeLuminance
 import com.example.vpn.tun.DnsManager
 
 @Composable
@@ -97,19 +92,21 @@ internal fun DashboardServerAuditCard(
     val effHealth = auditSnapshot.effHealth
     val effReason = auditSnapshot.effReason
     val flagEmoji = auditSnapshot.flagEmoji
-    val expInfo = auditSnapshot.expInfo
+    val healthWorking = if (uiStyle.isLightForeground) SpaceEmerald else SpaceEmeraldDim
+    val healthFailed = if (uiStyle.isLightForeground) SpaceCoral else Color(0xFFBE123C)
+    val healthUntested = MaterialTheme.colorScheme.onSurfaceVariant
 
     val (healthColor, healthLabel) = when (effHealth) {
         ServerHealthStatus.WORKING -> {
             val msPart = profile.lastLatencyMs?.let { " • $it MS" } ?: ""
-            EmeraldGreen to "SERVE$msPart"
+            healthWorking to "SERVE$msPart"
         }
         ServerHealthStatus.FAILED -> {
             val reasonPart = effReason?.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
-            EmeraldCoral to "NO SIRVE$reasonPart"
+            healthFailed to "NO SIRVE$reasonPart"
         }
         ServerHealthStatus.UNTESTED -> {
-            EmeraldMutedText to "SIN PROBAR"
+            healthUntested to "SIN PROBAR"
         }
     }
 
@@ -117,6 +114,13 @@ internal fun DashboardServerAuditCard(
         "${profile.host}:${profile.port}"
     } else {
         "Nodo cifrado"
+    }
+
+    val badgeColor = Color(profile.colorTagHex)
+    val badgeTextColor = if (uiStyle.isLightForeground) {
+        Color.White
+    } else {
+        if (computeRelativeLuminance(badgeColor) < 0.60f) badgeColor else MaterialTheme.colorScheme.onSurface
     }
 
     EmeraldGlassCard(
@@ -131,8 +135,8 @@ internal fun DashboardServerAuditCard(
         ) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = Color(profile.colorTagHex).copy(alpha = 0.22f),
-                border = BorderStroke(1.dp, Color(profile.colorTagHex).copy(alpha = 0.60f))
+                color = badgeColor.copy(alpha = if (uiStyle.isLightForeground) 0.22f else 0.16f),
+                border = BorderStroke(1.dp, badgeColor.copy(alpha = if (uiStyle.isLightForeground) 0.60f else 0.45f))
             ) {
                 Text(
                     text = profile.formattedServerNumber(),
@@ -140,7 +144,7 @@ internal fun DashboardServerAuditCard(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold
                     ),
-                    color = Color.White,
+                    color = badgeTextColor,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                 )
             }
@@ -150,7 +154,7 @@ internal fun DashboardServerAuditCard(
             Text(
                 text = profile.name,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = EmeraldTextPrimary,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -158,8 +162,8 @@ internal fun DashboardServerAuditCard(
 
             Surface(
                 shape = RoundedCornerShape(50),
-                color = healthColor.copy(alpha = 0.15f),
-                border = BorderStroke(1.dp, healthColor.copy(alpha = 0.55f))
+                color = healthColor.copy(alpha = if (uiStyle.isLightForeground) 0.15f else 0.12f),
+                border = BorderStroke(1.dp, healthColor.copy(alpha = if (uiStyle.isLightForeground) 0.55f else 0.40f))
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -202,7 +206,7 @@ internal fun DashboardServerAuditCard(
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFamily = uiStyle.terminalFontFamily
                 ),
-                color = EmeraldTextSecondary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -210,8 +214,8 @@ internal fun DashboardServerAuditCard(
 
             Surface(
                 shape = RoundedCornerShape(50),
-                color = Color(0x990A1F16),
-                border = BorderStroke(1.dp, EmeraldBorderSubtle)
+                color = uiStyle.cardElevatedColor,
+                border = BorderStroke(1.dp, uiStyle.cardBorderSubtleColor)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -221,13 +225,13 @@ internal fun DashboardServerAuditCard(
                     Icon(
                         imageVector = Icons.Default.LocationOn,
                         contentDescription = null,
-                        tint = EmeraldMutedText,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(11.dp)
                     )
                     Text(
                         text = categoryLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldTextSecondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1
                     )
                 }
@@ -241,8 +245,8 @@ internal fun DashboardServerAuditCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF06140E))
-                .border(1.dp, EmeraldBorderSubtle, RoundedCornerShape(12.dp))
+                .background(uiStyle.cardElevatedColor)
+                .border(1.dp, uiStyle.cardBorderSubtleColor, RoundedCornerShape(12.dp))
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -266,11 +270,12 @@ internal fun DashboardServerAuditCard(
             )
         }
 
+        val expInfo = auditSnapshot.expInfo
         if (expInfo != null) {
             val expColor = when {
-                expInfo.isExpired -> EmeraldCoral
-                expInfo.isUrgent -> SpaceAmber
-                else -> EmeraldGreen
+                expInfo.isExpired -> if (uiStyle.isLightForeground) SpaceCoral else Color(0xFFBE123C)
+                expInfo.isUrgent -> if (uiStyle.isLightForeground) SpaceAmber else Color(0xFFB45309)
+                else -> if (uiStyle.isLightForeground) SpaceEmerald else SpaceEmeraldDim
             }
             Spacer(Modifier.height(8.dp))
             Row(
@@ -281,7 +286,7 @@ internal fun DashboardServerAuditCard(
                 Text(
                     text = "Vigencia SSH",
                     style = MaterialTheme.typography.labelSmall,
-                    color = EmeraldMutedText
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -351,8 +356,10 @@ internal fun DashboardExitIpCard(
         }
     }
 
+    val exitProtectedColor = if (uiStyle.isLightForeground) SpaceEmerald else SpaceEmeraldDim
+
     EmeraldGlassCard(
-        borderColor = if (connected != null) EmeraldGreen.copy(alpha = 0.55f) else EmeraldBorder,
+        borderColor = if (connected != null) exitProtectedColor.copy(alpha = 0.55f) else null,
         modifier = modifier
     ) {
         Row(
@@ -364,10 +371,10 @@ internal fun DashboardExitIpCard(
                 modifier = Modifier
                     .size(52.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF091F16))
+                    .background(uiStyle.cardElevatedColor)
                     .border(
                         width = 1.5.dp,
-                        color = if (connected != null) EmeraldGlow else EmeraldBorder,
+                        color = if (connected != null) exitProtectedColor else uiStyle.cardBorderColor,
                         shape = CircleShape
                     ),
                 contentAlignment = Alignment.Center
@@ -381,7 +388,7 @@ internal fun DashboardExitIpCard(
                     Icon(
                         imageVector = Icons.Default.Shield,
                         contentDescription = "Estado protegido",
-                        tint = EmeraldGreen,
+                        tint = if (connected != null) exitProtectedColor else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(24.dp)
                     )
                 }
@@ -397,7 +404,7 @@ internal fun DashboardExitIpCard(
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = 1.sp
                     ),
-                    color = EmeraldMutedText
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 Row(
@@ -415,7 +422,7 @@ internal fun DashboardExitIpCard(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.8.sp
                         ),
-                        color = EmeraldTextPrimary,
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -424,13 +431,14 @@ internal fun DashboardExitIpCard(
                         Icon(
                             imageVector = Icons.Default.ContentCopy,
                             contentDescription = "Copiar IP",
-                            tint = EmeraldMutedText,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
                                 .size(16.dp)
                                 .clickable {
                                     clipboardManager.setText(AnnotatedString(connected.exitIp))
                                     onNotify("IP de salida copiada al portapapeles.")
                                 }
+                                .testTag("dashboard_copy_ip_button")
                         )
                     }
                 }
@@ -443,7 +451,7 @@ internal fun DashboardExitIpCard(
                         Icon(
                             imageVector = Icons.Default.LocationOn,
                             contentDescription = null,
-                            tint = EmeraldGreen,
+                            tint = exitProtectedColor,
                             modifier = Modifier.size(13.dp)
                         )
                     }
@@ -452,7 +460,7 @@ internal fun DashboardExitIpCard(
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontWeight = if (connected != null) FontWeight.Medium else FontWeight.Normal
                         ),
-                        color = if (connected != null) EmeraldGreen else EmeraldMutedText,
+                        color = if (connected != null) exitProtectedColor else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -466,7 +474,7 @@ internal fun DashboardExitIpCard(
                         Icon(
                             imageVector = Icons.Default.Terminal,
                             contentDescription = null,
-                            tint = EmeraldSecondary,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(12.dp)
                         )
                         Text(
@@ -476,7 +484,7 @@ internal fun DashboardExitIpCard(
                                 fontSize = 10.sp,
                                 letterSpacing = 0.5.sp
                             ),
-                            color = EmeraldTextSecondary,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -490,21 +498,21 @@ internal fun DashboardExitIpCard(
                 modifier = Modifier
                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF091E16))
-                    .border(1.dp, EmeraldBorder, CircleShape)
+                    .background(uiStyle.cardElevatedColor)
+                    .border(1.dp, uiStyle.cardBorderColor, CircleShape)
                     .testTag("dashboard_refresh_ip_button")
             ) {
                 if (isRefreshingExitIp) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp,
-                        color = EmeraldGreen
+                        color = MaterialTheme.colorScheme.primary
                     )
                 } else {
                     Icon(
                         imageVector = Icons.Default.Refresh,
                         contentDescription = "Refrescar IP de salida",
-                        tint = if (connected != null) EmeraldGreen else EmeraldMutedText
+                        tint = if (connected != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -532,7 +540,7 @@ private fun AuditColumn(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = EmeraldMutedText,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1
             )
         }
@@ -543,7 +551,7 @@ private fun AuditColumn(
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 11.sp
             ),
-            color = EmeraldTextPrimary,
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

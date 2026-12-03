@@ -67,22 +67,18 @@ import com.example.domain.models.ConnectionState
 import com.example.domain.models.LogEntry
 import com.example.domain.models.LogLevel
 import com.example.domain.models.ServerMessageMode
+import com.example.domain.models.TextureScaleMode
 import com.example.presentation.components.EmeraldGlassCard
 import com.example.presentation.components.ServerMessageWebView
 import com.example.presentation.components.formatServerBannerAsHtml
-import com.example.ui.theme.EmeraldAmber
-import com.example.ui.theme.EmeraldBorder
-import com.example.ui.theme.EmeraldBorderSubtle
-import com.example.ui.theme.EmeraldCoral
-import com.example.ui.theme.EmeraldCyan
-import com.example.ui.theme.EmeraldGlassSurface
-import com.example.ui.theme.EmeraldGlassSurfaceElevated
-import com.example.ui.theme.EmeraldGlow
-import com.example.ui.theme.EmeraldGreen
-import com.example.ui.theme.EmeraldMutedText
-import com.example.ui.theme.EmeraldTextPrimary
-import com.example.ui.theme.EmeraldTextSecondary
 import com.example.ui.theme.LocalAioUiStyle
+import com.example.ui.theme.SpaceAmber
+import com.example.ui.theme.SpaceCoral
+import com.example.ui.theme.SpaceCyan
+import com.example.ui.theme.SpaceEmerald
+import com.example.ui.theme.SpaceEmeraldDim
+import com.example.ui.theme.TextureOverlayLayer
+import com.example.ui.theme.TextureSlot
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -162,7 +158,7 @@ internal fun DashboardLogTabContent(
         // 1. ServerMessage rendered EXCLUSIVELY at top of LOG tab (never in SSH tab)
         if (serverBannerHtml != null) {
             EmeraldGlassCard(
-                borderColor = EmeraldGreen.copy(alpha = 0.50f),
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
                 contentPadding = 10.dp,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -176,7 +172,7 @@ internal fun DashboardLogTabContent(
                         modifier = Modifier
                             .width(3.dp)
                             .height(14.dp)
-                            .background(EmeraldGlow, RoundedCornerShape(2.dp))
+                            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
                     )
                     Text(
                         text = "MENSAJE DEL SERVIDOR",
@@ -186,7 +182,7 @@ internal fun DashboardLogTabContent(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.8.sp
                         ),
-                        color = EmeraldGlow
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
                 Spacer(Modifier.height(6.dp))
@@ -255,13 +251,22 @@ internal fun DashboardLogTabContent(
         // 3. Live Logs Stream Container
         Surface(
             shape = RoundedCornerShape(18.dp),
-            color = EmeraldGlassSurface,
-            border = BorderStroke(1.dp, EmeraldBorder),
+            color = uiStyle.cardBackgroundColor,
+            border = BorderStroke(1.dp, uiStyle.cardBorderColor),
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
+                TextureOverlayLayer(
+                    texturePath = uiStyle.cardTexturePath,
+                    textureVersion = uiStyle.cardTextureVersion,
+                    textureAlpha = uiStyle.cardTextureAlpha,
+                    scaleMode = uiStyle.cardTextureMode,
+                    maxDimensionPx = TextureSlot.CARD.maxDimensionPx,
+                    isLightForeground = uiStyle.isLightForeground,
+                    modifier = Modifier.matchParentSize()
+                )
                 if (displayLogs.isEmpty()) {
                     Column(
                         modifier = Modifier
@@ -273,7 +278,7 @@ internal fun DashboardLogTabContent(
                         Icon(
                             imageVector = Icons.Default.Terminal,
                             contentDescription = null,
-                            tint = EmeraldMutedText,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(30.dp)
                         )
                         Text(
@@ -281,7 +286,7 @@ internal fun DashboardLogTabContent(
                             style = MaterialTheme.typography.bodySmall.copy(
                                 fontFamily = uiStyle.terminalFontFamily
                             ),
-                            color = EmeraldMutedText,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.testTag("dashboard_log_empty_state")
                         )
@@ -304,7 +309,7 @@ internal fun DashboardLogTabContent(
                             )
                             HorizontalDivider(
                                 thickness = 0.5.dp,
-                                color = EmeraldBorderSubtle
+                                color = uiStyle.cardBorderSubtleColor
                             )
                         }
                     }
@@ -327,8 +332,8 @@ internal fun DashboardLogTabContent(
                                 }
                             }
                         },
-                        containerColor = EmeraldGlassSurfaceElevated,
-                        contentColor = EmeraldGlow,
+                        containerColor = uiStyle.cardElevatedColor,
+                        contentColor = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.testTag("dashboard_log_scroll_bottom_fab")
                     ) {
                         Icon(
@@ -350,36 +355,50 @@ private fun LogActionChipButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val uiStyle = LocalAioUiStyle.current
     Surface(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(12.dp),
-        color = if (enabled) EmeraldGlassSurfaceElevated else EmeraldGlassSurface.copy(alpha = 0.55f),
+        color = if (enabled) uiStyle.cardElevatedColor else uiStyle.cardBackgroundColor.copy(alpha = 0.55f),
         border = BorderStroke(
             width = 1.dp,
-            color = if (enabled) EmeraldBorder else EmeraldBorderSubtle
+            color = if (enabled) uiStyle.cardBorderColor else uiStyle.cardBorderSubtleColor
         ),
         modifier = modifier.sizeIn(minHeight = 48.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+        Box(
+            contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = if (enabled) EmeraldGlow else EmeraldMutedText,
-                modifier = Modifier.size(16.dp)
+            TextureOverlayLayer(
+                texturePath = uiStyle.actionButtonTexturePath,
+                textureVersion = uiStyle.actionButtonTextureVersion,
+                textureAlpha = uiStyle.actionButtonTextureAlpha,
+                scaleMode = TextureScaleMode.CROP,
+                maxDimensionPx = TextureSlot.ACTION_BUTTON.maxDimensionPx,
+                isLightForeground = uiStyle.isLightForeground,
+                modifier = Modifier.matchParentSize()
             )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = if (enabled) EmeraldTextPrimary else EmeraldMutedText,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -390,13 +409,14 @@ private fun DashboardLogEntryRow(
     formattedTime: String
 ) {
     val uiStyle = LocalAioUiStyle.current
-    val msgColor = remember(entry.level, entry.message) {
-        classifyDashboardLogColor(entry)
+    val timestampColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val msgColor = remember(entry.level, entry.message, uiStyle.isLightForeground) {
+        classifyDashboardLogColor(entry, isLightForeground = uiStyle.isLightForeground)
     }
 
-    val lineText = remember(entry.id, formattedTime, msgColor) {
+    val lineText = remember(entry.id, formattedTime, msgColor, timestampColor) {
         buildAnnotatedString {
-            withStyle(SpanStyle(color = EmeraldMutedText)) {
+            withStyle(SpanStyle(color = timestampColor)) {
                 append("[$formattedTime] ")
             }
             withStyle(SpanStyle(color = msgColor)) {
@@ -419,36 +439,49 @@ private fun DashboardLogEntryRow(
     )
 }
 
-private fun classifyDashboardLogColor(entry: LogEntry): Color {
+private fun classifyDashboardLogColor(entry: LogEntry, isLightForeground: Boolean): Color {
     val msg = entry.message
-    return when {
-        entry.level == LogLevel.ERROR ||
-            msg.contains("error", ignoreCase = true) ||
-            msg.contains("fallo", ignoreCase = true) ||
-            msg.contains("falló", ignoreCase = true) ||
-            msg.contains("fallida", ignoreCase = true) ||
-            msg.contains("rechazado", ignoreCase = true) ||
-            msg.contains("revocado", ignoreCase = true) -> EmeraldCoral
+    val isError = entry.level == LogLevel.ERROR ||
+        msg.contains("error", ignoreCase = true) ||
+        msg.contains("fallo", ignoreCase = true) ||
+        msg.contains("falló", ignoreCase = true) ||
+        msg.contains("fallida", ignoreCase = true) ||
+        msg.contains("rechazado", ignoreCase = true) ||
+        msg.contains("revocado", ignoreCase = true)
 
-        entry.level == LogLevel.WARN ||
-            msg.contains("reintento", ignoreCase = true) ||
-            msg.contains("reconex", ignoreCase = true) ||
-            msg.contains("timeout", ignoreCase = true) -> EmeraldAmber
-
-        msg.contains("HTTP/1.1 101", ignoreCase = true) ||
-            msg.contains("200 OK", ignoreCase = true) ||
-            msg.contains("Sesión SSH establecida", ignoreCase = true) ||
-            msg.contains("Sesión SSH activa", ignoreCase = true) ||
-            msg.contains("Handshake completado", ignoreCase = true) ||
-            msg.contains("Túnel activo", ignoreCase = true) ||
-            msg.contains("Túnel protegido", ignoreCase = true) ||
-            msg.contains("Auto-Replace", ignoreCase = true) ||
-            msg.contains("Payload SSH/WS aceptado", ignoreCase = true) ||
-            msg.contains("WakeLock acquire", ignoreCase = true) ||
-            msg.contains("Protección WakeLock activa", ignoreCase = true) ||
-            msg.contains("UDPGW conectado", ignoreCase = true) -> EmeraldGreen
-
-        entry.level == LogLevel.DEBUG -> EmeraldTextSecondary
-        else -> EmeraldCyan
+    if (isError) {
+        return if (isLightForeground) SpaceCoral else Color(0xFFBE123C)
     }
+
+    val isWarn = entry.level == LogLevel.WARN ||
+        msg.contains("reintento", ignoreCase = true) ||
+        msg.contains("reconex", ignoreCase = true) ||
+        msg.contains("timeout", ignoreCase = true)
+
+    if (isWarn) {
+        return if (isLightForeground) SpaceAmber else Color(0xFFB45309)
+    }
+
+    val isSuccess = msg.contains("HTTP/1.1 101", ignoreCase = true) ||
+        msg.contains("200 OK", ignoreCase = true) ||
+        msg.contains("Sesión SSH establecida", ignoreCase = true) ||
+        msg.contains("Sesión SSH activa", ignoreCase = true) ||
+        msg.contains("Handshake completado", ignoreCase = true) ||
+        msg.contains("Túnel activo", ignoreCase = true) ||
+        msg.contains("Túnel protegido", ignoreCase = true) ||
+        msg.contains("Auto-Replace", ignoreCase = true) ||
+        msg.contains("Payload SSH/WS aceptado", ignoreCase = true) ||
+        msg.contains("WakeLock acquire", ignoreCase = true) ||
+        msg.contains("Protección WakeLock activa", ignoreCase = true) ||
+        msg.contains("UDPGW conectado", ignoreCase = true)
+
+    if (isSuccess) {
+        return if (isLightForeground) SpaceEmerald else SpaceEmeraldDim
+    }
+
+    if (entry.level == LogLevel.DEBUG) {
+        return if (isLightForeground) Color(0xFF94A3B8) else Color(0xFF475569)
+    }
+
+    return if (isLightForeground) SpaceCyan else Color(0xFF0284C7)
 }

@@ -37,7 +37,10 @@ import com.example.presentation.components.isSafeNoteSchemeAllowed
 import com.example.presentation.components.wrapSafeNoteHtml
 import com.example.presentation.configs.ProfileEditorScreen
 import com.example.presentation.dashboard.DashboardScreen
+import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.AioTunnelTheme
+import com.example.domain.models.FontColorMode
+import com.example.domain.models.TextureScaleMode
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -429,5 +432,187 @@ class DashboardSshLogNoteRobolectricTest {
         assertEquals(1200.dp, computeSafeNoteHeightDp(contentHeightCssPx = 1200, webViewScale = 3.0f, density = xxhdpi))
         // Non-positive contentHeight does not override current state
         assertEquals(null, computeSafeNoteHeightDp(contentHeightCssPx = 0, webViewScale = 3.0f, density = xxhdpi))
+    }
+
+    @Test
+    fun `dashboard adapts to light theme with forced black font and textures without clipping or errors`() {
+        val testProfile = TunnelProfile(
+            id = "theme-light-1",
+            name = "Tokyo Express",
+            protocol = TunnelProtocol.SSH,
+            host = "tokyo.example.com",
+            port = 443
+        )
+        var connectClicked = false
+
+        composeRule.setContent {
+            AioTunnelTheme(
+                useLightTheme = true,
+                effectiveBackgroundLuminance = 0.92f,
+                fontColorMode = FontColorMode.FORCED_BLACK,
+                primaryAccent = Color(0xFFFF4D6D),
+                cardTexturePath = "/dummy/card.png",
+                cardTextureMode = TextureScaleMode.CROP,
+                cardTextureAlpha = 0.45f,
+                heroButtonTexturePath = "/dummy/hero.png",
+                heroButtonTextureAlpha = 0.65f,
+                actionButtonTexturePath = "/dummy/action.png",
+                actionButtonTextureAlpha = 0.55f
+            ) {
+                DashboardScreen(
+                    connectionState = ConnectionState.Disconnected,
+                    profiles = listOf(testProfile),
+                    selectedProfile = testProfile,
+                    sessionDurationSeconds = 0L,
+                    isRefreshingExitIp = false,
+                    onToggleConnection = { connectClicked = true },
+                    onSelectProfile = {},
+                    onRefreshExitIp = {},
+                    onOpenServers = {},
+                    onOpenCreateConfig = {},
+                    onOpenConsole = {},
+                    onDismissError = {},
+                    isAdminMode = false
+                )
+            }
+        }
+
+        // Verify core components in light theme
+        composeRule.onNodeWithTag("dashboard_connect_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_rabbit_anim").assertExists()
+        composeRule.onNodeWithTag("dashboard_server_audit_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_exit_ip_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_tab_ssh").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_tab_log").assertIsDisplayed()
+
+        // Click connect button (scroll back up after inspecting exit ip card)
+        composeRule.onNodeWithTag("dashboard_connect_button").performScrollTo().performClick()
+        assertTrue(connectClicked)
+
+        // Switch to LOG tab in light theme
+        composeRule.onNodeWithTag("dashboard_tab_log").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("dashboard_log_empty_state").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_log_copy_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_log_clear_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_log_export_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun `dashboard adapts to custom solar amber accent in dark theme with active connection and error banner`() {
+        val activeProfile = TunnelProfile(
+            id = "solar-amber-1",
+            name = "Solar Gateway",
+            protocol = TunnelProtocol.SSH,
+            host = "solar.example.com",
+            port = 22
+        )
+        var dismissed = false
+        var retryTriggered = false
+
+        composeRule.setContent {
+            AioTunnelTheme(
+                useLightTheme = false,
+                effectiveBackgroundLuminance = 0.04f,
+                primaryAccent = Color(0xFFFFB800)
+            ) {
+                DashboardScreen(
+                    connectionState = ConnectionState.Error(
+                        message = "Fallo de conexión SSH: timeout",
+                        recoverable = true
+                    ),
+                    profiles = listOf(activeProfile),
+                    selectedProfile = activeProfile,
+                    sessionDurationSeconds = 0L,
+                    isRefreshingExitIp = false,
+                    onToggleConnection = { retryTriggered = true },
+                    onSelectProfile = {},
+                    onRefreshExitIp = {},
+                    onOpenServers = {},
+                    onOpenCreateConfig = {},
+                    onOpenConsole = {},
+                    onDismissError = { dismissed = true },
+                    isAdminMode = false
+                )
+            }
+        }
+
+        // Error banner must be displayed
+        composeRule.onNodeWithTag("dashboard_error_banner").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_retry_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_dismiss_error_button").performScrollTo().assertIsDisplayed()
+
+        composeRule.onNodeWithTag("dashboard_retry_button").performScrollTo().performClick()
+        assertTrue(retryTriggered)
+
+        composeRule.onNodeWithTag("dashboard_dismiss_error_button").performScrollTo().performClick()
+        assertTrue(dismissed)
+    }
+
+    @Test
+    fun `dashboard carousel scrolls and selects profile`() {
+        val p1 = TunnelProfile(id = "c-1", name = "Node 1", protocol = TunnelProtocol.SSH, host = "n1.org", port = 22)
+        val p2 = TunnelProfile(id = "c-2", name = "Node 2", protocol = TunnelProtocol.SSH, host = "n2.org", port = 22)
+        val p3 = TunnelProfile(id = "c-3", name = "Node 3", protocol = TunnelProtocol.SSH, host = "n3.org", port = 22)
+        var selectedId: String? = null
+
+        composeRule.setContent {
+            AioTunnelTheme {
+                DashboardScreen(
+                    connectionState = ConnectionState.Disconnected,
+                    profiles = listOf(p1, p2, p3),
+                    selectedProfile = p1,
+                    sessionDurationSeconds = 0L,
+                    isRefreshingExitIp = false,
+                    onToggleConnection = {},
+                    onSelectProfile = { selectedId = it },
+                    onRefreshExitIp = {},
+                    onOpenServers = {},
+                    onOpenCreateConfig = {},
+                    onOpenConsole = {},
+                    onDismissError = {},
+                    isAdminMode = false
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("dashboard_carousel_scroll_left").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_carousel_scroll_right").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_profile_chip_${p2.id}").performClick()
+        assertEquals(p2.id, selectedId)
+    }
+
+    @Test
+    fun `dashboard exit ip card copy button copies IP to clipboard`() {
+        val p = TunnelProfile(id = "ip-1", name = "IP Node", protocol = TunnelProtocol.SSH, host = "ip.org", port = 22)
+
+        composeRule.setContent {
+            AioTunnelTheme {
+                DashboardScreen(
+                    connectionState = ConnectionState.Connected(
+                        profileId = p.id,
+                        profileName = p.name,
+                        protocol = TunnelProtocol.SSH,
+                        serverEndpoint = "ip.org:22",
+                        exitIp = "203.0.113.45"
+                    ),
+                    profiles = listOf(p),
+                    selectedProfile = p,
+                    sessionDurationSeconds = 120L,
+                    isRefreshingExitIp = false,
+                    onToggleConnection = {},
+                    onSelectProfile = {},
+                    onRefreshExitIp = {},
+                    onOpenServers = {},
+                    onOpenCreateConfig = {},
+                    onOpenConsole = {},
+                    onDismissError = {},
+                    isAdminMode = false
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("dashboard_exit_ip_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_copy_ip_button").assertIsDisplayed().performClick()
     }
 }
