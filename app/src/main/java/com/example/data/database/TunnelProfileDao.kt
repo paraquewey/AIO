@@ -17,6 +17,9 @@ interface TunnelProfileDao {
     @Query("SELECT * FROM tunnel_profiles")
     suspend fun getAllOnce(): List<TunnelProfileEntity>
 
+    @Query("SELECT COUNT(*) FROM tunnel_profiles")
+    suspend fun countProfiles(): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: TunnelProfileEntity)
 

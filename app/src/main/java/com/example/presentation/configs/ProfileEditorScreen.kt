@@ -149,29 +149,25 @@ fun ProfileEditorScreen(
     var verifyTls by remember(profileKey) { mutableStateOf(existingProfile?.verifyTlsCertificate ?: true) }
     var rawHttpPayload by remember(profileKey) { mutableStateOf(existingProfile?.rawHttpPayload ?: "") }
 
-    var dnsMode by remember(profileKey) { mutableStateOf(existingProfile?.dnsMode ?: appSettings.defaultDnsMode) }
+    var useCustomDns by remember(profileKey) { mutableStateOf(existingProfile?.useCustomDns ?: false) }
+    var dnsMode by remember(profileKey) {
+        mutableStateOf(
+            if (existingProfile?.useCustomDns == true) existingProfile.dnsMode else appSettings.defaultDnsMode
+        )
+    }
     var dnsServer by remember(profileKey) {
         mutableStateOf(
-            existingProfile?.let {
-                if (it.useCustomDns || it.dnsServer != DnsManager.DEFAULT_PRIMARY_DNS) it.dnsServer
-                else appSettings.defaultDnsServer
-            } ?: appSettings.defaultDnsServer
+            if (existingProfile?.useCustomDns == true) existingProfile.dnsServer else appSettings.defaultDnsServer
         )
     }
     var dnsServerSecondary by remember(profileKey) {
         mutableStateOf(
-            existingProfile?.let {
-                if (it.useCustomDns || it.dnsServerSecondary != DnsManager.DEFAULT_SECONDARY_DNS) it.dnsServerSecondary
-                else appSettings.defaultDnsServerSecondary
-            } ?: appSettings.defaultDnsServerSecondary
+            if (existingProfile?.useCustomDns == true) existingProfile.dnsServerSecondary else appSettings.defaultDnsServerSecondary
         )
     }
     var dohUrl by remember(profileKey) {
         mutableStateOf(
-            existingProfile?.let {
-                if (it.useCustomDns || it.dohUrl != DnsManager.DEFAULT_DOH_URL) it.dohUrl
-                else appSettings.defaultDohUrl
-            } ?: appSettings.defaultDohUrl
+            if (existingProfile?.useCustomDns == true) existingProfile.dohUrl else appSettings.defaultDohUrl
         )
     }
     var enableIpv6 by remember(profileKey) { mutableStateOf(existingProfile?.enableIpv6 ?: false) }
@@ -225,21 +221,17 @@ fun ProfileEditorScreen(
             tlsSni = existingProfile.tlsServerName
             verifyTls = existingProfile.verifyTlsCertificate
             rawHttpPayload = existingProfile.rawHttpPayload
-            dnsMode = existingProfile.dnsMode
-            dnsServer = if (existingProfile.useCustomDns || existingProfile.dnsServer != DnsManager.DEFAULT_PRIMARY_DNS) {
-                existingProfile.dnsServer
+            useCustomDns = existingProfile.useCustomDns
+            if (existingProfile.useCustomDns) {
+                dnsMode = existingProfile.dnsMode
+                dnsServer = existingProfile.dnsServer
+                dnsServerSecondary = existingProfile.dnsServerSecondary
+                dohUrl = existingProfile.dohUrl
             } else {
-                appSettings.defaultDnsServer
-            }
-            dnsServerSecondary = if (existingProfile.useCustomDns || existingProfile.dnsServerSecondary != DnsManager.DEFAULT_SECONDARY_DNS) {
-                existingProfile.dnsServerSecondary
-            } else {
-                appSettings.defaultDnsServerSecondary
-            }
-            dohUrl = if (existingProfile.useCustomDns || existingProfile.dohUrl != DnsManager.DEFAULT_DOH_URL) {
-                existingProfile.dohUrl
-            } else {
-                appSettings.defaultDohUrl
+                dnsMode = appSettings.defaultDnsMode
+                dnsServer = appSettings.defaultDnsServer
+                dnsServerSecondary = appSettings.defaultDnsServerSecondary
+                dohUrl = appSettings.defaultDohUrl
             }
             enableIpv6 = existingProfile.enableIpv6
             bypassLan = existingProfile.bypassLan
@@ -310,21 +302,34 @@ fun ProfileEditorScreen(
                                 return@Button
                             }
                             val tags = tagsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                            val cleanDns1 = dnsServer.trim().ifBlank { appSettings.defaultDnsServer.ifBlank { "1.1.1.1" } }
-                            val cleanDns2 = dnsServerSecondary.trim().ifBlank { appSettings.defaultDnsServerSecondary.ifBlank { "1.0.0.1" } }
-                            if (!DnsManager.isValidIpv4(cleanDns1)) {
-                                validationError = "Servidor DNS 1 inválido (debe ser una IPv4 válida)."
-                                return@Button
+                            val isCustomDns = useCustomDns
+                            val cleanDns1: String
+                            val cleanDns2: String
+                            val cleanDoh: String
+                            val effectiveProfileDnsMode: DnsMode
+                            if (!isCustomDns) {
+                                effectiveProfileDnsMode = appSettings.defaultDnsMode
+                                cleanDns1 = ""
+                                cleanDns2 = ""
+                                cleanDoh = ""
+                            } else {
+                                effectiveProfileDnsMode = dnsMode
+                                cleanDns1 = dnsServer.trim()
+                                cleanDns2 = dnsServerSecondary.trim()
+                                cleanDoh = dohUrl.trim()
+                                if (cleanDns1.isNotEmpty() && !DnsManager.isValidIpv4(cleanDns1)) {
+                                    validationError = "Servidor DNS 1 inválido (debe ser una IPv4 válida)."
+                                    return@Button
+                                }
+                                if (cleanDns2.isNotEmpty() && !DnsManager.isValidIpv4(cleanDns2)) {
+                                    validationError = "Servidor DNS 2 inválido (debe ser una IPv4 válida)."
+                                    return@Button
+                                }
+                                if (dnsMode == DnsMode.PLAIN_DNS && cleanDns1.isEmpty() && cleanDns2.isEmpty()) {
+                                    validationError = "Ingresa al menos una IPv4 válida para DNS personalizado."
+                                    return@Button
+                                }
                             }
-                            if (!DnsManager.isValidIpv4(cleanDns2)) {
-                                validationError = "Servidor DNS 2 inválido (debe ser una IPv4 válida)."
-                                return@Button
-                            }
-                            val cleanDoh = dohUrl.trim().ifBlank { appSettings.defaultDohUrl.ifBlank { "https://cloudflare-dns.com/dns-query" } }
-                            val isCustomDns = (existingProfile?.useCustomDns == true) ||
-                                cleanDns1 != appSettings.defaultDnsServer ||
-                                cleanDns2 != appSettings.defaultDnsServerSecondary ||
-                                cleanDoh != appSettings.defaultDohUrl
                             val hasWebSocketUpgrade = rawHttpPayload.contains("upgrade:", ignoreCase = true) &&
                                 rawHttpPayload.contains("websocket", ignoreCase = true)
                             val nowMillis = System.currentTimeMillis()
@@ -372,7 +377,7 @@ fun ProfileEditorScreen(
                                 tlsServerName = tlsSni.trim(),
                                 verifyTlsCertificate = verifyTls,
                                 rawHttpPayload = rawHttpPayload,
-                                dnsMode = dnsMode,
+                                dnsMode = effectiveProfileDnsMode,
                                 useCustomDns = isCustomDns,
                                 dnsServer = cleanDns1,
                                 dnsServerSecondary = cleanDns2,
@@ -1000,12 +1005,47 @@ fun ProfileEditorScreen(
                 // DNS & TUN Routing & Split Tunneling
                 GlassCard {
                     Text("DNS, enrutamiento y Split Tunneling", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Usar DNS personalizado en este perfil", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = if (useCustomDns) {
+                                    "Sobrescribe la configuración DNS global."
+                                } else {
+                                    "Hereda el modo y servidores DNS de Ajustes."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = useCustomDns,
+                            onCheckedChange = { enabled ->
+                                useCustomDns = enabled
+                                if (!enabled) {
+                                    dnsMode = appSettings.defaultDnsMode
+                                    dnsServer = appSettings.defaultDnsServer
+                                    dnsServerSecondary = appSettings.defaultDnsServerSecondary
+                                    dohUrl = appSettings.defaultDohUrl
+                                }
+                            },
+                            modifier = Modifier.testTag("editor_use_custom_dns_switch")
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         DnsMode.entries.forEach { mode ->
                             FilterChip(
                                 selected = dnsMode == mode,
-                                onClick = { dnsMode = mode },
+                                onClick = {
+                                    useCustomDns = true
+                                    dnsMode = mode
+                                },
                                 label = {
                                     Text(
                                         when (mode) {
@@ -1022,7 +1062,10 @@ fun ProfileEditorScreen(
                     if (dnsMode == DnsMode.DNS_OVER_HTTPS) {
                         OutlinedTextField(
                             value = dohUrl,
-                            onValueChange = { dohUrl = it },
+                            onValueChange = {
+                                useCustomDns = true
+                                dohUrl = it
+                            },
                             label = { Text("URL DNS-over-HTTPS (RFC 8484)") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -1031,8 +1074,12 @@ fun ProfileEditorScreen(
                     }
                     OutlinedTextField(
                         value = dnsServer,
-                        onValueChange = { dnsServer = it },
+                        onValueChange = {
+                            useCustomDns = true
+                            dnsServer = it
+                        },
                         label = { Text("Servidor DNS 1 (Primario)") },
+                        placeholder = { Text("Automático del sistema (red física)") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1041,8 +1088,12 @@ fun ProfileEditorScreen(
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = dnsServerSecondary,
-                        onValueChange = { dnsServerSecondary = it },
+                        onValueChange = {
+                            useCustomDns = true
+                            dnsServerSecondary = it
+                        },
                         label = { Text("Servidor DNS 2 (Secundario)") },
+                        placeholder = { Text("Automático del sistema o vacío") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()

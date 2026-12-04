@@ -63,6 +63,7 @@ import com.example.core.network.AdaptiveTuningResult
 import com.example.data.preferences.SettingsDataStore
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
+import com.example.domain.models.DnsSlotSource
 import com.example.domain.models.NetworkPreset
 import com.example.domain.models.TunEngineMode
 import com.example.domain.models.TunReconnectPolicy
@@ -134,10 +135,29 @@ fun SettingsScreen(
                 DnsMode.PLAIN_DNS -> "DNS UDP"
                 DnsMode.SYSTEM_DEFAULT -> "Sistema"
             }
+            val slot1Summary = when (settings.dns1Source) {
+                DnsSlotSource.SYSTEM -> "Sistema"
+                DnsSlotSource.EMPTY -> null
+                else -> settings.defaultDnsServer.trim().takeIf { it.isNotBlank() }
+            }
+            val slot2Summary = when (settings.dns2Source) {
+                DnsSlotSource.SYSTEM -> "Sistema"
+                DnsSlotSource.EMPTY -> null
+                else -> settings.defaultDnsServerSecondary.trim().takeIf { it.isNotBlank() }
+            }
+            val slotDetail = listOfNotNull(slot1Summary, slot2Summary).distinct().joinToString(" / ")
+            val dnsSummary = if (
+                slotDetail.isNotBlank() &&
+                !(settings.defaultDnsMode == DnsMode.SYSTEM_DEFAULT && slotDetail == "Sistema")
+            ) {
+                "$dnsLabel ($slotDetail)"
+            } else {
+                dnsLabel
+            }
             val lanLabel = if (settings.bypassLan) "Bypass LAN" else "Sin Bypass"
             SettingsNavigationCard(
                 title = "Red, Túnel y Resiliencia",
-                subtitle = "Timeout ${settings.connectionTimeoutSeconds}s · $dnsLabel (${settings.defaultDnsServer}) · $lanLabel",
+                subtitle = "Timeout ${settings.connectionTimeoutSeconds}s · $dnsSummary · $lanLabel",
                 icon = Icons.Default.Router,
                 accentColor = SpaceCyan,
                 testTag = "settings_card_network",

@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -61,6 +63,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -357,7 +360,8 @@ class AioVpnService : VpnService() {
             return null
         }
 
-        val dnsConfig = DnsManager.resolveActiveDnsConfig(profile, appSettings)
+        val physicalDns = resolveCurrentPhysicalDnsList()
+        val dnsConfig = DnsManager.resolveActiveDnsConfig(profile, appSettings, physicalDns)
         val dnsManager = activeDnsManager ?: return null.also { releaseEngineSafe(newEngine) }
         activeDnsConfig = dnsConfig
         activeEngine = newEngine
@@ -457,7 +461,8 @@ class AioVpnService : VpnService() {
             },
             transportHolder = connMgr.transportHolder
         )
-        val dnsConfig = DnsManager.resolveActiveDnsConfig(profile, appSettings)
+        val physicalDns = resolveCurrentPhysicalDnsList()
+        val dnsConfig = DnsManager.resolveActiveDnsConfig(profile, appSettings, physicalDns)
         AppLogger.info(
             TAG,
             adaptiveResult?.summaryText ?: "Ajuste manual · Ventana ${tuningConfig.sshWindowKb} KB, Búfer ${tuningConfig.transferBufferKb} KB"
@@ -588,6 +593,7 @@ class AioVpnService : VpnService() {
         if (networkMonitor == null) {
             startNetworkMonitor(profile.id, profile.name)
         }
+        updateUnderlyingNetworksIfVpnActive()
         startWifiProxyObserver(dnsManager, statsMgr, connMgr, profile.bypassLan)
         startEngineDropWatcher(engine, epoch, profile.id, profile.name, connMgr)
         if (selectedBackend is KotlinTunBackend) {
@@ -866,9 +872,10 @@ class AioVpnService : VpnService() {
         return runCatching {
             val tunLocalIp = VpnRouteHelper.sanitizeIpv4Address(DEFAULT_TUN_IPV4) ?: DEFAULT_TUN_IPV4
             val primaryDnsIp = VpnRouteHelper.sanitizeIpv4Address(dnsConfig.primaryDns)
+                ?.takeIf { VpnRouteHelper.isUsablePublicDnsIpv4(it) }
                 ?: DnsManager.DEFAULT_PRIMARY_DNS
             val secondaryDnsIp = VpnRouteHelper.sanitizeIpv4Address(dnsConfig.secondaryDns)
-                ?.takeIf { it != primaryDnsIp }
+                ?.takeIf { it != primaryDnsIp && VpnRouteHelper.isUsablePublicDnsIpv4(it) }
 
             if (primaryDnsIp != dnsConfig.primaryDns.trim()) {
                 AppLogger.warn(
@@ -1011,9 +1018,42 @@ class AioVpnService : VpnService() {
         monitor.onNetworkReadyForReconnect = {
             coordinator.onNetworkReadyForReconnect()
         }
+        monitor.onPhysicalDnsChanged = { _ ->
+            updateUnderlyingNetworksIfVpnActive()
+        }
         monitor.start()
         networkMonitor = monitor
         connMgr.hasValidConnectivityProvider = { monitor.hasActiveNetworks }
+    }
+
+    private fun updateUnderlyingNetworksIfVpnActive() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) return
+        if (disconnectingFlag || tunInterface == null) return
+        val networks = networkMonitor?.currentUnderlyingNetworks() ?: return
+        runCatching { setUnderlyingNetworks(networks) }
+    }
+
+    private fun resolveCurrentPhysicalDnsList(): List<String> {
+        networkMonitor?.currentPhysicalDns()?.let { return it }
+        return runCatching {
+            val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return emptyList()
+            val active = cm.activeNetwork ?: return emptyList()
+            val caps = cm.getNetworkCapabilities(active) ?: return emptyList()
+            val validNonVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            if (!validNonVpn) return emptyList()
+            val lp = cm.getLinkProperties(active) ?: return emptyList()
+            lp.dnsServers
+                .asSequence()
+                .filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .mapNotNull { VpnRouteHelper.sanitizeIpv4Address(it) }
+                .filter { VpnRouteHelper.isUsablePublicDnsIpv4(it) }
+                .distinct()
+                .toList()
+        }.getOrDefault(emptyList())
     }
 
     private suspend fun disconnectInternal(userRequested: Boolean) {

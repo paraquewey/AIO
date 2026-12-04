@@ -1,8 +1,10 @@
 package com.example.vpn.tun
 
 import com.example.core.logger.AppLogger
+import com.example.core.network.VpnRouteHelper
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
+import com.example.domain.models.DnsSlotSource
 import com.example.domain.models.EngineTuningConfig
 import com.example.domain.models.TunnelProfile
 import com.example.engines.adapter.TunnelEngine
@@ -95,7 +97,8 @@ class DnsManager(
         val serverLabel: String,
         val usedFallback: Boolean = false,
         val errorSummary: String? = null,
-        val fromCache: Boolean = false
+        val fromCache: Boolean = false,
+        val terminalRefused: Boolean = false
     )
 
     data class TunnelExitProbeResult(
@@ -149,6 +152,19 @@ class DnsManager(
         data class Timeout(val latencyMs: Long) : PersistentQueryOutcome
         data class Error(val reason: String, val countsTowardBreaker: Boolean) : PersistentQueryOutcome
     }
+
+    internal sealed interface TransportDnsOutcome {
+        data class Answer(val wireBytes: ByteArray, val rcode: Int, val latencyMs: Long = 0L) : TransportDnsOutcome
+        data class Refused(val wireBytes: ByteArray, val latencyMs: Long = 0L) : TransportDnsOutcome
+        data class Servfail(val wireBytes: ByteArray?, val latencyMs: Long = 0L) : TransportDnsOutcome
+        data class TransportFailure(
+            val reason: String,
+            val isTimeout: Boolean = false,
+            val countsTowardBreaker: Boolean = true
+        ) : TransportDnsOutcome
+    }
+
+    private class DohHttpStatusException(val statusCode: Int, message: String) : IOException(message)
 
     private class ResolverCircuitBreaker(
         private val resolverId: String,
@@ -853,7 +869,7 @@ class DnsManager(
     ): ByteArray? = withContext(Dispatchers.IO) {
         if (queryBytes.size < 12) return@withContext null
 
-        val cacheScopeKey = "${dnsConfig.dnsMode.name}:${dnsConfig.primaryDns}:${dnsConfig.dohUrl}"
+        val cacheScopeKey = "${dnsConfig.dnsMode.name}:${dnsConfig.primaryDns}:${dnsConfig.secondaryDns}:${dnsConfig.dohUrl}"
         val useCache = !bypassCache && smartCacheEnabled
         if (useCache) {
             lookupCachedResponseWithStale(queryBytes, cacheScopeKey)?.let { hit ->
@@ -874,7 +890,7 @@ class DnsManager(
         val resolvedResult = queryUpstreamByModeWithDetails(queryBytes, dnsConfig, engine, udpRelay)
         val resolved = resolvedResult.responseBytes
 
-        if (resolved != null && useCache) {
+        if (resolved != null && useCache && !resolvedResult.terminalRefused) {
             // Isolate fallback answers from primary cache scope so fallback cannot pollute primary cache
             val targetScope = if (resolvedResult.usedFallback) {
                 "FALLBACK:${resolvedResult.serverLabel}|$cacheScopeKey"
@@ -894,7 +910,7 @@ class DnsManager(
     ): DnsResolutionResult = when (dnsConfig.dnsMode) {
         DnsMode.DNS_OVER_HTTPS -> {
             val dohRes = resolveViaTunnelDohWithDetails(queryBytes, dnsConfig, engine, bypassCache = true)
-            if (dohRes.responseBytes != null) {
+            if (dohRes.responseBytes != null || dohRes.terminalRefused) {
                 dohRes
             } else {
                 val tcpRes = resolveViaTunnelTcpWithFallback(
@@ -904,11 +920,15 @@ class DnsManager(
                     engine = engine,
                     bypassCache = true
                 )
-                if (tcpRes.responseBytes != null) {
+                if (tcpRes.responseBytes != null || tcpRes.terminalRefused) {
                     tcpRes
                 } else {
-                    val udpResp = resolveViaUdpgwWithFallback(queryBytes, dnsConfig, udpRelay)
-                    DnsResolutionResult(udpResp, "UDPGW", usedFallback = true)
+                    val udpRes = resolveViaUdpgwWithOutcome(queryBytes, dnsConfig, udpRelay)
+                    if (udpRes.responseBytes != null) {
+                        udpRes.copy(usedFallback = true)
+                    } else {
+                        DnsResolutionResult(null, "UDPGW", usedFallback = true, errorSummary = udpRes.errorSummary)
+                    }
                 }
             }
         }
@@ -920,17 +940,21 @@ class DnsManager(
                 engine = engine,
                 bypassCache = true
             )
-            if (tcpRes.responseBytes != null) {
+            if (tcpRes.responseBytes != null || tcpRes.terminalRefused) {
                 tcpRes
             } else {
-                val udpResp = resolveViaUdpgwWithFallback(queryBytes, dnsConfig, udpRelay)
-                DnsResolutionResult(udpResp, "UDPGW", usedFallback = true)
+                val udpRes = resolveViaUdpgwWithOutcome(queryBytes, dnsConfig, udpRelay)
+                if (udpRes.responseBytes != null) {
+                    udpRes.copy(usedFallback = true)
+                } else {
+                    DnsResolutionResult(null, "UDPGW", usedFallback = true, errorSummary = udpRes.errorSummary)
+                }
             }
         }
         DnsMode.SYSTEM_DEFAULT -> {
-            val udpResp = resolveViaUdpgwWithFallback(queryBytes, dnsConfig, udpRelay)
-            if (udpResp != null) {
-                DnsResolutionResult(udpResp, "UDPGW", usedFallback = false)
+            val udpRes = resolveViaUdpgwWithOutcome(queryBytes, dnsConfig, udpRelay)
+            if (udpRes.responseBytes != null || udpRes.terminalRefused) {
+                udpRes
             } else {
                 resolveViaTunnelTcpWithFallback(
                     queryBytes = queryBytes,
@@ -1101,23 +1125,85 @@ class DnsManager(
         return if (minTtl == Long.MAX_VALUE) MIN_CACHE_TTL_SECONDS else minTtl.coerceAtLeast(MIN_CACHE_TTL_SECONDS)
     }
 
+    internal fun classifyDnsWireResponse(bytes: ByteArray, latencyMs: Long = 0L): TransportDnsOutcome {
+        if (bytes.size < 12) {
+            return TransportDnsOutcome.TransportFailure(
+                reason = "Respuesta DNS truncada (${bytes.size} bytes)",
+                countsTowardBreaker = false
+            )
+        }
+        return when (val rcode = bytes[3].toInt() and 0x0F) {
+            DNS_RCODE_REFUSED -> TransportDnsOutcome.Refused(bytes, latencyMs)
+            DNS_RCODE_SERVFAIL -> TransportDnsOutcome.Servfail(bytes, latencyMs)
+            else -> TransportDnsOutcome.Answer(bytes, rcode, latencyMs)
+        }
+    }
+
+    private suspend fun resolveViaUdpgwWithOutcome(
+        queryBytes: ByteArray,
+        dnsConfig: ResolvedDnsConfig,
+        udpRelay: UdpRelaySession?
+    ): DnsResolutionResult {
+        if (udpRelay == null || !udpRelay.isDnsCapable) {
+            return DnsResolutionResult(null, "UDPGW", errorSummary = "UDPGW no disponible")
+        }
+        val configuredSlots = buildList {
+            dnsConfig.primaryDns.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+            dnsConfig.secondaryDns.trim().takeIf { it.isNotBlank() && it !in this }?.let { add(it) }
+        }
+        val targets = configuredSlots.ifEmpty { listOf(DEFAULT_PRIMARY_DNS, FALLBACK_GOOGLE_DNS) }
+
+        var sawRefused = false
+        var sawNonRefusalFailure = false
+        var lastRefusedBytes: ByteArray? = null
+
+        targets.forEachIndexed { idx, slotIp ->
+            val raw = udpRelay.resolveDnsQuery(slotIp, queryBytes, DNS_QUERY_TIMEOUT_MS)
+            if (raw == null || raw.size < 12) {
+                sawNonRefusalFailure = true
+                return@forEachIndexed
+            }
+            when (val outcome = classifyDnsWireResponse(raw)) {
+                is TransportDnsOutcome.Answer -> {
+                    return DnsResolutionResult(
+                        responseBytes = outcome.wireBytes,
+                        serverLabel = "UDPGW ($slotIp)",
+                        usedFallback = idx > 0 || configuredSlots.isEmpty()
+                    )
+                }
+                is TransportDnsOutcome.Refused -> {
+                    sawRefused = true
+                    lastRefusedBytes = outcome.wireBytes
+                }
+                is TransportDnsOutcome.Servfail -> {
+                    sawNonRefusalFailure = true
+                }
+                is TransportDnsOutcome.TransportFailure -> {
+                    sawNonRefusalFailure = true
+                }
+            }
+        }
+
+        if (configuredSlots.isNotEmpty() && sawRefused && !sawNonRefusalFailure && lastRefusedBytes != null) {
+            return DnsResolutionResult(
+                responseBytes = lastRefusedBytes,
+                serverLabel = "UDPGW (${configuredSlots.joinToString(" / ")})",
+                usedFallback = false,
+                terminalRefused = true
+            )
+        }
+        return DnsResolutionResult(
+            responseBytes = null,
+            serverLabel = "UDPGW",
+            errorSummary = "Sin respuesta válida por UDPGW"
+        )
+    }
+
     private suspend fun resolveViaUdpgwWithFallback(
         queryBytes: ByteArray,
         dnsConfig: ResolvedDnsConfig,
         udpRelay: UdpRelaySession?
-    ): ByteArray? {
-        if (udpRelay == null || !udpRelay.isDnsCapable) return null
-        val primary = dnsConfig.primaryDns.trim().ifBlank { DEFAULT_PRIMARY_DNS }
-        val first = udpRelay.resolveDnsQuery(primary, queryBytes, DNS_QUERY_TIMEOUT_MS)
-        if (first != null && first.size >= 12) return first
-
-        val secondary = dnsConfig.secondaryDns.trim()
-        if (secondary.isNotBlank() && secondary != primary) {
-            val second = udpRelay.resolveDnsQuery(secondary, queryBytes, DNS_QUERY_TIMEOUT_MS)
-            if (second != null && second.size >= 12) return second
-        }
-        return null
-    }
+    ): ByteArray? = resolveViaUdpgwWithOutcome(queryBytes, dnsConfig, udpRelay).responseBytes
 
     suspend fun resolveViaTunnelTcpWithFallback(
         queryBytes: ByteArray,
@@ -1126,100 +1212,201 @@ class DnsManager(
         engine: TunnelEngine,
         bypassCache: Boolean = false
     ): DnsResolutionResult = withContext(Dispatchers.IO) {
-        val primary = primaryDns.trim().ifBlank { DEFAULT_PRIMARY_DNS }
-        val secondary = secondaryDns.trim()
-        val scopeKey = "TCP:$primary:$secondary"
-        val breaker = getCircuitBreaker(primary)
+        val rawPrimary = primaryDns.trim()
+        val rawSecondary = secondaryDns.trim()
+        val configuredSlots = buildList {
+            if (rawPrimary.isNotBlank()) add(rawPrimary)
+            if (rawSecondary.isNotBlank() && rawSecondary != rawPrimary) add(rawSecondary)
+        }
+        val effectivePrimaryForKey = configuredSlots.firstOrNull() ?: DEFAULT_PRIMARY_DNS
+        val scopeKey = "TCP:$rawPrimary:$rawSecondary"
+        val breaker = getCircuitBreaker(effectivePrimaryForKey)
 
         val useCache = !bypassCache && smartCacheEnabled
         if (useCache && !breaker.isFallbackActive()) {
             lookupCachedResponse(queryBytes, scopeKey)?.let { cached ->
                 return@withContext DnsResolutionResult(
                     responseBytes = cached,
-                    serverLabel = "$primary:53 (Caché local)",
+                    serverLabel = "$effectivePrimaryForKey:53 (Caché local)",
                     usedFallback = false,
                     fromCache = true
                 )
             }
         }
 
-        if (breaker.allowPrimaryAttempt()) {
-            val session = getOrCreatePersistentSession(primary, engine)
-            when (val outcome = session.query(queryBytes, DNS_QUERY_TIMEOUT_MS)) {
+        var sawRefused = false
+        var sawNonRefusalFailure = false
+        var lastRefusedBytes: ByteArray? = null
+
+        configuredSlots.forEachIndexed { idx, slotIp ->
+            val isPrimarySlot = idx == 0
+            if (isPrimarySlot && !breaker.allowPrimaryAttempt()) {
+                sawNonRefusalFailure = true
+                AppLogger.warnRateLimited(
+                    TAG,
+                    "dns_fallback_active_$slotIp",
+                    "DNS_FALLBACK_ACTIVATED (usando respaldo temporal sin mutar perfil)"
+                )
+                onDnsTelemetry?.invoke(null, false, true)
+                return@forEachIndexed
+            }
+
+            val session = getOrCreatePersistentSession(slotIp, engine)
+            when (val queryOutcome = session.query(queryBytes, DNS_QUERY_TIMEOUT_MS)) {
                 is PersistentQueryOutcome.Success -> {
-                    val recovered = breaker.recordSuccess()
-                    if (recovered) {
-                        AppLogger.info(TAG, "DNS_FALLBACK_RECOVERED ($primary:53)")
+                    when (val classified = classifyDnsWireResponse(queryOutcome.response, queryOutcome.latencyMs)) {
+                        is TransportDnsOutcome.Answer -> {
+                            if (isPrimarySlot) {
+                                val recovered = breaker.recordSuccess()
+                                if (recovered) {
+                                    AppLogger.info(TAG, "DNS_FALLBACK_RECOVERED ($slotIp:53)")
+                                }
+                            }
+                            onDnsTelemetry?.invoke(queryOutcome.latencyMs, false, !isPrimarySlot)
+                            if (useCache) storeCachedResponse(queryBytes, classified.wireBytes, scopeKey)
+                            return@withContext DnsResolutionResult(
+                                responseBytes = classified.wireBytes,
+                                serverLabel = if (isPrimarySlot) "$slotIp:53 (TCP)" else "$slotIp:53 (TCP fallback)",
+                                usedFallback = !isPrimarySlot
+                            )
+                        }
+                        is TransportDnsOutcome.Refused -> {
+                            if (isPrimarySlot) {
+                                breaker.recordSuccess()
+                            }
+                            sawRefused = true
+                            lastRefusedBytes = classified.wireBytes
+                            AppLogger.warnRateLimited(
+                                TAG,
+                                "dns_tcp_refused_$slotIp",
+                                "DNS_RCODE_REFUSED ($slotIp:53)"
+                            )
+                        }
+                        is TransportDnsOutcome.Servfail -> {
+                            sawNonRefusalFailure = true
+                            if (isPrimarySlot) {
+                                val tripped = breaker.recordFailure()
+                                if (tripped) {
+                                    AppLogger.warnRateLimited(
+                                        TAG,
+                                        "dns_fallback_activated_$slotIp",
+                                        "DNS_FALLBACK_ACTIVATED (circuito abierto para $slotIp:53)"
+                                    )
+                                }
+                            }
+                            onDnsTelemetry?.invoke(queryOutcome.latencyMs, false, breaker.isFallbackActive())
+                            AppLogger.warnRateLimited(
+                                TAG,
+                                "dns_tcp_servfail_$slotIp",
+                                "DNS_RCODE_SERVFAIL ($slotIp:53)"
+                            )
+                        }
+                        is TransportDnsOutcome.TransportFailure -> {
+                            sawNonRefusalFailure = true
+                        }
                     }
-                    onDnsTelemetry?.invoke(outcome.latencyMs, false, false)
-                    if (useCache) storeCachedResponse(queryBytes, outcome.response, scopeKey)
-                    return@withContext DnsResolutionResult(
-                        responseBytes = outcome.response,
-                        serverLabel = "$primary:53 (TCP)",
-                        usedFallback = false
-                    )
                 }
                 is PersistentQueryOutcome.Timeout -> {
-                    val tripped = breaker.recordFailure()
-                    AppLogger.warnRateLimited(
-                        TAG,
-                        "dns_tcp_timeout_$primary",
-                        "DNS_PRIMARY_TIMEOUT ($primary:53, ${DNS_QUERY_TIMEOUT_MS} ms)"
-                    )
-                    if (tripped) {
+                    sawNonRefusalFailure = true
+                    if (isPrimarySlot) {
+                        val tripped = breaker.recordFailure()
                         AppLogger.warnRateLimited(
                             TAG,
-                            "dns_fallback_activated_$primary",
-                            "DNS_FALLBACK_ACTIVATED (circuito abierto para $primary:53)"
+                            "dns_tcp_timeout_$slotIp",
+                            "DNS_PRIMARY_TIMEOUT ($slotIp:53, ${DNS_QUERY_TIMEOUT_MS} ms)"
+                        )
+                        if (tripped) {
+                            AppLogger.warnRateLimited(
+                                TAG,
+                                "dns_fallback_activated_$slotIp",
+                                "DNS_FALLBACK_ACTIVATED (circuito abierto para $slotIp:53)"
+                            )
+                        }
+                        onDnsTelemetry?.invoke(queryOutcome.latencyMs, true, breaker.isFallbackActive())
+                    } else {
+                        AppLogger.warnRateLimited(
+                            TAG,
+                            "dns_tcp_timeout_$slotIp",
+                            "Timeout DNS-over-TCP fallback ($slotIp:53, ${DNS_QUERY_TIMEOUT_MS} ms)"
                         )
                     }
-                    onDnsTelemetry?.invoke(outcome.latencyMs, true, breaker.isFallbackActive())
                 }
                 is PersistentQueryOutcome.Error -> {
-                    val tripped = if (outcome.countsTowardBreaker) breaker.recordFailure() else false
-                    AppLogger.warnRateLimited(
-                        TAG,
-                        "dns_tcp_err_$primary",
-                        "Error DNS-over-TCP ($primary:53): ${outcome.reason}"
-                    )
-                    if (tripped) {
+                    sawNonRefusalFailure = true
+                    if (isPrimarySlot) {
+                        val tripped = if (queryOutcome.countsTowardBreaker) breaker.recordFailure() else false
                         AppLogger.warnRateLimited(
                             TAG,
-                            "dns_fallback_activated_$primary",
-                            "DNS_FALLBACK_ACTIVATED (circuito abierto para $primary:53)"
+                            "dns_tcp_err_$slotIp",
+                            "Error DNS-over-TCP ($slotIp:53): ${queryOutcome.reason}"
+                        )
+                        if (tripped) {
+                            AppLogger.warnRateLimited(
+                                TAG,
+                                "dns_fallback_activated_$slotIp",
+                                "DNS_FALLBACK_ACTIVATED (circuito abierto para $slotIp:53)"
+                            )
+                        }
+                        onDnsTelemetry?.invoke(null, false, breaker.isFallbackActive())
+                    } else {
+                        AppLogger.warnRateLimited(
+                            TAG,
+                            "dns_tcp_err_$slotIp",
+                            "Error DNS-over-TCP fallback ($slotIp:53): ${queryOutcome.reason}"
                         )
                     }
-                    onDnsTelemetry?.invoke(null, false, breaker.isFallbackActive())
                 }
             }
-        } else {
-            AppLogger.warnRateLimited(
-                TAG,
-                "dns_fallback_active_$primary",
-                "DNS_FALLBACK_ACTIVATED (usando respaldo temporal sin mutar perfil)"
-            )
-            onDnsTelemetry?.invoke(null, false, true)
         }
 
-        val fallbackServers = buildList {
-            if (secondary.isNotBlank() && secondary != primary) add(secondary)
-            if (primary != FALLBACK_GOOGLE_DNS && secondary != FALLBACK_GOOGLE_DNS) add(FALLBACK_GOOGLE_DNS)
-            if (primary != DEFAULT_PRIMARY_DNS && secondary != DEFAULT_PRIMARY_DNS) add(DEFAULT_PRIMARY_DNS)
+        // Strict policy: if all configured slots returned REFUSED (and zero SERVFAIL/Timeout),
+        // propagate the REFUSED packet without activating internal public DNS fallback.
+        if (configuredSlots.isNotEmpty() && sawRefused && !sawNonRefusalFailure && lastRefusedBytes != null) {
+            return@withContext DnsResolutionResult(
+                responseBytes = lastRefusedBytes,
+                serverLabel = configuredSlots.joinToString(" / "),
+                usedFallback = false,
+                terminalRefused = true
+            )
+        }
+
+        val publicFallbackServers = buildList {
+            if (DEFAULT_PRIMARY_DNS !in configuredSlots) add(DEFAULT_PRIMARY_DNS)
+            if (FALLBACK_GOOGLE_DNS !in configuredSlots) add(FALLBACK_GOOGLE_DNS)
         }.distinct()
 
-        for (fallbackIp in fallbackServers) {
+        for (fallbackIp in publicFallbackServers) {
             val session = getOrCreatePersistentSession(fallbackIp, engine)
             when (val outcome = session.query(queryBytes, DNS_QUERY_TIMEOUT_MS)) {
                 is PersistentQueryOutcome.Success -> {
-                    onDnsTelemetry?.invoke(outcome.latencyMs, false, true)
-                    if (useCache) {
-                        storeCachedResponse(queryBytes, outcome.response, "FALLBACK:$fallbackIp|$scopeKey")
+                    when (val classified = classifyDnsWireResponse(outcome.response, outcome.latencyMs)) {
+                        is TransportDnsOutcome.Answer -> {
+                            onDnsTelemetry?.invoke(outcome.latencyMs, false, true)
+                            if (useCache) {
+                                storeCachedResponse(queryBytes, classified.wireBytes, "FALLBACK:$fallbackIp|$scopeKey")
+                            }
+                            return@withContext DnsResolutionResult(
+                                responseBytes = classified.wireBytes,
+                                serverLabel = "$fallbackIp:53 (TCP fallback)",
+                                usedFallback = true
+                            )
+                        }
+                        is TransportDnsOutcome.Refused -> {
+                            AppLogger.warnRateLimited(
+                                TAG,
+                                "dns_tcp_refused_fallback_$fallbackIp",
+                                "DNS fallback REFUSED ($fallbackIp:53)"
+                            )
+                        }
+                        is TransportDnsOutcome.Servfail -> {
+                            AppLogger.warnRateLimited(
+                                TAG,
+                                "dns_tcp_servfail_fallback_$fallbackIp",
+                                "DNS fallback SERVFAIL ($fallbackIp:53)"
+                            )
+                        }
+                        is TransportDnsOutcome.TransportFailure -> Unit
                     }
-                    return@withContext DnsResolutionResult(
-                        responseBytes = outcome.response,
-                        serverLabel = "$fallbackIp:53 (TCP fallback)",
-                        usedFallback = true
-                    )
                 }
                 is PersistentQueryOutcome.Timeout -> {
                     AppLogger.warnRateLimited(
@@ -1238,11 +1425,11 @@ class DnsManager(
             }
         }
 
-        val label = if (secondary.isNotBlank() && secondary != primary) "$primary / $secondary" else "$primary:53"
+        val label = if (configuredSlots.isNotEmpty()) configuredSlots.joinToString(" / ") else "$DEFAULT_PRIMARY_DNS / $FALLBACK_GOOGLE_DNS"
         DnsResolutionResult(
             responseBytes = null,
             serverLabel = label,
-            usedFallback = fallbackServers.isNotEmpty(),
+            usedFallback = publicFallbackServers.isNotEmpty(),
             errorSummary = "Timeout o rechazo DNS-over-TCP en $label y respaldos"
         )
     }
@@ -1301,7 +1488,7 @@ class DnsManager(
         timeoutMs: Long = DNS_QUERY_TIMEOUT_MS,
         bypassCache: Boolean = false
     ): DnsResolutionResult = withContext(Dispatchers.IO) {
-        val scopeKey = "DOH:${dnsConfig.primaryDns}:${dnsConfig.dohUrl}"
+        val scopeKey = "DOH:${dnsConfig.primaryDns}:${dnsConfig.secondaryDns}:${dnsConfig.dohUrl}"
         val useCache = !bypassCache && smartCacheEnabled
         if (useCache) {
             lookupCachedResponse(queryBytes, scopeKey)?.let { cached ->
@@ -1325,26 +1512,60 @@ class DnsManager(
 
         val client = getOrCreateTunnelDohClient(engine)
         var lastError: String? = null
+        var sawRefused = false
+        var sawNonRefusalFailure = false
+        var lastRefusedBytes: ByteArray? = null
 
         candidates.forEachIndexed { idx, candidate ->
             try {
+                val startMs = System.currentTimeMillis()
                 val resp = withTimeoutOrNull(timeoutMs) {
                     executeDohOkHttpPost(client, candidate, queryBytes)
                 }
-                if (resp != null && resp.size >= 12) {
-                    if (useCache) storeCachedResponse(queryBytes, resp, scopeKey)
-                    return@withContext DnsResolutionResult(
-                        responseBytes = resp,
-                        serverLabel = candidate.url,
-                        usedFallback = idx > 0
-                    )
+                val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                if (resp == null) {
+                    sawNonRefusalFailure = true
+                    val errMsg = "Timeout DoH (${timeoutMs} ms) hacia ${candidate.connectIp}"
+                    lastError = errMsg
+                    AppLogger.warnRateLimited(TAG, "dns_doh_timeout_${candidate.connectIp}", errMsg)
+                    return@forEachIndexed
                 }
-                val errMsg = "Timeout DoH (${timeoutMs} ms) hacia ${candidate.connectIp}"
-                lastError = errMsg
-                AppLogger.warnRateLimited(TAG, "dns_doh_timeout_${candidate.connectIp}", errMsg)
+
+                when (val outcome = classifyDnsWireResponse(resp, elapsedMs)) {
+                    is TransportDnsOutcome.Answer -> {
+                        if (useCache) storeCachedResponse(queryBytes, outcome.wireBytes, scopeKey)
+                        return@withContext DnsResolutionResult(
+                            responseBytes = outcome.wireBytes,
+                            serverLabel = candidate.url,
+                            usedFallback = idx > 0
+                        )
+                    }
+                    is TransportDnsOutcome.Refused -> {
+                        sawRefused = true
+                        lastRefusedBytes = outcome.wireBytes
+                        lastError = "DNS REFUSED desde ${candidate.url}"
+                    }
+                    is TransportDnsOutcome.Servfail -> {
+                        sawNonRefusalFailure = true
+                        lastError = "DNS SERVFAIL desde ${candidate.url}"
+                    }
+                    is TransportDnsOutcome.TransportFailure -> {
+                        sawNonRefusalFailure = true
+                        lastError = outcome.reason
+                    }
+                }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (httpErr: DohHttpStatusException) {
+                sawNonRefusalFailure = true
+                lastError = httpErr.message ?: "HTTP ${httpErr.statusCode}"
+                AppLogger.warnRateLimited(
+                    TAG,
+                    "dns_doh_http_${httpErr.statusCode}_${candidate.connectIp}",
+                    "Fallo transporte DoH HTTP ${httpErr.statusCode} (${candidate.connectIp}): $lastError"
+                )
             } catch (err: Throwable) {
+                sawNonRefusalFailure = true
                 lastError = err.message ?: err.javaClass.simpleName
                 AppLogger.warnRateLimited(
                     TAG,
@@ -1352,6 +1573,15 @@ class DnsManager(
                     "Error DoH en túnel (${candidate.connectIp}): $lastError"
                 )
             }
+        }
+
+        if (sawRefused && !sawNonRefusalFailure && lastRefusedBytes != null) {
+            return@withContext DnsResolutionResult(
+                responseBytes = lastRefusedBytes,
+                serverLabel = candidates.first().url,
+                usedFallback = false,
+                terminalRefused = true
+            )
         }
 
         DnsResolutionResult(
@@ -1375,8 +1605,11 @@ class DnsManager(
             .build()
 
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} (${response.message}) desde ${target.url}")
+            if (response.code != 200) {
+                throw DohHttpStatusException(
+                    response.code,
+                    "HTTP ${response.code} (${response.message}) desde ${target.url}"
+                )
             }
             val bodyBytes = response.body?.bytes()
                 ?: throw IOException("Respuesta DoH vacía desde ${target.url}")
@@ -1394,15 +1627,15 @@ class DnsManager(
         val rawUrl = dnsConfig.dohUrl.trim().ifBlank { DEFAULT_DOH_URL }
         val usingDefaultCloudflareUrl = rawUrl.equals(DEFAULT_DOH_URL, ignoreCase = true)
 
-        // When user relies on default DoH URL and sets custom DNS IP (e.g. 94.140.14.15 / 94.140.15.15),
-        // route directly via https://<DNS_IP>/dns-query (RFC 8484 + IP SAN verified) with secondary fallback.
+        // When user relies on default DoH URL and sets custom DNS IP (e.g. 94.140.14.14 / 94.140.15.15),
+        // route directly via https://<DNS_IP>/dns-query (RFC 8484 + IP/DNS SAN verified) with secondary fallback.
         if (usingDefaultCloudflareUrl && isValidIpv4(dnsConfig.primaryDns)) {
             val list = mutableListOf(
                 DohEndpointTarget(
                     url = "https://${dnsConfig.primaryDns}/dns-query",
                     connectIp = dnsConfig.primaryDns,
                     port = 443,
-                    hostHeader = dnsConfig.primaryDns
+                    hostHeader = WELL_KNOWN_IP_TO_DOH_HOST[dnsConfig.primaryDns] ?: dnsConfig.primaryDns
                 )
             )
             if (isValidIpv4(dnsConfig.secondaryDns) && dnsConfig.secondaryDns != dnsConfig.primaryDns) {
@@ -1411,7 +1644,7 @@ class DnsManager(
                         url = "https://${dnsConfig.secondaryDns}/dns-query",
                         connectIp = dnsConfig.secondaryDns,
                         port = 443,
-                        hostHeader = dnsConfig.secondaryDns
+                        hostHeader = WELL_KNOWN_IP_TO_DOH_HOST[dnsConfig.secondaryDns] ?: dnsConfig.secondaryDns
                     )
                 )
             }
@@ -1880,6 +2113,8 @@ class DnsManager(
         const val DEFAULT_SECONDARY_DNS = "1.0.0.1"
         const val FALLBACK_GOOGLE_DNS = "8.8.8.8"
         const val DEFAULT_DOH_URL = "https://cloudflare-dns.com/dns-query"
+        private const val DNS_RCODE_SERVFAIL = 2
+        private const val DNS_RCODE_REFUSED = 5
         private const val CIRCUIT_BREAKER_THRESHOLD = 3
         private const val CIRCUIT_BREAKER_COOLDOWN_MS = 25_000L
 
@@ -1888,10 +2123,10 @@ class DnsManager(
             "1.0.0.1" to "cloudflare-dns.com",
             "8.8.8.8" to "dns.google",
             "8.8.4.4" to "dns.google",
-            "94.140.14.15" to "dns.adguard-dns.com",
+            "94.140.14.14" to "dns.adguard-dns.com",
             "94.140.15.15" to "dns.adguard-dns.com",
-            "94.140.14.140" to "dns.adguard-dns.com",
-            "94.140.14.141" to "dns.adguard-dns.com",
+            "94.140.14.15" to "family.adguard-dns.com",
+            "94.140.15.16" to "family.adguard-dns.com",
             "9.9.9.9" to "dns.quad9.net",
             "149.112.112.112" to "dns.quad9.net"
         )
@@ -1899,8 +2134,9 @@ class DnsManager(
         private val WELL_KNOWN_DOH_HOST_TO_IPS = mapOf(
             "cloudflare-dns.com" to listOf("1.1.1.1", "1.0.0.1"),
             "dns.google" to listOf("8.8.8.8", "8.8.4.4"),
-            "dns.adguard-dns.com" to listOf("94.140.14.15", "94.140.15.15"),
-            "dns.adguard.com" to listOf("94.140.14.15", "94.140.15.15"),
+            "dns.adguard-dns.com" to listOf("94.140.14.14", "94.140.15.15"),
+            "dns.adguard.com" to listOf("94.140.14.14", "94.140.15.15"),
+            "family.adguard-dns.com" to listOf("94.140.14.15", "94.140.15.16"),
             "dns.quad9.net" to listOf("9.9.9.9", "149.112.112.112")
         )
 
@@ -2052,13 +2288,20 @@ class DnsManager(
 
         fun resolveActiveDnsConfig(
             profile: TunnelProfile?,
-            settings: AppSettings
+            settings: AppSettings,
+            physicalDns: List<String> = emptyList()
         ): ResolvedDnsConfig {
-            val globalPrimary = settings.defaultDnsServer.trim().takeIf { isValidIpv4(it) } ?: DEFAULT_PRIMARY_DNS
-            val globalSecondary = settings.defaultDnsServerSecondary.trim().takeIf { isValidIpv4(it) } ?: DEFAULT_SECONDARY_DNS
-            val globalDoh = settings.defaultDohUrl.trim().ifBlank { DEFAULT_DOH_URL }
+            val usablePhysical = physicalDns
+                .asSequence()
+                .mapNotNull { raw -> VpnRouteHelper.sanitizeIpv4Address(raw) }
+                .filter { VpnRouteHelper.isUsablePublicDnsIpv4(it) }
+                .distinct()
+                .toList()
 
-            if (profile == null) {
+            val globalDoh = settings.defaultDohUrl.trim().ifBlank { DEFAULT_DOH_URL }
+            val (globalPrimary, globalSecondary) = resolveGlobalPositionalSlots(settings, usablePhysical)
+
+            if (profile == null || !profile.useCustomDns) {
                 return ResolvedDnsConfig(
                     dnsMode = settings.defaultDnsMode,
                     primaryDns = globalPrimary,
@@ -2069,38 +2312,69 @@ class DnsManager(
 
             val profilePrimaryValid = profile.dnsServer.trim().takeIf { isValidIpv4(it) }
             val profileSecondaryValid = profile.dnsServerSecondary.trim().takeIf { isValidIpv4(it) }
+            val profileDoh = profile.dohUrl.trim().ifBlank { globalDoh }
 
-            val effectivePrimary = if (profilePrimaryValid != null &&
-                (profile.useCustomDns || profilePrimaryValid != DEFAULT_PRIMARY_DNS)
-            ) {
-                profilePrimaryValid
+            val rawSlots = if (profile.dnsMode == DnsMode.SYSTEM_DEFAULT) {
+                val chosen = mutableListOf<String>()
+                val p1 = profilePrimaryValid ?: usablePhysical.firstOrNull()
+                if (p1 != null) chosen.add(p1)
+                val p2 = profileSecondaryValid ?: usablePhysical.firstOrNull { it !in chosen }
+                if (p2 != null && p2 !in chosen) chosen.add(p2)
+                chosen
             } else {
-                globalPrimary
+                listOfNotNull(profilePrimaryValid, profileSecondaryValid).distinct()
             }
 
-            val effectiveSecondary = if (profileSecondaryValid != null &&
-                (profile.useCustomDns || profileSecondaryValid != DEFAULT_SECONDARY_DNS)
-            ) {
-                profileSecondaryValid
-            } else {
-                globalSecondary
-            }
-
-            val profileDoh = profile.dohUrl.trim()
-            val effectiveDoh = if (profileDoh.isNotBlank() &&
-                (profile.useCustomDns || profileDoh != DEFAULT_DOH_URL)
-            ) {
-                profileDoh
-            } else {
-                globalDoh
-            }
-
+            val (effectivePrimary, effectiveSecondary) = normalizeResolvedSlots(rawSlots)
             return ResolvedDnsConfig(
                 dnsMode = profile.dnsMode,
                 primaryDns = effectivePrimary,
                 secondaryDns = effectiveSecondary,
-                dohUrl = effectiveDoh
+                dohUrl = profileDoh
             )
+        }
+
+        private fun resolveGlobalPositionalSlots(
+            settings: AppSettings,
+            usablePhysical: List<String>
+        ): Pair<String, String> {
+            val explicit1 = settings.defaultDnsServer.trim().takeIf { isValidIpv4(it) }
+            val explicit2 = settings.defaultDnsServerSecondary.trim().takeIf { isValidIpv4(it) }
+
+            val resolvedSlot1 = when (settings.dns1Source) {
+                DnsSlotSource.EMPTY -> null
+                DnsSlotSource.SYSTEM -> explicit1 ?: usablePhysical.firstOrNull()
+                DnsSlotSource.PRESET, DnsSlotSource.CUSTOM, DnsSlotSource.LEGACY -> explicit1
+            }
+
+            val resolvedSlot2 = when (settings.dns2Source) {
+                DnsSlotSource.EMPTY -> null
+                DnsSlotSource.SYSTEM -> explicit2 ?: usablePhysical.firstOrNull { it != resolvedSlot1 }
+                DnsSlotSource.PRESET, DnsSlotSource.CUSTOM, DnsSlotSource.LEGACY -> explicit2
+            }
+
+            val combined = buildList {
+                resolvedSlot1?.let { add(it) }
+                if (resolvedSlot2 != null && resolvedSlot2 != resolvedSlot1) {
+                    add(resolvedSlot2)
+                }
+            }
+            return normalizeResolvedSlots(combined)
+        }
+
+        private fun normalizeResolvedSlots(slots: List<String>): Pair<String, String> {
+            val cleaned = slots
+                .asSequence()
+                .map { it.trim() }
+                .filter { isValidIpv4(it) }
+                .distinct()
+                .toList()
+            if (cleaned.isEmpty()) {
+                return DEFAULT_PRIMARY_DNS to FALLBACK_GOOGLE_DNS
+            }
+            val primary = cleaned[0]
+            val secondary = cleaned.getOrNull(1).orEmpty()
+            return primary to secondary
         }
     }
 }

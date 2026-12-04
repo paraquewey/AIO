@@ -154,7 +154,7 @@ class SpaceGlassV2NetworkTest {
             secondaryDns = "1.0.0.1",
             dohUrl = "https://cloudflare-dns.com/dns-query"
         )
-        val scopeKey = "${dnsConfig.dnsMode.name}:${dnsConfig.primaryDns}:${dnsConfig.dohUrl}"
+        val scopeKey = "${dnsConfig.dnsMode.name}:${dnsConfig.primaryDns}:${dnsConfig.secondaryDns}:${dnsConfig.dohUrl}"
         // Seed entry expired 5 seconds ago (well inside 24h STALE_GRACE_MS)
         dnsManager.seedCacheEntryForTesting(
             queryBytes = query,
@@ -252,7 +252,7 @@ class SpaceGlassV2NetworkTest {
             secondaryDns = "1.0.0.1",
             dohUrl = "https://cloudflare-dns.com/dns-query"
         )
-        val scopeKey = "${dnsConfig.dnsMode.name}:${dnsConfig.primaryDns}:${dnsConfig.dohUrl}"
+        val scopeKey = "${dnsConfig.dnsMode.name}:${dnsConfig.primaryDns}:${dnsConfig.secondaryDns}:${dnsConfig.dohUrl}"
         dnsManager.seedCacheEntryForTesting(
             queryBytes = query,
             responseBytes = buildValidDnsAResponse(query, "198.51.100.1", ttlSec = 300),
@@ -1227,9 +1227,12 @@ class SpaceGlassV2NetworkTest {
                             val len2 = dis.readUnsignedShort()
                             val body2 = ByteArray(len2).also { dis.readFully(it) }
 
-                            // Respond OUT OF ORDER (query 2 first, then query 1)
-                            val resp2 = buildValidDnsAResponse(body2, "10.0.0.2", ttlSec = 120)
-                            val resp1 = buildValidDnsAResponse(body1, "10.0.0.1", ttlSec = 120)
+                            // Respond OUT OF ORDER (second-arriving query first, then first-arriving query),
+                            // mapping IP deterministically by transaction ID (0x11 -> 10.0.0.1, 0x22 -> 10.0.0.2).
+                            val ipForBody2 = if ((body2[0].toInt() and 0xFF) == 0x11) "10.0.0.1" else "10.0.0.2"
+                            val ipForBody1 = if ((body1[0].toInt() and 0xFF) == 0x11) "10.0.0.1" else "10.0.0.2"
+                            val resp2 = buildValidDnsAResponse(body2, ipForBody2, ttlSec = 120)
+                            val resp1 = buildValidDnsAResponse(body1, ipForBody1, ttlSec = 120)
                             serverOut.write((resp2.size ushr 8) and 0xFF)
                             serverOut.write(resp2.size and 0xFF)
                             serverOut.write(resp2)

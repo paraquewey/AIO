@@ -15,6 +15,7 @@ import com.example.core.config.AppBuildMode
 import com.example.domain.models.AppLanguage
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
+import com.example.domain.models.DnsSlotSource
 import com.example.domain.models.FontColorMode
 import com.example.domain.models.NetworkPreset
 import com.example.domain.models.TextureScaleMode
@@ -22,25 +23,34 @@ import com.example.domain.models.TunEngineMode
 import com.example.domain.models.TunReconnectPolicy
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.WeakHashMap
 
 private object AioSettingsStoreRegistry {
-    private val stores = WeakHashMap<Context, DataStore<Preferences>>()
+    @Volatile
+    private var instance: DataStore<Preferences>? = null
 
     fun get(context: Context): DataStore<Preferences> {
         val appCtx = context.applicationContext ?: context
-        return synchronized(this) {
-            stores.getOrPut(appCtx) {
-                PreferenceDataStoreFactory.create(
-                    produceFile = { appCtx.preferencesDataStoreFile("aio_tunnel_settings") }
-                )
-            }
+        return instance ?: synchronized(this) {
+            instance ?: PreferenceDataStoreFactory.create(
+                produceFile = { appCtx.preferencesDataStoreFile("aio_tunnel_settings") }
+            ).also { instance = it }
         }
     }
 }
 
-class SettingsDataStore(private val context: Context) {
-    private object Keys {
+class SettingsDataStore(
+    private val context: Context,
+    private val hasExistingProfiles: suspend () -> Boolean = { false }
+) {
+    private val migrationMutex = Mutex()
+    @Volatile
+    private var migrationCompleted = false
+
+    internal object Keys {
         val SELECTED_PROFILE_ID = stringPreferencesKey("selected_profile_id")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val KEEP_TRYING_TO_CONNECT = booleanPreferencesKey("keep_trying_to_connect")
@@ -48,9 +58,12 @@ class SettingsDataStore(private val context: Context) {
         val WIFI_PROXY_SHARE_ENABLED = booleanPreferencesKey("wifi_proxy_share_enabled")
         val WIFI_PROXY_SHARE_PORT = intPreferencesKey("wifi_proxy_share_port")
         val FAILOVER = booleanPreferencesKey("failover_next_server")
+        val DNS_DEFAULTS_MIGRATED_V1 = booleanPreferencesKey("dns_defaults_migrated_v1")
         val DNS_MODE = stringPreferencesKey("dns_mode")
         val DNS_SERVER = stringPreferencesKey("dns_server")
         val DNS_SERVER_SECONDARY = stringPreferencesKey("dns_server_secondary")
+        val DNS1_SOURCE = stringPreferencesKey("dns1_source")
+        val DNS2_SOURCE = stringPreferencesKey("dns2_source")
         val DOH_URL = stringPreferencesKey("doh_url")
         val IPV6_ENABLED = booleanPreferencesKey("ipv6_enabled")
         val BYPASS_LAN = booleanPreferencesKey("bypass_lan")
@@ -60,6 +73,7 @@ class SettingsDataStore(private val context: Context) {
         val STRICT_TLS = booleanPreferencesKey("strict_tls")
         val VERBOSE_LOGS = booleanPreferencesKey("verbose_logs")
         val WAKE_LOCK_ENABLED = booleanPreferencesKey("wake_lock_enabled")
+        val BATTERY_OPT_PROMPT_SHOWN = booleanPreferencesKey("battery_opt_prompt_shown")
 
         // UI Personalization - Phase 1
         val FONT_COLOR_MODE = stringPreferencesKey("font_color_mode")
@@ -124,30 +138,40 @@ class SettingsDataStore(private val context: Context) {
         val DISMISSED_UPDATE_VERSION_CODE = intPreferencesKey("dismissed_update_version_code")
     }
 
-    private fun decodeSettings(prefs: Preferences): AppSettings = AppSettings(
-        selectedProfileId = prefs[Keys.SELECTED_PROFILE_ID],
-        autoReconnectOnNetworkChange = prefs[Keys.AUTO_RECONNECT] ?: true,
-        keepTryingToConnect = prefs[Keys.KEEP_TRYING_TO_CONNECT] ?: true,
-        connectionTimeoutSeconds = (prefs[Keys.CONNECTION_TIMEOUT_SEC] ?: 10).coerceIn(1, 999),
-        wifiProxyShareEnabled = prefs[Keys.WIFI_PROXY_SHARE_ENABLED] ?: false,
-        wifiProxySharePort = (prefs[Keys.WIFI_PROXY_SHARE_PORT] ?: 8080).coerceIn(1024, 65535),
-        failoverToNextServer = prefs[Keys.FAILOVER] ?: false,
-        defaultDnsMode = prefs[Keys.DNS_MODE]?.let {
-            runCatching { DnsMode.valueOf(it) }.getOrNull()
-        } ?: DnsMode.DNS_OVER_HTTPS,
-        defaultDnsServer = prefs[Keys.DNS_SERVER] ?: "1.1.1.1",
-        defaultDnsServerSecondary = prefs[Keys.DNS_SERVER_SECONDARY] ?: "1.0.0.1",
-        defaultDohUrl = prefs[Keys.DOH_URL] ?: "https://cloudflare-dns.com/dns-query",
-        ipv6Enabled = prefs[Keys.IPV6_ENABLED] ?: false,
-        bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
-        showSpeedInNotification = prefs[Keys.SHOW_SPEED_NOTIFICATION] ?: true,
-        useLightTheme = prefs[Keys.USE_LIGHT_THEME] ?: false,
-        language = prefs[Keys.LANGUAGE]?.let {
-            runCatching { AppLanguage.valueOf(it) }.getOrNull()
-        } ?: AppLanguage.SPANISH,
-        strictTlsVerification = prefs[Keys.STRICT_TLS] ?: true,
-        verboseDebugLogs = prefs[Keys.VERBOSE_LOGS] ?: false,
-        wakeLockEnabled = prefs[Keys.WAKE_LOCK_ENABLED] ?: true,
+    private fun decodeSettings(prefs: Preferences): AppSettings {
+        val hasSavedDnsMode = prefs[Keys.DNS_MODE] != null
+        val defaultSlotSource = if (hasSavedDnsMode) DnsSlotSource.LEGACY else DnsSlotSource.SYSTEM
+        return AppSettings(
+            selectedProfileId = prefs[Keys.SELECTED_PROFILE_ID],
+            autoReconnectOnNetworkChange = prefs[Keys.AUTO_RECONNECT] ?: true,
+            keepTryingToConnect = prefs[Keys.KEEP_TRYING_TO_CONNECT] ?: true,
+            connectionTimeoutSeconds = (prefs[Keys.CONNECTION_TIMEOUT_SEC] ?: 10).coerceIn(1, 999),
+            wifiProxyShareEnabled = prefs[Keys.WIFI_PROXY_SHARE_ENABLED] ?: false,
+            wifiProxySharePort = (prefs[Keys.WIFI_PROXY_SHARE_PORT] ?: 8080).coerceIn(1024, 65535),
+            failoverToNextServer = prefs[Keys.FAILOVER] ?: false,
+            defaultDnsMode = prefs[Keys.DNS_MODE]?.let {
+                runCatching { DnsMode.valueOf(it) }.getOrNull()
+            } ?: DnsMode.SYSTEM_DEFAULT,
+            defaultDnsServer = prefs[Keys.DNS_SERVER] ?: "",
+            defaultDnsServerSecondary = prefs[Keys.DNS_SERVER_SECONDARY] ?: "",
+            dns1Source = prefs[Keys.DNS1_SOURCE]?.let {
+                runCatching { DnsSlotSource.valueOf(it) }.getOrNull() ?: DnsSlotSource.LEGACY
+            } ?: defaultSlotSource,
+            dns2Source = prefs[Keys.DNS2_SOURCE]?.let {
+                runCatching { DnsSlotSource.valueOf(it) }.getOrNull() ?: DnsSlotSource.LEGACY
+            } ?: defaultSlotSource,
+            defaultDohUrl = prefs[Keys.DOH_URL] ?: LEGACY_DEFAULT_DOH_URL,
+            ipv6Enabled = prefs[Keys.IPV6_ENABLED] ?: false,
+            bypassLan = prefs[Keys.BYPASS_LAN] ?: true,
+            showSpeedInNotification = prefs[Keys.SHOW_SPEED_NOTIFICATION] ?: true,
+            useLightTheme = prefs[Keys.USE_LIGHT_THEME] ?: false,
+            language = prefs[Keys.LANGUAGE]?.let {
+                runCatching { AppLanguage.valueOf(it) }.getOrNull()
+            } ?: AppLanguage.SPANISH,
+            strictTlsVerification = prefs[Keys.STRICT_TLS] ?: true,
+            verboseDebugLogs = prefs[Keys.VERBOSE_LOGS] ?: false,
+            wakeLockEnabled = prefs[Keys.WAKE_LOCK_ENABLED] ?: true,
+            hasSeenBatteryOptimizationPrompt = prefs[Keys.BATTERY_OPT_PROMPT_SHOWN] ?: false,
         fontColorMode = prefs[Keys.FONT_COLOR_MODE]?.let {
             runCatching { FontColorMode.valueOf(it) }.getOrNull()
         } ?: FontColorMode.ADAPTIVE,
@@ -211,15 +235,121 @@ class SettingsDataStore(private val context: Context) {
         lastCatalogAnnouncement = prefs[Keys.LAST_CATALOG_ANNOUNCEMENT] ?: "",
         dismissedUpdateVersionCode = prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
     )
+    }
 
     private val dataStore: DataStore<Preferences>
         get() = AioSettingsStoreRegistry.get(context)
 
-    val settingsFlow: Flow<AppSettings> = dataStore.data.map { prefs ->
-        decodeSettings(prefs)
+    val settingsFlow: Flow<AppSettings> = dataStore.data
+        .onStart { ensureDnsDefaultsMigrated() }
+        .map { prefs -> decodeSettings(prefs) }
+
+    suspend fun ensureDnsDefaultsMigrated() {
+        if (migrationCompleted) return
+        migrationMutex.withLock {
+            if (migrationCompleted) return
+            val existingProfilesInRoom = runCatching { hasExistingProfiles() }.getOrDefault(false)
+            dataStore.edit { prefs ->
+                if (prefs[Keys.DNS_DEFAULTS_MIGRATED_V1] == true) {
+                    return@edit
+                }
+                val savedModeRaw = prefs[Keys.DNS_MODE]
+                val savedMode = savedModeRaw?.let { runCatching { DnsMode.valueOf(it) }.getOrNull() }
+                val hasAnyOtherPrefs = prefs.asMap().keys.any { it != Keys.DNS_DEFAULTS_MIGRATED_V1 }
+
+                when {
+                    savedMode != null -> {
+                        if (prefs[Keys.DNS1_SOURCE] == null) {
+                            val dns1 = prefs[Keys.DNS_SERVER]
+                            if (dns1 == null) {
+                                if (savedMode == DnsMode.SYSTEM_DEFAULT) {
+                                    prefs[Keys.DNS_SERVER] = ""
+                                    prefs[Keys.DNS1_SOURCE] = DnsSlotSource.SYSTEM.name
+                                } else {
+                                    prefs[Keys.DNS_SERVER] = LEGACY_DEFAULT_DNS1
+                                    prefs[Keys.DNS1_SOURCE] = DnsSlotSource.LEGACY.name
+                                }
+                            } else {
+                                prefs[Keys.DNS1_SOURCE] = if (dns1.isBlank()) {
+                                    DnsSlotSource.EMPTY.name
+                                } else {
+                                    inferMigratedSource(dns1).name
+                                }
+                            }
+                        }
+                        if (prefs[Keys.DNS2_SOURCE] == null) {
+                            val dns2 = prefs[Keys.DNS_SERVER_SECONDARY]
+                            if (dns2 == null) {
+                                if (savedMode == DnsMode.SYSTEM_DEFAULT) {
+                                    prefs[Keys.DNS_SERVER_SECONDARY] = ""
+                                    prefs[Keys.DNS2_SOURCE] = DnsSlotSource.SYSTEM.name
+                                } else {
+                                    prefs[Keys.DNS_SERVER_SECONDARY] = LEGACY_DEFAULT_DNS2
+                                    prefs[Keys.DNS2_SOURCE] = DnsSlotSource.LEGACY.name
+                                }
+                            } else {
+                                prefs[Keys.DNS2_SOURCE] = if (dns2.isBlank()) {
+                                    DnsSlotSource.EMPTY.name
+                                } else {
+                                    inferMigratedSource(dns2).name
+                                }
+                            }
+                        }
+                    }
+                    hasAnyOtherPrefs || existingProfilesInRoom -> {
+                        prefs[Keys.DNS_MODE] = DnsMode.DNS_OVER_HTTPS.name
+                        val dns1 = prefs[Keys.DNS_SERVER]
+                        if (dns1 == null) {
+                            prefs[Keys.DNS_SERVER] = LEGACY_DEFAULT_DNS1
+                            prefs[Keys.DNS1_SOURCE] = DnsSlotSource.LEGACY.name
+                        } else if (prefs[Keys.DNS1_SOURCE] == null) {
+                            prefs[Keys.DNS1_SOURCE] = if (dns1.isBlank()) {
+                                DnsSlotSource.EMPTY.name
+                            } else {
+                                inferMigratedSource(dns1).name
+                            }
+                        }
+                        val dns2 = prefs[Keys.DNS_SERVER_SECONDARY]
+                        if (dns2 == null) {
+                            prefs[Keys.DNS_SERVER_SECONDARY] = LEGACY_DEFAULT_DNS2
+                            prefs[Keys.DNS2_SOURCE] = DnsSlotSource.LEGACY.name
+                        } else if (prefs[Keys.DNS2_SOURCE] == null) {
+                            prefs[Keys.DNS2_SOURCE] = if (dns2.isBlank()) {
+                                DnsSlotSource.EMPTY.name
+                            } else {
+                                inferMigratedSource(dns2).name
+                            }
+                        }
+                        if (prefs[Keys.DOH_URL] == null) {
+                            prefs[Keys.DOH_URL] = LEGACY_DEFAULT_DOH_URL
+                        }
+                    }
+                    else -> {
+                        prefs[Keys.DNS_MODE] = DnsMode.SYSTEM_DEFAULT.name
+                        prefs[Keys.DNS_SERVER] = ""
+                        prefs[Keys.DNS_SERVER_SECONDARY] = ""
+                        prefs[Keys.DNS1_SOURCE] = DnsSlotSource.SYSTEM.name
+                        prefs[Keys.DNS2_SOURCE] = DnsSlotSource.SYSTEM.name
+                        prefs[Keys.DOH_URL] = LEGACY_DEFAULT_DOH_URL
+                    }
+                }
+                prefs[Keys.DNS_DEFAULTS_MIGRATED_V1] = true
+            }
+            migrationCompleted = true
+        }
+    }
+
+    private fun inferMigratedSource(ip: String): DnsSlotSource {
+        val trimmed = ip.trim()
+        return if (trimmed in KNOWN_PRESET_DNS_IPS) {
+            DnsSlotSource.PRESET
+        } else {
+            DnsSlotSource.CUSTOM
+        }
     }
 
     suspend fun updateSelectedProfileId(id: String?) {
+        ensureDnsDefaultsMigrated()
         dataStore.edit { prefs ->
             if (id == null) prefs.remove(Keys.SELECTED_PROFILE_ID)
             else prefs[Keys.SELECTED_PROFILE_ID] = id
@@ -227,6 +357,7 @@ class SettingsDataStore(private val context: Context) {
     }
 
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        ensureDnsDefaultsMigrated()
         dataStore.edit { prefs ->
             val current = decodeSettings(prefs)
             val rawUpdated = transform(current)
@@ -249,6 +380,7 @@ class SettingsDataStore(private val context: Context) {
                 maxConcurrentSshChannels = rawUpdated.maxConcurrentSshChannels.coerceIn(8, 64),
                 tunQueueCapacity = rawUpdated.tunQueueCapacity.coerceIn(32, 256)
             )
+            prefs[Keys.DNS_DEFAULTS_MIGRATED_V1] = true
             prefs[Keys.AUTO_RECONNECT] = updated.autoReconnectOnNetworkChange
             prefs[Keys.KEEP_TRYING_TO_CONNECT] = updated.keepTryingToConnect
             prefs[Keys.CONNECTION_TIMEOUT_SEC] = updated.connectionTimeoutSeconds
@@ -258,6 +390,8 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.DNS_MODE] = updated.defaultDnsMode.name
             prefs[Keys.DNS_SERVER] = updated.defaultDnsServer
             prefs[Keys.DNS_SERVER_SECONDARY] = updated.defaultDnsServerSecondary
+            prefs[Keys.DNS1_SOURCE] = updated.dns1Source.name
+            prefs[Keys.DNS2_SOURCE] = updated.dns2Source.name
             prefs[Keys.DOH_URL] = updated.defaultDohUrl
             prefs[Keys.IPV6_ENABLED] = updated.ipv6Enabled
             prefs[Keys.BYPASS_LAN] = updated.bypassLan
@@ -267,6 +401,7 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.STRICT_TLS] = updated.strictTlsVerification
             prefs[Keys.VERBOSE_LOGS] = updated.verboseDebugLogs
             prefs[Keys.WAKE_LOCK_ENABLED] = updated.wakeLockEnabled
+            prefs[Keys.BATTERY_OPT_PROMPT_SHOWN] = updated.hasSeenBatteryOptimizationPrompt
             prefs[Keys.FONT_COLOR_MODE] = updated.fontColorMode.name
             setOptionalPath(prefs, Keys.CUSTOM_BG_PATH, updated.customBackgroundPath)
             prefs[Keys.CUSTOM_BG_LUMINANCE] = updated.customBackgroundLuminance
@@ -331,6 +466,19 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
+    internal suspend fun seedRawPreferencesForTesting(
+        clearFirst: Boolean = true,
+        configure: (androidx.datastore.preferences.core.MutablePreferences) -> Unit = {}
+    ) {
+        migrationMutex.withLock {
+            dataStore.edit { prefs ->
+                if (clearFirst) prefs.clear()
+                configure(prefs)
+            }
+            migrationCompleted = false
+        }
+    }
+
     private fun setOptionalPath(
         prefs: androidx.datastore.preferences.core.MutablePreferences,
         key: Preferences.Key<String>,
@@ -340,6 +488,15 @@ class SettingsDataStore(private val context: Context) {
     }
 
     companion object {
+        const val LEGACY_DEFAULT_DNS1 = "1.1.1.1"
+        const val LEGACY_DEFAULT_DNS2 = "1.0.0.1"
+        const val LEGACY_DEFAULT_DOH_URL = "https://cloudflare-dns.com/dns-query"
+        val KNOWN_PRESET_DNS_IPS = setOf(
+            "8.8.8.8", "8.8.4.4",
+            "1.1.1.1", "1.0.0.1",
+            "94.140.14.14", "94.140.15.15",
+            "94.140.14.15", "94.140.15.16"
+        )
         val ALLOWED_BUFFER_KB = listOf(4, 8, 16, 32, 64)
         val ALLOWED_SSH_WINDOW_KB = listOf(64, 128, 256, 512, 1024)
     }

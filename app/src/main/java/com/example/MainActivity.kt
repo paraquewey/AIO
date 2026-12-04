@@ -34,6 +34,8 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -46,7 +48,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +65,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -94,6 +101,8 @@ import com.example.presentation.settings.SecuritySettingsScreen
 import com.example.presentation.settings.SettingsScreen
 import com.example.presentation.settings.SharingBackgroundSettingsScreen
 import com.example.presentation.settings.UiCustomizationScreen
+import com.example.presentation.settings.checkIgnoringBatteryOptimizations
+import com.example.presentation.settings.launchBatteryOptimizationSettings
 import com.example.presentation.state.MainViewModel
 import com.example.ui.theme.AioTunnelTheme
 import com.example.ui.theme.LocalAioUiStyle
@@ -121,12 +130,26 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val isSettingsHydrated by viewModel.isSettingsHydrated.collectAsStateWithLifecycle()
+    val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val hostKeyChallenge by viewModel.pendingHostKeyChallenge.collectAsStateWithLifecycle()
     val pendingAppUpdate by viewModel.pendingAppUpdate.collectAsStateWithLifecycle()
     val userMessage by viewModel.userMessage.collectAsStateWithLifecycle()
+
+    var isIgnoringBatteryOpt by remember { mutableStateOf(checkIgnoringBatteryOptimizations(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isIgnoringBatteryOpt = checkIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingProfileIdForVpn by remember { mutableStateOf<String?>(null) }
@@ -695,6 +718,47 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                             }
                         },
                         onDismissLater = { viewModel.dismissPendingUpdate(update.latestVersionCode) }
+                    )
+                }
+
+                val showFirstLaunchBatteryPrompt = isSettingsHydrated &&
+                    !settings.hasSeenBatteryOptimizationPrompt &&
+                    !isIgnoringBatteryOpt &&
+                    !isInitialClientSyncing &&
+                    hostKeyChallenge == null &&
+                    pendingAppUpdate == null
+
+                if (showFirstLaunchBatteryPrompt) {
+                    AlertDialog(
+                        onDismissRequest = { viewModel.markBatteryOptimizationPromptShown() },
+                        title = {
+                            Text("Ejecución en segundo plano")
+                        },
+                        text = {
+                            Text(
+                                "Para evitar que Android cierre el túnel VPN con la pantalla apagada, " +
+                                    "te recomendamos permitir la ejecución sin restricciones de batería."
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    viewModel.markBatteryOptimizationPromptShown()
+                                    launchBatteryOptimizationSettings(context)
+                                },
+                                modifier = Modifier.testTag("battery_opt_prompt_confirm_button")
+                            ) {
+                                Text("Configurar ahora")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = { viewModel.markBatteryOptimizationPromptShown() },
+                                modifier = Modifier.testTag("battery_opt_prompt_dismiss_button")
+                            ) {
+                                Text("Ahora no")
+                            }
+                        }
                     )
                 }
             }

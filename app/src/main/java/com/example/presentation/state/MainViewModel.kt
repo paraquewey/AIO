@@ -104,6 +104,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<AppSettings> = settingsRepo.settings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
 
+    private val _isSettingsHydrated = MutableStateFlow(false)
+    val isSettingsHydrated: StateFlow<Boolean> = _isSettingsHydrated.asStateFlow()
+
     val connectionState: StateFlow<ConnectionState> = connectionManager.connectionState
     val statistics: StateFlow<TunnelStatistics> = statisticsManager.stats
     val pendingHostKeyChallenge: StateFlow<SshHostKeyChallenge?> = connectionManager.pendingHostKeyChallenge
@@ -186,7 +189,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        viewModelScope.launch {
+            settingsRepo.settings.collect { current ->
+                AppLogger.verboseEnabled = current.verboseDebugLogs
+                _isSettingsHydrated.value = true
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
+            settingsRepo.ensureDnsDefaultsMigrated()
             _knownHostKeys.value = hostKeyStore.getAllRecords()
             _keystoreHardwareAvailable.value = app.cryptoManager.isKeystoreHardwareAvailable()
             _cloudAdminConfig.value = cloudAdminStore.load()
@@ -198,10 +208,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 syncRemoteCatalog(forceNetworkCheck = false)
             }
         }
-        viewModelScope.launch {
-            settings.collect { current ->
-                AppLogger.verboseEnabled = current.verboseDebugLogs
-            }
+    }
+
+    fun markBatteryOptimizationPromptShown() {
+        viewModelScope.launch(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+            settingsRepo.update { it.copy(hasSeenBatteryOptimizationPrompt = true) }
         }
     }
 

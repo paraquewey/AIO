@@ -50,7 +50,9 @@ class AioTunnelApplication : Application() {
         cryptoManager = KeystoreCryptoManager(this)
         sshHostKeyStore = SshHostKeyStore(this)
         cloudAdminConfigStore = CloudAdminConfigStore(this, cryptoManager)
-        settingsRepository = SettingsRepository(SettingsDataStore(this))
+        settingsRepository = SettingsRepository(
+            SettingsDataStore(this) { database.tunnelProfileDao().countProfiles() > 0 }
+        )
         profileRepository = ProfileRepository(database.tunnelProfileDao(), cryptoManager, settingsRepository)
         statisticsManager = StatisticsManager()
         engineFactory = EngineFactory(sshHostKeyStore)

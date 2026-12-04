@@ -62,6 +62,19 @@ class AioRobolectricUiTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<MainActivity>()
 
+    @org.junit.Before
+    fun dismissStartupBatteryPromptIfShown() {
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodesWithTag("dashboard_status_label").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithTag("battery_opt_prompt_dismiss_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.waitForIdle()
+        if (composeRule.onAllNodesWithTag("battery_opt_prompt_dismiss_button").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("battery_opt_prompt_dismiss_button").performClick()
+            composeRule.waitForIdle()
+        }
+    }
+
     @Test
     fun `bottom navigation switches across all five Space Glass sections and console`() {
         composeRule.waitForIdle()

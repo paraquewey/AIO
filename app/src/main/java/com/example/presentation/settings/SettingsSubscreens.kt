@@ -1,5 +1,6 @@
 package com.example.presentation.settings
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -86,6 +87,7 @@ import com.example.core.network.LocalNetworkHelper
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
+import com.example.domain.models.DnsSlotSource
 import com.example.domain.models.NetworkPreset
 import com.example.presentation.components.GlassCard
 import com.example.presentation.components.TexturedNavContainer
@@ -94,6 +96,7 @@ import com.example.ui.theme.SpaceAmber
 import com.example.ui.theme.SpaceCoral
 import com.example.ui.theme.SpaceCyan
 import com.example.ui.theme.SpaceEmerald
+import com.example.vpn.tun.DnsManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -300,6 +303,14 @@ fun NetworkResilienceSettingsScreen(
                     )
                 }
             }
+            if (settings.defaultDnsMode == DnsMode.SYSTEM_DEFAULT) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Sistema utiliza los DNS IPv4 públicos de la red física actual dentro del túnel (no replica Android Private DNS estricto).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = settings.defaultDohUrl,
@@ -310,21 +321,151 @@ fun NetworkResilienceSettingsScreen(
                     .fillMaxWidth()
                     .testTag("settings_doh_url_input")
             )
-            Spacer(Modifier.height(8.dp))
+
+            Spacer(Modifier.height(12.dp))
+            val selectedDns1Provider = resolveSelectedDnsProvider(
+                ip = settings.defaultDnsServer,
+                source = settings.dns1Source,
+                isSecondary = false
+            )
+            Text(
+                text = "Proveedor DNS 1 (Primario)",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DnsProviderOption.entries.forEach { option ->
+                    FilterChip(
+                        selected = selectedDns1Provider == option,
+                        onClick = {
+                            onUpdateSettings { current ->
+                                when (option) {
+                                    DnsProviderOption.SYSTEM -> current.copy(
+                                        defaultDnsServer = "",
+                                        dns1Source = DnsSlotSource.SYSTEM
+                                    )
+                                    DnsProviderOption.CUSTOM -> current.copy(
+                                        dns1Source = DnsSlotSource.CUSTOM
+                                    )
+                                    else -> current.copy(
+                                        defaultDnsServer = option.primaryIp.orEmpty(),
+                                        dns1Source = DnsSlotSource.PRESET
+                                    )
+                                }
+                            }
+                        },
+                        label = { Text(option.label) },
+                        modifier = Modifier.testTag("settings_dns1_provider_${option.id}")
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            val dns1Invalid = settings.defaultDnsServer.isNotBlank() &&
+                !DnsManager.isValidIpv4(settings.defaultDnsServer)
             OutlinedTextField(
                 value = settings.defaultDnsServer,
-                onValueChange = { ip -> onUpdateSettings { it.copy(defaultDnsServer = ip) } },
+                onValueChange = { ip ->
+                    val cleaned = ip.trim()
+                    onUpdateSettings { current ->
+                        current.copy(
+                            defaultDnsServer = ip,
+                            dns1Source = if (cleaned.isEmpty()) DnsSlotSource.EMPTY else DnsSlotSource.CUSTOM
+                        )
+                    }
+                },
                 label = { Text("Servidor DNS 1 (Primario)") },
+                placeholder = {
+                    Text(
+                        if (settings.dns1Source == DnsSlotSource.SYSTEM) {
+                            "Automático de la red física"
+                        } else {
+                            "Ej: 8.8.8.8"
+                        }
+                    )
+                },
+                isError = dns1Invalid,
+                supportingText = if (dns1Invalid) {
+                    { Text("Introduce una dirección IPv4 válida.", color = SpaceCoral) }
+                } else null,
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("settings_dns1_input")
             )
-            Spacer(Modifier.height(8.dp))
+
+            Spacer(Modifier.height(12.dp))
+            val selectedDns2Provider = resolveSelectedDnsProvider(
+                ip = settings.defaultDnsServerSecondary,
+                source = settings.dns2Source,
+                isSecondary = true
+            )
+            Text(
+                text = "Proveedor DNS 2 (Secundario)",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DnsProviderOption.entries.forEach { option ->
+                    FilterChip(
+                        selected = selectedDns2Provider == option,
+                        onClick = {
+                            onUpdateSettings { current ->
+                                when (option) {
+                                    DnsProviderOption.SYSTEM -> current.copy(
+                                        defaultDnsServerSecondary = "",
+                                        dns2Source = DnsSlotSource.SYSTEM
+                                    )
+                                    DnsProviderOption.CUSTOM -> current.copy(
+                                        dns2Source = DnsSlotSource.CUSTOM
+                                    )
+                                    else -> current.copy(
+                                        defaultDnsServerSecondary = option.secondaryIp.orEmpty(),
+                                        dns2Source = DnsSlotSource.PRESET
+                                    )
+                                }
+                            }
+                        },
+                        label = { Text(option.label) },
+                        modifier = Modifier.testTag("settings_dns2_provider_${option.id}")
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            val dns2Invalid = settings.defaultDnsServerSecondary.isNotBlank() &&
+                !DnsManager.isValidIpv4(settings.defaultDnsServerSecondary)
             OutlinedTextField(
                 value = settings.defaultDnsServerSecondary,
-                onValueChange = { ip -> onUpdateSettings { it.copy(defaultDnsServerSecondary = ip) } },
+                onValueChange = { ip ->
+                    val cleaned = ip.trim()
+                    onUpdateSettings { current ->
+                        current.copy(
+                            defaultDnsServerSecondary = ip,
+                            dns2Source = if (cleaned.isEmpty()) DnsSlotSource.EMPTY else DnsSlotSource.CUSTOM
+                        )
+                    }
+                },
                 label = { Text("Servidor DNS 2 (Secundario)") },
+                placeholder = {
+                    Text(
+                        if (settings.dns2Source == DnsSlotSource.SYSTEM) {
+                            "Automático de la red física"
+                        } else {
+                            "Ej: 8.8.4.4"
+                        }
+                    )
+                },
+                isError = dns2Invalid,
+                supportingText = if (dns2Invalid) {
+                    { Text("Introduce una dirección IPv4 válida.", color = SpaceCoral) }
+                } else null,
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -955,27 +1096,71 @@ internal fun SettingSwitchRow(
     }
 }
 
-private fun checkIgnoringBatteryOptimizations(context: Context): Boolean {
+internal enum class DnsProviderOption(
+    val id: String,
+    val label: String,
+    val primaryIp: String?,
+    val secondaryIp: String?
+) {
+    SYSTEM("system", "Sistema", null, null),
+    GOOGLE("google", "Google", "8.8.8.8", "8.8.4.4"),
+    CLOUDFLARE("cloudflare", "Cloudflare", "1.1.1.1", "1.0.0.1"),
+    ADGUARD_DEFAULT("adguard_default", "AdGuard", "94.140.14.14", "94.140.15.15"),
+    ADGUARD_FAMILY("adguard_family", "AdGuard Family", "94.140.14.15", "94.140.15.16"),
+    CUSTOM("custom", "Personalizado", null, null)
+}
+
+internal fun resolveSelectedDnsProvider(
+    ip: String,
+    source: DnsSlotSource,
+    isSecondary: Boolean
+): DnsProviderOption {
+    if (source == DnsSlotSource.SYSTEM) return DnsProviderOption.SYSTEM
+    if (source == DnsSlotSource.CUSTOM || source == DnsSlotSource.EMPTY) return DnsProviderOption.CUSTOM
+    val clean = ip.trim()
+    return DnsProviderOption.entries.firstOrNull { option ->
+        val target = if (isSecondary) option.secondaryIp else option.primaryIp
+        target != null && target == clean
+    } ?: DnsProviderOption.CUSTOM
+}
+
+internal fun checkIgnoringBatteryOptimizations(context: Context): Boolean {
     val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
     return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
 }
 
-private fun launchBatteryOptimizationSettings(context: Context) {
-    val requestIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-        data = Uri.parse("package:${context.packageName}")
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    val launched = runCatching {
-        context.startActivity(requestIntent)
-        true
-    }.getOrDefault(false)
+internal fun launchBatteryOptimizationSettings(context: Context): Boolean {
+    val pkgUri = Uri.parse("package:${context.packageName}")
+    val newTaskFlag = if (context is android.app.Activity) 0 else Intent.FLAG_ACTIVITY_NEW_TASK
 
-    if (!launched) {
-        val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val intents = listOf(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = pkgUri
+            if (newTaskFlag != 0) addFlags(newTaskFlag)
+        },
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = pkgUri
+            if (newTaskFlag != 0) addFlags(newTaskFlag)
+        },
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            if (newTaskFlag != 0) addFlags(newTaskFlag)
         }
-        runCatching { context.startActivity(fallbackIntent) }
+    )
+
+    for (intent in intents) {
+        val started = try {
+            context.startActivity(intent)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+        if (started) return true
     }
+    return false
 }
 
 private fun copyToClipboard(context: Context, label: String, text: String) {

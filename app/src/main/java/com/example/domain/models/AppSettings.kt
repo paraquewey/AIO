@@ -49,6 +49,14 @@ enum class TunReconnectPolicy(val label: String, val subtitle: String) {
     )
 }
 
+enum class DnsSlotSource {
+    SYSTEM,
+    PRESET,
+    CUSTOM,
+    EMPTY,
+    LEGACY
+}
+
 data class EngineTuningConfig(
     val transferBufferKb: Int = 16,
     val immediateFlush: Boolean = true,
@@ -84,9 +92,11 @@ data class AppSettings(
     val wifiProxyShareEnabled: Boolean = false,
     val wifiProxySharePort: Int = 8080,
     val failoverToNextServer: Boolean = false,
-    val defaultDnsMode: DnsMode = DnsMode.DNS_OVER_HTTPS,
-    val defaultDnsServer: String = "1.1.1.1",
-    val defaultDnsServerSecondary: String = "1.0.0.1",
+    val defaultDnsMode: DnsMode = DnsMode.SYSTEM_DEFAULT,
+    val defaultDnsServer: String = "",
+    val defaultDnsServerSecondary: String = "",
+    val dns1Source: DnsSlotSource = DnsSlotSource.SYSTEM,
+    val dns2Source: DnsSlotSource = DnsSlotSource.SYSTEM,
     val defaultDohUrl: String = "https://cloudflare-dns.com/dns-query",
     val ipv6Enabled: Boolean = false,
     val bypassLan: Boolean = true,
@@ -96,6 +106,7 @@ data class AppSettings(
     val strictTlsVerification: Boolean = true,
     val verboseDebugLogs: Boolean = false,
     val wakeLockEnabled: Boolean = true,
+    val hasSeenBatteryOptimizationPrompt: Boolean = false,
     // UI Personalization - Phase 1 (Background & Colors)
     val fontColorMode: FontColorMode = FontColorMode.ADAPTIVE,
     val customBackgroundPath: String? = null,

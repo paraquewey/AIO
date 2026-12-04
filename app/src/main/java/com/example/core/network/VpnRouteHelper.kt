@@ -189,6 +189,30 @@ object VpnRouteHelper {
         }
     }
 
+    fun isUsablePublicDnsIpv4(ip: String): Boolean {
+        val addr = ipv4ToLongOrNull(ip.trim()) ?: return false
+        val b0 = ((addr ushr 24) and 0xFFL).toInt()
+        val b1 = ((addr ushr 16) and 0xFFL).toInt()
+        val b2 = ((addr ushr 8) and 0xFFL).toInt()
+        return when {
+            b0 == 0 -> false                                 // 0.0.0.0/8 ("This" network)
+            b0 == 10 -> false                                // 10.0.0.0/8 (RFC 1918)
+            b0 == 100 && b1 in 64..127 -> false              // 100.64.0.0/10 (CGNAT)
+            b0 == 127 -> false                               // 127.0.0.0/8 (Loopback)
+            b0 == 169 && b1 == 254 -> false                  // 169.254.0.0/16 (Link-local)
+            b0 == 172 && b1 in 16..31 -> false               // 172.16.0.0/12 (RFC 1918)
+            b0 == 192 && b1 == 0 && b2 == 0 -> false         // 192.0.0.0/24 (IANA IETF protocol assignments)
+            b0 == 192 && b1 == 0 && b2 == 2 -> false         // 192.0.2.0/24 (TEST-NET-1)
+            b0 == 192 && b1 == 88 && b2 == 99 -> false       // 192.88.99.0/24 (Deprecated 6to4 relay)
+            b0 == 192 && b1 == 168 -> false                  // 192.168.0.0/16 (RFC 1918)
+            b0 == 198 && b1 in 18..19 -> false               // 198.18.0.0/15 (Benchmarking)
+            b0 == 198 && b1 == 51 && b2 == 100 -> false      // 198.51.100.0/24 (TEST-NET-2)
+            b0 == 203 && b1 == 0 && b2 == 113 -> false       // 203.0.113.0/24 (TEST-NET-3)
+            b0 >= 224 -> false                               // 224.0.0.0/4 (Multicast) & 240.0.0.0/4 (Reserved/Broadcast)
+            else -> true
+        }
+    }
+
     fun isLocalOrCgnatIpv4(ip: String): Boolean {
         val addr = ipv4ToLongOrNull(ip) ?: return false
         val b0 = ((addr ushr 24) and 0xFFL).toInt()

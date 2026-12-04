@@ -7,6 +7,10 @@ import kotlinx.coroutines.flow.Flow
 class SettingsRepository(private val dataStore: SettingsDataStore) {
     val settings: Flow<AppSettings> = dataStore.settingsFlow
 
+    suspend fun ensureDnsDefaultsMigrated() {
+        dataStore.ensureDnsDefaultsMigrated()
+    }
+
     suspend fun selectProfile(profileId: String?) {
         dataStore.updateSelectedProfileId(profileId)
     }
