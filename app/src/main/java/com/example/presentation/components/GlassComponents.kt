@@ -1,5 +1,6 @@
 package com.example.presentation.components
 
+import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -18,6 +19,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -35,7 +38,7 @@ import com.example.ui.theme.SpaceGlassHighlight
 import com.example.ui.theme.SpaceViolet
 import com.example.ui.theme.TextureOverlayLayer
 import com.example.ui.theme.TextureSlot
-import com.example.ui.theme.rememberDecodedTextureBitmap
+import com.example.ui.theme.rememberBackgroundImageBitmap
 import com.example.vpn.tun.DnsManager
 
 @Composable
@@ -45,14 +48,16 @@ fun SpaceGlassBackground(
     customBackgroundPath: String? = null,
     customBackgroundVersion: Long = 0L,
     backgroundDimmerAlpha: Float = 0.35f,
+    backgroundBlurRadiusDp: Int = 0,
     primaryAccent: Color = SpaceViolet,
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val customBitmap = rememberDecodedTextureBitmap(
+    val clampedBlurDp = backgroundBlurRadiusDp.coerceIn(0, 25)
+    val customBitmap = rememberBackgroundImageBitmap(
         path = customBackgroundPath,
         version = customBackgroundVersion,
-        maxDimensionPx = 1440
+        blurRadiusDp = clampedBlurDp
     )
 
     val topGlowColor by animateColorAsState(
@@ -86,13 +91,23 @@ fun SpaceGlassBackground(
             .background(baseBrush)
     ) {
         if (customBitmap != null) {
+            val bgImageModifier = if (clampedBlurDp > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Modifier
+                    .fillMaxSize()
+                    .blur(
+                        radius = clampedBlurDp.dp,
+                        edgeTreatment = BlurredEdgeTreatment.Rectangle
+                    )
+            } else {
+                Modifier.fillMaxSize()
+            }
             Image(
                 bitmap = customBitmap,
                 contentDescription = "Fondo de pantalla personalizado",
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+                modifier = bgImageModifier
             )
-            // Adjustable dimmer overlay
+            // Adjustable dimmer overlay (#000000)
             Box(
                 modifier = Modifier
                     .fillMaxSize()

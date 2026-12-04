@@ -1,10 +1,21 @@
 package com.example.presentation.components
 
+import android.graphics.Canvas
+import android.graphics.ColorFilter
 import android.graphics.ImageDecoder
+import android.graphics.Movie
+import android.graphics.PixelFormat
+import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.AnimationDrawable
+import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.SystemClock
 import android.widget.ImageView
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
+import kotlin.math.max
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -489,61 +500,226 @@ private fun DrawScope.drawCyberHubs(w: Float, h: Float) {
 
 /**
  * Animated Running Rabbit component:
- * - Plays the application resource `aio_rabbit_running.gif` seamlessly in a loop
+ * - Plays a validated custom user GIF if configured, or falls back to `aio_rabbit_running.gif`
  * - Preserves authentic transparent alpha, glowing green eyes, and neon emerald speed trails
  * - No color filter/tint applied to preserve original illumination and detail
- * - Zero Compose recomposition ticks: runs natively in Android's RenderThread
- * - Fallback to AnimationDrawable or static resource for maximum compatibility
+ * - Stops and releases previous drawables cleanly on update and view release
  */
 @Composable
 fun AnimatedRabbit(
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    customGifPath: String? = LocalAioUiStyle.current.customRabbitGifPath,
+    customGifVersion: Long = LocalAioUiStyle.current.customRabbitGifVersion
 ) {
     AndroidView(
         factory = { ctx ->
             ImageView(ctx).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 adjustViewBounds = true
-                var started = false
-
-                // Primary path: Android 9+ (API 28+) native AnimatedImageDrawable
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    try {
-                        val source = ImageDecoder.createSource(ctx.resources, R.drawable.aio_rabbit_running)
-                        val drawable = ImageDecoder.decodeDrawable(source)
-                        setImageDrawable(drawable)
-                        if (drawable is AnimatedImageDrawable) {
-                            drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                            drawable.start()
-                            started = true
-                        }
-                    } catch (_: Throwable) {
-                        started = false
-                    }
-                }
-
-                // Fallback path: Native AnimationDrawable (API 24-27 or Robolectric JVM)
-                if (!started) {
-                    try {
-                        setImageResource(R.drawable.anim_rabbit_running)
-                        val animDrawable = drawable as? AnimationDrawable
-                        animDrawable?.start()
-                    } catch (_: Throwable) {
-                        setImageResource(R.drawable.ic_speed_rabbit)
-                    }
-                }
+                bindRabbitDrawable(this, customGifPath, customGifVersion)
             }
         },
         update = { imageView ->
-            val d = imageView.drawable
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d is AnimatedImageDrawable) {
-                if (!d.isRunning) d.start()
-            } else if (d is AnimationDrawable) {
-                if (!d.isRunning) d.start()
-            }
+            bindRabbitDrawable(imageView, customGifPath, customGifVersion)
+        },
+        onRelease = { imageView ->
+            stopAndClearRabbitDrawable(imageView)
+            imageView.tag = null
         },
         modifier = modifier
     )
+}
+
+private fun stopAndClearRabbitDrawable(imageView: ImageView) {
+    val d = imageView.drawable
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d is AnimatedImageDrawable) {
+        runCatching { d.stop() }
+    } else if (d is AnimationDrawable) {
+        runCatching { d.stop() }
+    } else if (d is Animatable) {
+        runCatching { d.stop() }
+    }
+    imageView.setImageDrawable(null)
+    imageView.setLayerType(ImageView.LAYER_TYPE_NONE, null)
+}
+
+private fun startRabbitDrawableIfNeeded(drawable: Drawable?) {
+    if (drawable == null) return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && drawable is AnimatedImageDrawable) {
+        if (!drawable.isRunning) drawable.start()
+    } else if (drawable is AnimationDrawable) {
+        if (!drawable.isRunning) drawable.start()
+    } else if (drawable is Animatable) {
+        if (!drawable.isRunning) drawable.start()
+    }
+}
+
+private fun hasValidGifHeaderQuick(file: File): Boolean {
+    if (!file.exists() || !file.isFile || file.length() < 14L || file.length() > 5L * 1024L * 1024L) {
+        return false
+    }
+    return runCatching {
+        val header = ByteArray(6)
+        FileInputStream(file).use { fis ->
+            val read = fis.read(header)
+            if (read < 6) return@runCatching false
+            val sig = String(header, Charsets.US_ASCII)
+            sig == "GIF87a" || sig == "GIF89a"
+        }
+    }.getOrDefault(false)
+}
+
+@Suppress("DEPRECATION")
+private fun bindRabbitDrawable(
+    imageView: ImageView,
+    customGifPath: String?,
+    customGifVersion: Long
+) {
+    val token = "${customGifPath.orEmpty()}|$customGifVersion"
+    if (imageView.tag == token && imageView.drawable != null) {
+        startRabbitDrawableIfNeeded(imageView.drawable)
+        return
+    }
+
+    stopAndClearRabbitDrawable(imageView)
+    imageView.tag = token
+
+    val ctx = imageView.context
+    var loadedCustom = false
+
+    val customFile = customGifPath?.takeIf { it.isNotBlank() }?.let(::File)
+    if (customFile != null && hasValidGifHeaderQuick(customFile)) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            loadedCustom = runCatching {
+                val source = ImageDecoder.createSource(customFile)
+                val decoded = ImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+                    val maxSide = max(info.size.width, info.size.height)
+                    if (maxSide > 256) {
+                        val scale = 256f / maxSide.toFloat()
+                        decoder.setTargetSize(
+                            (info.size.width * scale).toInt().coerceAtLeast(1),
+                            (info.size.height * scale).toInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+                imageView.setImageDrawable(decoded)
+                if (decoded is AnimatedImageDrawable) {
+                    decoded.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                    decoded.start()
+                }
+                true
+            }.getOrDefault(false)
+        } else {
+            loadedCustom = runCatching {
+                val movie = BufferedInputStream(FileInputStream(customFile)).use { Movie.decodeStream(it) }
+                if (movie != null && movie.width() > 0 && movie.height() > 0) {
+                    val movieDrawable = MovieGifDrawable(movie)
+                    imageView.setLayerType(ImageView.LAYER_TYPE_SOFTWARE, null)
+                    imageView.setImageDrawable(movieDrawable)
+                    movieDrawable.start()
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
+    }
+
+    if (loadedCustom) return
+
+    imageView.setLayerType(ImageView.LAYER_TYPE_NONE, null)
+    var startedDefault = false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        try {
+            val source = ImageDecoder.createSource(ctx.resources, R.drawable.aio_rabbit_running)
+            val drawable = ImageDecoder.decodeDrawable(source)
+            imageView.setImageDrawable(drawable)
+            if (drawable is AnimatedImageDrawable) {
+                drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                drawable.start()
+                startedDefault = true
+            }
+        } catch (_: Throwable) {
+            startedDefault = false
+        }
+    }
+
+    if (!startedDefault) {
+        try {
+            imageView.setImageResource(R.drawable.anim_rabbit_running)
+            val animDrawable = imageView.drawable as? AnimationDrawable
+            animDrawable?.start()
+        } catch (_: Throwable) {
+            imageView.setImageResource(R.drawable.ic_speed_rabbit)
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+private class MovieGifDrawable(
+    private val movie: Movie
+) : Drawable(), Animatable {
+    private var running = false
+    private var startTimeMs = 0L
+    private val ticker = Runnable {
+        if (running) {
+            invalidateSelf()
+            scheduleNextFrame()
+        }
+    }
+
+    override fun start() {
+        if (running) return
+        running = true
+        startTimeMs = SystemClock.uptimeMillis()
+        invalidateSelf()
+        scheduleNextFrame()
+    }
+
+    override fun stop() {
+        running = false
+        unscheduleSelf(ticker)
+    }
+
+    override fun isRunning(): Boolean = running
+
+    private fun scheduleNextFrame() {
+        unscheduleSelf(ticker)
+        scheduleSelf(ticker, SystemClock.uptimeMillis() + 33L)
+    }
+
+    override fun draw(canvas: Canvas) {
+        val mw = movie.width().coerceAtLeast(1)
+        val mh = movie.height().coerceAtLeast(1)
+        val b = bounds
+        val bw = b.width().coerceAtLeast(1)
+        val bh = b.height().coerceAtLeast(1)
+
+        val duration = movie.duration().let { if (it <= 0) 1000 else it }
+        val relTime = if (running) {
+            ((SystemClock.uptimeMillis() - startTimeMs) % duration).toInt()
+        } else {
+            0
+        }
+        movie.setTime(relTime)
+
+        val scale = minOf(bw.toFloat() / mw.toFloat(), bh.toFloat() / mh.toFloat())
+        val dx = b.left + (bw - mw * scale) / 2f
+        val dy = b.top + (bh - mh * scale) / 2f
+
+        val save = canvas.save()
+        canvas.translate(dx, dy)
+        canvas.scale(scale, scale)
+        movie.draw(canvas, 0f, 0f)
+        canvas.restoreToCount(save)
+    }
+
+    override fun getIntrinsicWidth(): Int = movie.width().coerceAtLeast(1)
+    override fun getIntrinsicHeight(): Int = movie.height().coerceAtLeast(1)
+    override fun setAlpha(alpha: Int) = Unit
+    override fun setColorFilter(colorFilter: ColorFilter?) = Unit // Never apply ColorFilter to AnimatedRabbit
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
 /**

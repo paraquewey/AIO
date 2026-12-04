@@ -67,7 +67,10 @@ class SettingsDataStore(private val context: Context) {
         val CUSTOM_BG_LUMINANCE = floatPreferencesKey("custom_bg_luminance")
         val CUSTOM_BG_VERSION = longPreferencesKey("custom_bg_version")
         val BG_DIMMER_ALPHA = floatPreferencesKey("bg_dimmer_alpha")
+        val BG_BLUR_RADIUS_DP = intPreferencesKey("bg_blur_radius_dp")
         val PRIMARY_ACCENT_ARGB = longPreferencesKey("primary_accent_argb")
+        val CUSTOM_RABBIT_GIF_PATH = stringPreferencesKey("custom_rabbit_gif_path")
+        val CUSTOM_RABBIT_GIF_VERSION = longPreferencesKey("custom_rabbit_gif_version")
 
         // UI Personalization - Phase 2 (Textures)
         val CARD_TEXTURE_PATH = stringPreferencesKey("card_texture_path")
@@ -152,7 +155,10 @@ class SettingsDataStore(private val context: Context) {
         customBackgroundLuminance = (prefs[Keys.CUSTOM_BG_LUMINANCE] ?: 0.04f).coerceIn(0f, 1f),
         customBackgroundVersion = prefs[Keys.CUSTOM_BG_VERSION] ?: 0L,
         backgroundDimmerAlpha = (prefs[Keys.BG_DIMMER_ALPHA] ?: 0.35f).coerceIn(0f, 0.85f),
+        backgroundBlurRadiusDp = (prefs[Keys.BG_BLUR_RADIUS_DP] ?: 0).coerceIn(0, 25),
         primaryAccentArgb = prefs[Keys.PRIMARY_ACCENT_ARGB] ?: 0xFF7B61FFL,
+        customRabbitGifPath = prefs[Keys.CUSTOM_RABBIT_GIF_PATH]?.takeIf { it.isNotBlank() },
+        customRabbitGifVersion = prefs[Keys.CUSTOM_RABBIT_GIF_VERSION] ?: 0L,
         cardTexturePath = prefs[Keys.CARD_TEXTURE_PATH]?.takeIf { it.isNotBlank() },
         cardTextureMode = prefs[Keys.CARD_TEXTURE_MODE]?.let {
             runCatching { TextureScaleMode.valueOf(it) }.getOrNull()
@@ -229,6 +235,7 @@ class SettingsDataStore(private val context: Context) {
                 wifiProxySharePort = rawUpdated.wifiProxySharePort.coerceIn(1024, 65535),
                 customBackgroundLuminance = rawUpdated.customBackgroundLuminance.coerceIn(0f, 1f),
                 backgroundDimmerAlpha = rawUpdated.backgroundDimmerAlpha.coerceIn(0f, 0.85f),
+                backgroundBlurRadiusDp = rawUpdated.backgroundBlurRadiusDp.coerceIn(0, 25),
                 cardTextureAlpha = rawUpdated.cardTextureAlpha.coerceIn(0f, 1f),
                 heroButtonTextureAlpha = rawUpdated.heroButtonTextureAlpha.coerceIn(0f, 1f),
                 actionButtonTextureAlpha = rawUpdated.actionButtonTextureAlpha.coerceIn(0f, 1f),
@@ -265,7 +272,10 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.CUSTOM_BG_LUMINANCE] = updated.customBackgroundLuminance
             prefs[Keys.CUSTOM_BG_VERSION] = updated.customBackgroundVersion
             prefs[Keys.BG_DIMMER_ALPHA] = updated.backgroundDimmerAlpha
+            prefs[Keys.BG_BLUR_RADIUS_DP] = updated.backgroundBlurRadiusDp
             prefs[Keys.PRIMARY_ACCENT_ARGB] = updated.primaryAccentArgb
+            setOptionalPath(prefs, Keys.CUSTOM_RABBIT_GIF_PATH, updated.customRabbitGifPath)
+            prefs[Keys.CUSTOM_RABBIT_GIF_VERSION] = updated.customRabbitGifVersion
 
             setOptionalPath(prefs, Keys.CARD_TEXTURE_PATH, updated.cardTexturePath)
             prefs[Keys.CARD_TEXTURE_MODE] = updated.cardTextureMode.name

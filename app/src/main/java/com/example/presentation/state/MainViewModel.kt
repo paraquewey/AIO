@@ -1629,12 +1629,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importCustomRabbitGif(uri: Uri) {
+        viewModelScope.launch {
+            val imported = withContext(Dispatchers.IO) {
+                ThemePackManager.importRabbitGif(app, uri)
+            }
+            imported.onSuccess { res ->
+                settingsRepo.update { current ->
+                    current.copy(
+                        customRabbitGifPath = res.filePath,
+                        customRabbitGifVersion = res.version
+                    )
+                }
+                withContext(Dispatchers.IO) {
+                    ThemePackManager.deleteOtherRabbitGifs(app, keepPath = res.filePath)
+                }
+                _userMessage.value = "GIF animado del conejo aplicado correctamente."
+            }.onFailure { err ->
+                _userMessage.value = err.message ?: "El archivo seleccionado no es un GIF válido."
+            }
+        }
+    }
+
+    fun clearCustomRabbitGif() {
+        viewModelScope.launch {
+            val oldPath = settings.value.customRabbitGifPath
+            settingsRepo.update {
+                it.copy(
+                    customRabbitGifPath = null,
+                    customRabbitGifVersion = 0L
+                )
+            }
+            withContext(Dispatchers.IO) {
+                ThemePackManager.clearRabbitGif(app, oldPath)
+            }
+            _userMessage.value = "GIF original del conejo restaurado."
+        }
+    }
+
     fun restoreFactoryUiDefaults() {
         viewModelScope.launch {
+            settingsRepo.update { it.restoreFactoryUiDefaults() }
             withContext(Dispatchers.IO) {
                 ThemePackManager.clearAllThemeAssets(app)
             }
-            settingsRepo.update { it.restoreFactoryUiDefaults() }
             _userMessage.value = "Aspecto visual de fábrica restaurado."
         }
     }

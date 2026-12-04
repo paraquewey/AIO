@@ -261,6 +261,11 @@ class AioRobolectricUiTest {
         composeRule.onNodeWithTag("settings_ui_customization_card").performScrollTo().performClick()
         composeRule.waitForIdle()
 
+        // Colors & Background starts collapsed by default
+        assertTrue(composeRule.onAllNodesWithTag("font_mode_adaptive").fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithTag("section_colors_bg").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
         composeRule.onNodeWithTag("font_mode_adaptive").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("font_mode_white").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
@@ -280,6 +285,7 @@ class AioRobolectricUiTest {
         composeRule.onNodeWithTag("ui_custom_pick_bg_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("ui_custom_reset_bg_button").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("ui_custom_dimmer_slider").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("ui_custom_blur_input").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("accent_swatch_1").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
@@ -294,6 +300,10 @@ class AioRobolectricUiTest {
             composeRule.onAllNodesWithText("#7B61FF", substring = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
+
+        composeRule.onNodeWithTag("ui_custom_rabbit_preview").performScrollTo().assertExists()
+        composeRule.onNodeWithTag("ui_custom_pick_rabbit_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("ui_custom_reset_rabbit_button").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("ui_custom_back_button").performClick()
         composeRule.waitForIdle()
@@ -366,6 +376,7 @@ class AioRobolectricUiTest {
             fontColorMode = FontColorMode.FORCED_WHITE,
             primaryAccentArgb = 0xFF00E5A8L,
             backgroundDimmerAlpha = 0.50f,
+            backgroundBlurRadiusDp = 12,
             customBackgroundPath = imgFile.absolutePath,
             customBackgroundLuminance = 0.72f,
             cardTexturePath = imgFile.absolutePath,
@@ -396,6 +407,7 @@ class AioRobolectricUiTest {
         val restored = importRes.getOrThrow()
         assertEquals(FontColorMode.FORCED_WHITE, restored.fontColorMode)
         assertEquals(0xFF00E5A8L, restored.primaryAccentArgb)
+        assertEquals(12, restored.backgroundBlurRadiusDp)
         assertEquals(TextureScaleMode.TILE, restored.cardTextureMode)
         assertEquals(0.62f, restored.cardTextureAlpha, 0.01f)
         assertEquals(1.15f, restored.titleFontScale, 0.01f)

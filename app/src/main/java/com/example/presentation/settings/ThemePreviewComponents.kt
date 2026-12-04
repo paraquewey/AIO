@@ -33,7 +33,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.example.domain.models.TextureScaleMode
 import com.example.presentation.components.AioActionButton
 import com.example.presentation.components.GlassCard
+import com.example.presentation.components.NumericStepperControl
 import com.example.ui.theme.FontSlot
 import com.example.ui.theme.LocalAioUiStyle
 import com.example.ui.theme.SpaceCyan
@@ -348,19 +348,25 @@ fun TextureSlotControlBlock(
             }
 
             val alphaPct = (textureAlpha.coerceIn(0f, 1f) * 100f).roundToInt()
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Opacidad", style = MaterialTheme.typography.bodySmall)
-                Text("$alphaPct%", style = MaterialTheme.typography.labelMedium, color = primaryAccent)
+            val defaultAlphaPct = when (slot) {
+                TextureSlot.CARD -> 45
+                TextureSlot.HERO_BUTTON -> 65
+                TextureSlot.ACTION_BUTTON -> 55
+                TextureSlot.NAV_BAR -> 60
             }
-            Slider(
-                value = textureAlpha.coerceIn(0f, 1f),
-                onValueChange = { onAlphaChange(it.coerceIn(0f, 1f)) },
-                valueRange = 0f..1f,
-                modifier = Modifier.testTag("tex_${slot.id}_alpha_slider")
+            NumericStepperControl(
+                title = "Opacidad",
+                value = alphaPct,
+                minValue = 0,
+                maxValue = 100,
+                defaultValue = defaultAlphaPct,
+                step = 5,
+                unitLabel = "%",
+                testTag = "tex_${slot.id}_alpha_slider",
+                accentColor = primaryAccent,
+                onValueChange = { pct ->
+                    onAlphaChange((pct / 100f).coerceIn(0f, 1f))
+                }
             )
         }
     }
@@ -440,19 +446,19 @@ fun FontSlotControlBlock(
             }
 
             val scalePct = (fontScale.coerceIn(0.80f, 1.35f) * 100f).roundToInt()
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Tamaño", style = MaterialTheme.typography.bodySmall)
-                Text("$scalePct%", style = MaterialTheme.typography.labelMedium, color = primaryAccent)
-            }
-            Slider(
-                value = fontScale.coerceIn(0.80f, 1.35f),
-                onValueChange = { onScaleChange(it.coerceIn(0.80f, 1.35f)) },
-                valueRange = 0.80f..1.35f,
-                modifier = Modifier.testTag("font_${slot.id}_scale_slider")
+            NumericStepperControl(
+                title = "Tamaño",
+                value = scalePct,
+                minValue = 80,
+                maxValue = 135,
+                defaultValue = 100,
+                step = 5,
+                unitLabel = "%",
+                testTag = "font_${slot.id}_scale_slider",
+                accentColor = primaryAccent,
+                onValueChange = { pct ->
+                    onScaleChange((pct / 100f).coerceIn(0.80f, 1.35f))
+                }
             )
         }
     }

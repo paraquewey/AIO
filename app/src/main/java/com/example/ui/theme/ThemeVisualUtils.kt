@@ -3,6 +3,7 @@ package com.example.ui.theme
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
+import android.os.Build
 import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 import android.graphics.Color as AndroidColor
@@ -90,6 +92,9 @@ data class AioUiStyle(
     val navBarTexturePath: String? = null,
     val navBarTextureAlpha: Float = 0.60f,
     val navBarTextureVersion: Long = 0L,
+    // Custom animated rabbit GIF
+    val customRabbitGifPath: String? = null,
+    val customRabbitGifVersion: Long = 0L,
     // Granular typography
     val titleFontFamily: FontFamily = SpaceGroteskFamily,
     val titleFontScale: Float = 1.0f,
@@ -241,6 +246,298 @@ fun rememberDecodedTextureBitmap(
         }
     }
     return state
+}
+
+private const val BLUR_FALLBACK_MAX_DIM_PX = 420
+
+fun buildBlurredBackgroundCacheKey(
+    path: String,
+    version: Long,
+    maxDimensionPx: Int,
+    blurRadiusDp: Int
+): String = "$path|$version|$maxDimensionPx|blur=$blurRadiusDp"
+
+fun decodeSampledBlurredBackgroundBitmap(
+    path: String?,
+    version: Long,
+    blurRadiusDp: Int
+): ImageBitmap? {
+    if (path.isNullOrBlank()) return null
+    val clampedBlur = blurRadiusDp.coerceIn(0, 25)
+    if (clampedBlur <= 0) {
+        return decodeSampledTextureImageBitmap(path, version, maxDimensionPx = 1440)
+    }
+    val cacheKey = buildBlurredBackgroundCacheKey(path, version, BLUR_FALLBACK_MAX_DIM_PX, clampedBlur)
+    textureBitmapCache.get(cacheKey)?.let { return it }
+
+    val decoded = decodeSampledBackgroundBitmap(path, maxDimensionPx = BLUR_FALLBACK_MAX_DIM_PX)
+        ?: return null
+    val pixelRadius = (clampedBlur * 1.4f).roundToInt().coerceIn(1, 35)
+    val blurred = try {
+        fastStackBlur(decoded, pixelRadius)
+    } finally {
+        if (!decoded.isRecycled) decoded.recycle()
+    }
+    val imageBitmap = blurred.asImageBitmap()
+    textureBitmapCache.put(cacheKey, imageBitmap)
+    return imageBitmap
+}
+
+@Composable
+fun rememberBackgroundImageBitmap(
+    path: String?,
+    version: Long,
+    blurRadiusDp: Int
+): ImageBitmap? {
+    val clampedBlur = blurRadiusDp.coerceIn(0, 25)
+    val useSoftwareBlur = clampedBlur > 0 && Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+    if (!useSoftwareBlur) {
+        return rememberDecodedTextureBitmap(
+            path = path,
+            version = version,
+            maxDimensionPx = 1440
+        )
+    }
+
+    val cacheKey = remember(path, version, clampedBlur) {
+        path?.takeIf { it.isNotBlank() }?.let {
+            buildBlurredBackgroundCacheKey(it, version, BLUR_FALLBACK_MAX_DIM_PX, clampedBlur)
+        }
+    }
+    val initial = remember(cacheKey) {
+        if (cacheKey == null) null else textureBitmapCache.get(cacheKey)
+    }
+    val state by produceState<ImageBitmap?>(
+        initialValue = initial,
+        key1 = path,
+        key2 = version,
+        key3 = clampedBlur
+    ) {
+        value = if (cacheKey == null) {
+            null
+        } else {
+            textureBitmapCache.get(cacheKey)
+                ?: withContext(Dispatchers.IO) {
+                    decodeSampledBlurredBackgroundBitmap(path, version, clampedBlur)
+                }
+        }
+    }
+    return state
+}
+
+/**
+ * Pure-Kotlin O(W*H) StackBlur for API 24-30 compatibility without RenderScript.
+ */
+fun fastStackBlur(source: Bitmap, radius: Int): Bitmap {
+    val r = radius.coerceIn(1, 40)
+    val w = source.width.coerceAtLeast(1)
+    val h = source.height.coerceAtLeast(1)
+    val outBitmap = if (source.config == Bitmap.Config.ARGB_8888 && source.isMutable) {
+        source.copy(Bitmap.Config.ARGB_8888, true)
+    } else {
+        source.copy(Bitmap.Config.ARGB_8888, true)
+    }
+    val pix = IntArray(w * h)
+    outBitmap.getPixels(pix, 0, w, 0, 0, w, h)
+
+    val wm = w - 1
+    val hm = h - 1
+    val wh = w * h
+    val div = r + r + 1
+
+    val rArr = IntArray(wh)
+    val gArr = IntArray(wh)
+    val bArr = IntArray(wh)
+    var rSum: Int
+    var gSum: Int
+    var bSum: Int
+    var x: Int
+    var y: Int
+    var i: Int
+    var p: Int
+    var yp: Int
+    var yi: Int
+    var yw: Int
+    val vmin = IntArray(max(w, h))
+
+    var divSum = (div + 1) shr 1
+    divSum *= divSum
+    val dv = IntArray(256 * divSum)
+    for (idx in dv.indices) {
+        dv[idx] = idx / divSum
+    }
+
+    yw = 0
+    yi = 0
+    val stack = Array(div) { IntArray(3) }
+    var stackPointer: Int
+    var stackStart: Int
+    var sir: IntArray
+    var rbs: Int
+    val r1 = r + 1
+    var rOutSum: Int
+    var gOutSum: Int
+    var bOutSum: Int
+    var rInSum: Int
+    var gInSum: Int
+    var bInSum: Int
+
+    y = 0
+    while (y < h) {
+        rInSum = 0; gInSum = 0; bInSum = 0
+        rOutSum = 0; gOutSum = 0; bOutSum = 0
+        rSum = 0; gSum = 0; bSum = 0
+        i = -r
+        while (i <= r) {
+            p = pix[yi + minOf(wm, max(i, 0))]
+            sir = stack[i + r]
+            sir[0] = (p and 0xff0000) shr 16
+            sir[1] = (p and 0x00ff00) shr 8
+            sir[2] = p and 0x0000ff
+            rbs = r1 - abs(i)
+            rSum += sir[0] * rbs
+            gSum += sir[1] * rbs
+            bSum += sir[2] * rbs
+            if (i > 0) {
+                rInSum += sir[0]; gInSum += sir[1]; bInSum += sir[2]
+            } else {
+                rOutSum += sir[0]; gOutSum += sir[1]; bOutSum += sir[2]
+            }
+            i++
+        }
+        stackPointer = r
+        x = 0
+        while (x < w) {
+            rArr[yi] = dv[rSum]
+            gArr[yi] = dv[gSum]
+            bArr[yi] = dv[bSum]
+
+            rSum -= rOutSum
+            gSum -= gOutSum
+            bSum -= bOutSum
+
+            stackStart = stackPointer - r + div
+            sir = stack[stackStart % div]
+
+            rOutSum -= sir[0]
+            gOutSum -= sir[1]
+            bOutSum -= sir[2]
+
+            if (y == 0) {
+                vmin[x] = minOf(x + r + 1, wm)
+            }
+            p = pix[yw + vmin[x]]
+
+            sir[0] = (p and 0xff0000) shr 16
+            sir[1] = (p and 0x00ff00) shr 8
+            sir[2] = p and 0x0000ff
+
+            rInSum += sir[0]
+            gInSum += sir[1]
+            bInSum += sir[2]
+
+            rSum += rInSum
+            gSum += gInSum
+            bSum += bInSum
+
+            stackPointer = (stackPointer + 1) % div
+            sir = stack[stackPointer % div]
+
+            rOutSum += sir[0]
+            gOutSum += sir[1]
+            bOutSum += sir[2]
+
+            rInSum -= sir[0]
+            gInSum -= sir[1]
+            bInSum -= sir[2]
+
+            yi++
+            x++
+        }
+        yw += w
+        y++
+    }
+
+    x = 0
+    while (x < w) {
+        rInSum = 0; gInSum = 0; bInSum = 0
+        rOutSum = 0; gOutSum = 0; bOutSum = 0
+        rSum = 0; gSum = 0; bSum = 0
+        yp = -r * w
+        i = -r
+        while (i <= r) {
+            yi = max(0, yp) + x
+            sir = stack[i + r]
+            sir[0] = rArr[yi]
+            sir[1] = gArr[yi]
+            sir[2] = bArr[yi]
+            rbs = r1 - abs(i)
+            rSum += rArr[yi] * rbs
+            gSum += gArr[yi] * rbs
+            bSum += bArr[yi] * rbs
+            if (i > 0) {
+                rInSum += sir[0]; gInSum += sir[1]; bInSum += sir[2]
+            } else {
+                rOutSum += sir[0]; gOutSum += sir[1]; bOutSum += sir[2]
+            }
+            if (i < hm) {
+                yp += w
+            }
+            i++
+        }
+        yi = x
+        stackPointer = r
+        y = 0
+        while (y < h) {
+            pix[yi] = (0xff000000.toInt()) or (dv[rSum] shl 16) or (dv[gSum] shl 8) or dv[bSum]
+
+            rSum -= rOutSum
+            gSum -= gOutSum
+            bSum -= bOutSum
+
+            stackStart = stackPointer - r + div
+            sir = stack[stackStart % div]
+
+            rOutSum -= sir[0]
+            gOutSum -= sir[1]
+            bOutSum -= sir[2]
+
+            if (x == 0) {
+                vmin[y] = minOf(y + r1, hm) * w
+            }
+            p = x + vmin[y]
+
+            sir[0] = rArr[p]
+            sir[1] = gArr[p]
+            sir[2] = bArr[p]
+
+            rInSum += sir[0]
+            gInSum += sir[1]
+            bInSum += sir[2]
+
+            rSum += rInSum
+            gSum += gInSum
+            bSum += bInSum
+
+            stackPointer = (stackPointer + 1) % div
+            sir = stack[stackPointer]
+
+            rOutSum += sir[0]
+            gOutSum += sir[1]
+            bOutSum += sir[2]
+
+            rInSum -= sir[0]
+            gInSum -= sir[1]
+            bInSum -= sir[2]
+
+            yi += w
+            y++
+        }
+        x++
+    }
+
+    outBitmap.setPixels(pix, 0, w, 0, 0, w, h)
+    return outBitmap
 }
 
 fun createTiledTextureBrush(imageBitmap: ImageBitmap): ShaderBrush {

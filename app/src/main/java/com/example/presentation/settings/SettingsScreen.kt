@@ -42,7 +42,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -68,13 +67,13 @@ import com.example.domain.models.NetworkPreset
 import com.example.domain.models.TunEngineMode
 import com.example.domain.models.TunReconnectPolicy
 import com.example.presentation.components.GlassCard
+import com.example.presentation.components.NumericStepperControl
 import com.example.ui.theme.LocalAioUiStyle
 import com.example.ui.theme.SpaceAmber
 import com.example.ui.theme.SpaceCyan
 import com.example.ui.theme.SpaceEmerald
 import com.example.vpn.tun.HevNativeAvailability
 import com.example.vpn.tun.HevReflectiveBridge
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -542,63 +541,47 @@ fun SettingsScreen(
                                 }
                             }
 
-                            Column {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("Keep-Alive SSH", style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        text = "${effectiveConfig.sshKeepAliveSeconds} s",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = SpaceCyan
-                                    )
+                            NumericStepperControl(
+                                title = "Keep-Alive SSH",
+                                value = effectiveConfig.sshKeepAliveSeconds.coerceIn(5, 60),
+                                minValue = 5,
+                                maxValue = 60,
+                                defaultValue = 15,
+                                step = 1,
+                                unitLabel = "s",
+                                enabled = manualEnabled,
+                                accentColor = SpaceCyan,
+                                testTag = "settings_keepalive_slider",
+                                onValueChange = { sec ->
+                                    onUpdateSettings {
+                                        it.copy(
+                                            sshKeepAliveSeconds = sec.coerceIn(5, 60),
+                                            networkPreset = NetworkPreset.CUSTOM
+                                        )
+                                    }
                                 }
-                                Slider(
-                                    enabled = manualEnabled,
-                                    value = effectiveConfig.sshKeepAliveSeconds.coerceIn(5, 60).toFloat(),
-                                    onValueChange = { raw ->
-                                        val sec = raw.roundToInt().coerceIn(5, 60)
-                                        onUpdateSettings {
-                                            it.copy(
-                                                sshKeepAliveSeconds = sec,
-                                                networkPreset = NetworkPreset.CUSTOM
-                                            )
-                                        }
-                                    },
-                                    valueRange = 5f..60f,
-                                    modifier = Modifier.testTag("settings_keepalive_slider")
-                                )
-                            }
+                            )
 
-                            Column {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("Canales SSH simultáneos", style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        text = "${effectiveConfig.maxConcurrentSshChannels.coerceIn(8, 64)}",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = SpaceCyan
-                                    )
+                            NumericStepperControl(
+                                title = "Canales SSH simultáneos",
+                                value = effectiveConfig.maxConcurrentSshChannels.coerceIn(8, 64),
+                                minValue = 8,
+                                maxValue = 64,
+                                defaultValue = 24,
+                                step = 1,
+                                unitLabel = "",
+                                enabled = manualEnabled,
+                                accentColor = SpaceCyan,
+                                testTag = "settings_concurrency_slider",
+                                onValueChange = { count ->
+                                    onUpdateSettings {
+                                        it.copy(
+                                            maxConcurrentSshChannels = count.coerceIn(8, 64),
+                                            networkPreset = NetworkPreset.CUSTOM
+                                        )
+                                    }
                                 }
-                                Slider(
-                                    enabled = manualEnabled,
-                                    value = effectiveConfig.maxConcurrentSshChannels.coerceIn(8, 64).toFloat(),
-                                    onValueChange = { raw ->
-                                        val count = raw.roundToInt().coerceIn(8, 64)
-                                        onUpdateSettings {
-                                            it.copy(
-                                                maxConcurrentSshChannels = count,
-                                                networkPreset = NetworkPreset.CUSTOM
-                                            )
-                                        }
-                                    },
-                                    valueRange = 8f..64f,
-                                    modifier = Modifier.testTag("settings_concurrency_slider")
-                                )
-                            }
+                            )
 
                             SettingSwitchRow(
                                 title = "TCP_NODELAY (Desactivar algoritmo de Nagle)",
@@ -624,34 +607,26 @@ fun SettingsScreen(
                                 }
                             }
 
-                            Column {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("Cola del TUN (Backpressure Queue)", style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        text = "${effectiveConfig.tunQueueCapacity.coerceIn(32, 256)} paq.",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = SpaceCyan
-                                    )
+                            NumericStepperControl(
+                                title = "Cola del TUN (Backpressure Queue)",
+                                value = effectiveConfig.tunQueueCapacity.coerceIn(32, 256),
+                                minValue = 32,
+                                maxValue = 256,
+                                defaultValue = 64,
+                                step = 8,
+                                unitLabel = "paq.",
+                                enabled = manualEnabled,
+                                accentColor = SpaceCyan,
+                                testTag = "settings_tun_queue_slider",
+                                onValueChange = { cap ->
+                                    onUpdateSettings {
+                                        it.copy(
+                                            tunQueueCapacity = cap.coerceIn(32, 256),
+                                            networkPreset = NetworkPreset.CUSTOM
+                                        )
+                                    }
                                 }
-                                Slider(
-                                    enabled = manualEnabled,
-                                    value = effectiveConfig.tunQueueCapacity.coerceIn(32, 256).toFloat(),
-                                    onValueChange = { raw ->
-                                        val cap = raw.roundToInt().coerceIn(32, 256)
-                                        onUpdateSettings {
-                                            it.copy(
-                                                tunQueueCapacity = cap,
-                                                networkPreset = NetworkPreset.CUSTOM
-                                            )
-                                        }
-                                    },
-                                    valueRange = 32f..256f,
-                                    modifier = Modifier.testTag("settings_tun_queue_slider")
-                                )
-                            }
+                            )
 
                             SettingSwitchRow(
                                 title = "Caché DNS Inteligente (Stale-While-Revalidate)",

@@ -1,6 +1,7 @@
 package com.example.ui.theme
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.domain.models.AppSettings
@@ -13,6 +14,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -24,6 +26,7 @@ data class AioThemeManifest(
     val useLightTheme: Boolean = false,
     val fontColorMode: String = FontColorMode.ADAPTIVE.name,
     val backgroundDimmerAlpha: Float = 0.35f,
+    val backgroundBlurRadiusDp: Int = 0,
     val primaryAccentArgb: Long = 0xFF7B61FFL,
     val customBackgroundLuminance: Float = 0.04f,
     val customBackgroundAsset: String? = null,
@@ -56,9 +59,18 @@ data class ImportedFontResult(
     val version: Long
 )
 
+data class ImportedRabbitGifResult(
+    val filePath: String,
+    val version: Long
+)
+
 object ThemePackManager {
     private const val MAX_IMAGE_BYTES = 24L * 1024L * 1024L
     private const val MAX_FONT_BYTES = 20L * 1024L * 1024L
+    private const val MAX_RABBIT_GIF_BYTES = 5L * 1024L * 1024L
+    private const val MAX_RABBIT_GIF_DIMENSION_PX = 1024
+    private const val MAX_RABBIT_GIF_FRAMES = 300
+    private const val MAX_RABBIT_GIF_DURATION_MS = 30_000L
     private const val MAX_ZIP_ENTRIES = 32
     private const val MAX_ZIP_TOTAL_BYTES = 60L * 1024L * 1024L
 
@@ -76,6 +88,9 @@ object ThemePackManager {
 
     private fun fontsDir(context: Context): File =
         File(themesRootDir(context), "fonts").apply { mkdirs() }
+
+    private fun rabbitDir(context: Context): File =
+        File(themesRootDir(context), "rabbit").apply { mkdirs() }
 
     private fun exportCacheDir(context: Context): File =
         File(context.cacheDir, "themes_export").apply { mkdirs() }
@@ -184,11 +199,216 @@ object ThemePackManager {
         }
     }
 
+    fun importRabbitGif(
+        context: Context,
+        uri: Uri
+    ): Result<ImportedRabbitGifResult> = runCatching {
+        val dir = rabbitDir(context)
+        val version = System.currentTimeMillis()
+        val tempFile = File(dir, "rabbit_tmp_${version}.gif")
+        val destFile = File(dir, "rabbit_${version}.gif")
+
+        copyUriToFile(context, uri, tempFile, MAX_RABBIT_GIF_BYTES)
+
+        val validationError = validateRabbitGifFile(tempFile)
+        if (validationError != null) {
+            tempFile.delete()
+            error(validationError)
+        }
+
+        if (!tempFile.renameTo(destFile)) {
+            tempFile.copyTo(destFile, overwrite = true)
+            tempFile.delete()
+        }
+
+        ImportedRabbitGifResult(
+            filePath = destFile.absolutePath,
+            version = version
+        )
+    }
+
+    fun deleteOtherRabbitGifs(context: Context, keepPath: String?) {
+        runCatching {
+            val dir = rabbitDir(context)
+            dir.listFiles()?.forEach { f ->
+                if (f.absolutePath != keepPath) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
+    fun clearRabbitGif(context: Context, currentPath: String?) {
+        runCatching {
+            if (!currentPath.isNullOrBlank()) {
+                File(currentPath).delete()
+            }
+            rabbitDir(context).listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    fun isValidRabbitGifFile(file: File): Boolean = validateRabbitGifFile(file) == null
+
+    private fun validateRabbitGifFile(file: File): String? {
+        if (!file.exists() || !file.isFile || file.length() < 14L) {
+            return "El archivo GIF seleccionado está vacío o dañado."
+        }
+        if (file.length() > MAX_RABBIT_GIF_BYTES) {
+            return "El archivo GIF excede el tamaño máximo permitido (5 MB)."
+        }
+        return runCatching {
+            BufferedInputStream(FileInputStream(file)).use { input ->
+                val header = ByteArray(13)
+                if (!readFullyOrFalse(input, header, 13)) {
+                    return@runCatching "Cabecera GIF inválida o incompleta."
+                }
+                val sig = String(header, 0, 6, Charsets.US_ASCII)
+                if (sig != "GIF87a" && sig != "GIF89a") {
+                    return@runCatching "El archivo seleccionado no es un GIF válido (GIF87a/GIF89a)."
+                }
+                val width = (header[6].toInt() and 0xFF) or ((header[7].toInt() and 0xFF) shl 8)
+                val height = (header[8].toInt() and 0xFF) or ((header[9].toInt() and 0xFF) shl 8)
+                if (width <= 0 || height <= 0 ||
+                    width > MAX_RABBIT_GIF_DIMENSION_PX ||
+                    height > MAX_RABBIT_GIF_DIMENSION_PX
+                ) {
+                    return@runCatching "Las dimensiones del GIF ($width×$height) superan el límite de ${MAX_RABBIT_GIF_DIMENSION_PX}×${MAX_RABBIT_GIF_DIMENSION_PX} px."
+                }
+                val packed = header[10].toInt() and 0xFF
+                if ((packed and 0x80) != 0) {
+                    val gctSize = 3 * (1 shl ((packed and 0x07) + 1))
+                    if (!skipFullyOrFalse(input, gctSize)) {
+                        return@runCatching "Tabla de color GIF truncada o corrupta."
+                    }
+                }
+
+                var frames = 0
+                var totalDurationMs = 0L
+                var currentDelayMs = 100L
+                while (true) {
+                    val block = input.read()
+                    if (block == -1 || block == 0x3B) break
+                    when (block) {
+                        0x21 -> {
+                            val label = input.read()
+                            if (label == -1) return@runCatching "Bloque de extensión GIF corrupto."
+                            if (label == 0xF9) {
+                                val size = input.read()
+                                if (size != 4) return@runCatching "Extensión gráfica GIF inválida."
+                                val gce = ByteArray(4)
+                                if (!readFullyOrFalse(input, gce, 4)) return@runCatching "Extensión gráfica GIF truncada."
+                                val delayCs = (gce[1].toInt() and 0xFF) or ((gce[2].toInt() and 0xFF) shl 8)
+                                currentDelayMs = if (delayCs <= 1) 100L else delayCs * 10L
+                                val term = input.read()
+                                if (term != 0) {
+                                    if (term == -1 || !skipSubBlocks(input, term)) {
+                                        return@runCatching "Bloque GIF malformado."
+                                    }
+                                }
+                            } else {
+                                val firstLen = input.read()
+                                if (firstLen == -1) return@runCatching "Extensión GIF truncada."
+                                if (firstLen > 0 && !skipSubBlocks(input, firstLen)) {
+                                    return@runCatching "Sub-bloques de extensión GIF corruptos."
+                                }
+                            }
+                        }
+                        0x2C -> {
+                            val imgDesc = ByteArray(9)
+                            if (!readFullyOrFalse(input, imgDesc, 9)) {
+                                return@runCatching "Descriptor de fotograma GIF corrupto."
+                            }
+                            val imgPacked = imgDesc[8].toInt() and 0xFF
+                            if ((imgPacked and 0x80) != 0) {
+                                val lctSize = 3 * (1 shl ((imgPacked and 0x07) + 1))
+                                if (!skipFullyOrFalse(input, lctSize)) {
+                                    return@runCatching "Paleta local de fotograma GIF truncada."
+                                }
+                            }
+                            if (input.read() == -1) return@runCatching "Datos de imagen GIF incompletos."
+                            val firstBlock = input.read()
+                            if (firstBlock == -1) return@runCatching "Datos LZW GIF truncados."
+                            if (firstBlock > 0 && !skipSubBlocks(input, firstBlock)) {
+                                return@runCatching "Flujo de fotograma GIF corrupto."
+                            }
+                            frames++
+                            totalDurationMs += currentDelayMs
+                            currentDelayMs = 100L
+                            if (frames > MAX_RABBIT_GIF_FRAMES) {
+                                return@runCatching "El GIF excede el límite de $MAX_RABBIT_GIF_FRAMES fotogramas."
+                            }
+                            if (totalDurationMs > MAX_RABBIT_GIF_DURATION_MS) {
+                                return@runCatching "La duración total del GIF supera el límite permitido (30 s)."
+                            }
+                        }
+                        0x00 -> continue
+                        else -> return@runCatching "Estructura GIF no válida o archivo corrupto."
+                    }
+                }
+                if (frames <= 0) {
+                    return@runCatching "El archivo GIF no contiene fotogramas válidos."
+                }
+                null
+            } ?: run {
+                // Verify pixel decoding on first frame via BitmapFactory
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    return@run "No se pudo decodificar la imagen del GIF."
+                }
+                var sample = 1
+                while (bounds.outWidth / sample > 256 || bounds.outHeight / sample > 256) {
+                    sample *= 2
+                }
+                val decoded = BitmapFactory.decodeFile(
+                    file.absolutePath,
+                    BitmapFactory.Options().apply { inSampleSize = sample }
+                ) ?: return@run "No se pudo decodificar el fotograma inicial del GIF."
+                if (!decoded.isRecycled) decoded.recycle()
+                null
+            }
+        }.getOrElse { err ->
+            err.message ?: "El archivo GIF está dañado o no es compatible."
+        }
+    }
+
+    private fun readFullyOrFalse(input: InputStream, dst: ByteArray, len: Int): Boolean {
+        var offset = 0
+        while (offset < len) {
+            val n = input.read(dst, offset, len - offset)
+            if (n <= 0) return false
+            offset += n
+        }
+        return true
+    }
+
+    private fun skipFullyOrFalse(input: InputStream, count: Int): Boolean {
+        var remaining = count
+        val buf = ByteArray(minOf(count, 256))
+        while (remaining > 0) {
+            val n = input.read(buf, 0, minOf(remaining, buf.size))
+            if (n <= 0) return false
+            remaining -= n
+        }
+        return true
+    }
+
+    private fun skipSubBlocks(input: InputStream, firstLen: Int): Boolean {
+        var len = firstLen
+        while (len > 0) {
+            if (!skipFullyOrFalse(input, len)) return false
+            len = input.read()
+            if (len == -1) return false
+        }
+        return true
+    }
+
     fun clearAllThemeAssets(context: Context) {
         runCatching {
             File(context.filesDir, "custom_bg.jpg").delete()
             imagesDir(context).listFiles()?.forEach { it.delete() }
             fontsDir(context).listFiles()?.forEach { it.delete() }
+            rabbitDir(context).listFiles()?.forEach { it.delete() }
         }
     }
 
@@ -219,6 +439,7 @@ object ThemePackManager {
             useLightTheme = settings.useLightTheme,
             fontColorMode = settings.fontColorMode.name,
             backgroundDimmerAlpha = settings.backgroundDimmerAlpha.coerceIn(0f, 0.85f),
+            backgroundBlurRadiusDp = settings.backgroundBlurRadiusDp.coerceIn(0, 25),
             primaryAccentArgb = settings.primaryAccentArgb,
             customBackgroundLuminance = settings.customBackgroundLuminance.coerceIn(0f, 1f),
             customBackgroundAsset = stageAsset(settings.customBackgroundPath, "bg"),
@@ -398,6 +619,7 @@ object ThemePackManager {
                 useLightTheme = manifest.useLightTheme,
                 fontColorMode = parsedFontColorMode,
                 backgroundDimmerAlpha = manifest.backgroundDimmerAlpha.coerceIn(0f, 0.85f),
+                backgroundBlurRadiusDp = manifest.backgroundBlurRadiusDp.coerceIn(0, 25),
                 primaryAccentArgb = manifest.primaryAccentArgb,
                 customBackgroundPath = bgPath,
                 customBackgroundLuminance = bgLum ?: manifest.customBackgroundLuminance.coerceIn(0f, 1f),

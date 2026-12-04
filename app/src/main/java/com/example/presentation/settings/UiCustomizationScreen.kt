@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FontDownload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Pets
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Wallpaper
@@ -50,14 +51,15 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -74,6 +76,9 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.models.AppSettings
 import com.example.domain.models.FontColorMode
 import com.example.presentation.components.AioActionButton
+import com.example.presentation.components.AnimatedRabbit
+import com.example.presentation.components.GlassCard
+import com.example.presentation.components.NumericStepperControl
 import com.example.presentation.components.TexturedNavContainer
 import com.example.ui.theme.ACCENT_PRESET_COLORS
 import com.example.ui.theme.FontSlot
@@ -95,6 +100,8 @@ fun UiCustomizationScreen(
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onPickCustomBackground: (Uri) -> Unit,
     onResetCustomBackground: () -> Unit,
+    onPickCustomRabbitGif: (Uri) -> Unit = {},
+    onResetCustomRabbitGif: () -> Unit = {},
     onImportTexture: (TextureSlot, Uri) -> Unit = { _, _ -> },
     onClearTexture: (TextureSlot) -> Unit = {},
     onImportFont: (FontSlot, Uri) -> Unit = { _, _ -> },
@@ -111,6 +118,7 @@ fun UiCustomizationScreen(
     val uiStyle = LocalAioUiStyle.current
     val primaryAccent = MaterialTheme.colorScheme.primary
     val hasCustomBg = !settings.customBackgroundPath.isNullOrBlank()
+    val hasCustomRabbitGif = !settings.customRabbitGifPath.isNullOrBlank()
     val effectiveLum = computeEffectiveBackgroundLuminance(
         hasCustomBg = hasCustomBg,
         rawBgLuminance = settings.customBackgroundLuminance,
@@ -118,7 +126,7 @@ fun UiCustomizationScreen(
         useLightTheme = settings.useLightTheme
     )
 
-    var colorsExpanded by rememberSaveable { mutableStateOf(true) }
+    var colorsExpanded by rememberSaveable { mutableStateOf(false) }
     var texturesExpanded by rememberSaveable { mutableStateOf(false) }
     var typographyExpanded by rememberSaveable { mutableStateOf(false) }
     var themePackExpanded by rememberSaveable { mutableStateOf(false) }
@@ -140,6 +148,14 @@ fun UiCustomizationScreen(
         }
     }
 
+    val rabbitGifPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            onPickCustomRabbitGif(uri)
+        }
+    }
+
     val fontPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -158,14 +174,26 @@ fun UiCustomizationScreen(
         }
     }
 
-    val currentHsv = remember(settings.primaryAccentArgb) {
+    val initialHsv = remember {
         FloatArray(3).also { hsv ->
             AndroidColor.colorToHSV(Color(settings.primaryAccentArgb).toArgb(), hsv)
         }
     }
-    val currentHue = currentHsv[0].coerceIn(0f, 360f)
-    val currentSat = currentHsv[1].coerceIn(0f, 1f)
-    val currentVal = currentHsv[2].coerceIn(0.65f, 1f)
+    var lastEmittedAccentArgb by remember { mutableStateOf(settings.primaryAccentArgb) }
+    var hueDeg by remember { mutableIntStateOf(initialHsv[0].roundToInt().coerceIn(0, 360)) }
+    var satPct by remember { mutableIntStateOf((initialHsv[1] * 100f).roundToInt().coerceIn(10, 100)) }
+    var accentVal by remember { mutableStateOf(initialHsv[2].coerceIn(0.65f, 1f)) }
+
+    LaunchedEffect(settings.primaryAccentArgb) {
+        if (settings.primaryAccentArgb != lastEmittedAccentArgb) {
+            lastEmittedAccentArgb = settings.primaryAccentArgb
+            val hsv = FloatArray(3)
+            AndroidColor.colorToHSV(Color(settings.primaryAccentArgb).toArgb(), hsv)
+            hueDeg = hsv[0].roundToInt().coerceIn(0, 360)
+            satPct = (hsv[1] * 100f).roundToInt().coerceIn(10, 100)
+            accentVal = hsv[2].coerceIn(0.65f, 1f)
+        }
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         TexturedNavContainer(
@@ -316,24 +344,39 @@ fun UiCustomizationScreen(
                         Text("Restaurar fondo espacial")
                     }
 
-                    val dimmerPct = (settings.backgroundDimmerAlpha * 100f).roundToInt()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Opacidad del atenuador (Dimmer)", style = MaterialTheme.typography.bodyMedium)
-                        Text("$dimmerPct%", style = MaterialTheme.typography.labelLarge, color = primaryAccent)
-                    }
-                    Slider(
-                        value = settings.backgroundDimmerAlpha.coerceIn(0f, 0.85f),
-                        onValueChange = { alpha ->
+                    val dimmerPct = (settings.backgroundDimmerAlpha.coerceIn(0f, 0.85f) * 100f).roundToInt()
+                    NumericStepperControl(
+                        title = "Opacidad del atenuador (Dimmer)",
+                        value = dimmerPct,
+                        minValue = 0,
+                        maxValue = 85,
+                        defaultValue = 35,
+                        step = 5,
+                        unitLabel = "%",
+                        testTag = "ui_custom_dimmer_slider",
+                        accentColor = primaryAccent,
+                        onValueChange = { pct ->
                             onUpdateSettings {
-                                it.copy(backgroundDimmerAlpha = alpha.coerceIn(0f, 0.85f))
+                                it.copy(backgroundDimmerAlpha = (pct / 100f).coerceIn(0f, 0.85f))
                             }
-                        },
-                        valueRange = 0f..0.85f,
-                        modifier = Modifier.testTag("ui_custom_dimmer_slider")
+                        }
+                    )
+
+                    NumericStepperControl(
+                        title = "Desenfoque del fondo (Blur)",
+                        value = settings.backgroundBlurRadiusDp.coerceIn(0, 25),
+                        minValue = 0,
+                        maxValue = 25,
+                        defaultValue = 0,
+                        step = 1,
+                        unitLabel = "dp",
+                        testTag = "ui_custom_blur_input",
+                        accentColor = SpaceCyan,
+                        onValueChange = { blurDp ->
+                            onUpdateSettings {
+                                it.copy(backgroundBlurRadiusDp = blurDp.coerceIn(0, 25))
+                            }
+                        }
                     )
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -379,42 +422,44 @@ fun UiCustomizationScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Tono libre (Hue)", style = MaterialTheme.typography.bodyMedium)
-                        Text("${currentHue.roundToInt()}°", style = MaterialTheme.typography.labelLarge, color = primaryAccent)
-                    }
-                    Slider(
-                        value = currentHue,
-                        onValueChange = { hue ->
+                    NumericStepperControl(
+                        title = "Tono libre (Hue)",
+                        value = hueDeg,
+                        minValue = 0,
+                        maxValue = 360,
+                        defaultValue = 250,
+                        step = 5,
+                        unitLabel = "°",
+                        testTag = "accent_hue_slider",
+                        accentColor = primaryAccent,
+                        onValueChange = { newHue ->
+                            hueDeg = newHue.coerceIn(0, 360)
                             val newArgb = AndroidColor.HSVToColor(
-                                floatArrayOf(hue.coerceIn(0f, 360f), currentSat.coerceAtLeast(0.25f), currentVal)
+                                floatArrayOf(hueDeg.toFloat(), (satPct / 100f).coerceIn(0.10f, 1f), accentVal)
                             ).toLong() and 0xFFFFFFFFL
+                            lastEmittedAccentArgb = newArgb
                             onUpdateSettings { it.copy(primaryAccentArgb = newArgb) }
-                        },
-                        valueRange = 0f..360f,
-                        modifier = Modifier.testTag("accent_hue_slider")
+                        }
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Saturación", style = MaterialTheme.typography.bodyMedium)
-                        Text("${(currentSat * 100f).roundToInt()}%", style = MaterialTheme.typography.labelLarge, color = primaryAccent)
-                    }
-                    Slider(
-                        value = currentSat,
-                        onValueChange = { sat ->
+                    NumericStepperControl(
+                        title = "Saturación",
+                        value = satPct,
+                        minValue = 10,
+                        maxValue = 100,
+                        defaultValue = 62,
+                        step = 5,
+                        unitLabel = "%",
+                        testTag = "accent_sat_slider",
+                        accentColor = primaryAccent,
+                        onValueChange = { newSatPct ->
+                            satPct = newSatPct.coerceIn(10, 100)
                             val newArgb = AndroidColor.HSVToColor(
-                                floatArrayOf(currentHue, sat.coerceIn(0.10f, 1f), currentVal)
+                                floatArrayOf(hueDeg.toFloat(), (satPct / 100f).coerceIn(0.10f, 1f), accentVal)
                             ).toLong() and 0xFFFFFFFFL
+                            lastEmittedAccentArgb = newArgb
                             onUpdateSettings { it.copy(primaryAccentArgb = newArgb) }
-                        },
-                        valueRange = 0.10f..1f,
-                        modifier = Modifier.testTag("accent_sat_slider")
+                        }
                     )
 
                     Surface(
@@ -675,6 +720,93 @@ fun UiCustomizationScreen(
                         Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Restaurar aspecto de fábrica")
+                    }
+                }
+
+                // Section 5: Custom Running Rabbit GIF
+                GlassCard(
+                    borderColor = SpaceEmerald.copy(alpha = 0.40f),
+                    modifier = Modifier.testTag("ui_custom_rabbit_card")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Pets,
+                                contentDescription = null,
+                                tint = SpaceEmerald,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Animación del conejo (Botón Conectar)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (hasCustomRabbitGif) {
+                                        "GIF personalizado activo (máx. 5 MB · 1024×1024)"
+                                    } else {
+                                        "Usando conejo neon original de AIO Tunnel"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (hasCustomRabbitGif) SpaceEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .then(
+                                    if (!uiStyle.isLightForeground) {
+                                        Modifier.background(Color(0xCC08121A))
+                                    } else {
+                                        Modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f))
+                                    }
+                                )
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            AnimatedRabbit(
+                                customGifPath = settings.customRabbitGifPath,
+                                customGifVersion = settings.customRabbitGifVersion,
+                                modifier = Modifier
+                                    .size(width = 56.dp, height = 42.dp)
+                                    .testTag("ui_custom_rabbit_preview")
+                            )
+                        }
+                    }
+
+                    AioActionButton(
+                        onClick = { rabbitGifPickerLauncher.launch("image/gif") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ui_custom_pick_rabbit_button")
+                    ) {
+                        Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Seleccionar GIF animado (.gif)")
+                    }
+
+                    OutlinedButton(
+                        onClick = onResetCustomRabbitGif,
+                        enabled = hasCustomRabbitGif,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 48.dp)
+                            .testTag("ui_custom_reset_rabbit_button")
+                    ) {
+                        Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Restaurar conejo original")
                     }
                 }
             }
