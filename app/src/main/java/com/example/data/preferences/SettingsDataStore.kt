@@ -14,6 +14,7 @@ import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.core.config.AppBuildMode
 import com.example.domain.models.AppLanguage
 import com.example.domain.models.AppSettings
+import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.DnsMode
 import com.example.domain.models.DnsSlotSource
 import com.example.domain.models.FontColorMode
@@ -72,6 +73,7 @@ class SettingsDataStore(
         val LANGUAGE = stringPreferencesKey("language")
         val STRICT_TLS = booleanPreferencesKey("strict_tls")
         val VERBOSE_LOGS = booleanPreferencesKey("verbose_logs")
+        val CONSOLE_LOG_MODE = stringPreferencesKey("console_log_mode")
         val WAKE_LOCK_ENABLED = booleanPreferencesKey("wake_lock_enabled")
         val BATTERY_OPT_PROMPT_SHOWN = booleanPreferencesKey("battery_opt_prompt_shown")
 
@@ -170,6 +172,9 @@ class SettingsDataStore(
             } ?: AppLanguage.SPANISH,
             strictTlsVerification = prefs[Keys.STRICT_TLS] ?: true,
             verboseDebugLogs = prefs[Keys.VERBOSE_LOGS] ?: false,
+            consoleLogMode = prefs[Keys.CONSOLE_LOG_MODE]?.let {
+                runCatching { ConsoleLogMode.valueOf(it) }.getOrNull()
+            } ?: ConsoleLogMode.SIMPLE,
             wakeLockEnabled = prefs[Keys.WAKE_LOCK_ENABLED] ?: true,
             hasSeenBatteryOptimizationPrompt = prefs[Keys.BATTERY_OPT_PROMPT_SHOWN] ?: false,
         fontColorMode = prefs[Keys.FONT_COLOR_MODE]?.let {
@@ -255,7 +260,9 @@ class SettingsDataStore(
                 }
                 val savedModeRaw = prefs[Keys.DNS_MODE]
                 val savedMode = savedModeRaw?.let { runCatching { DnsMode.valueOf(it) }.getOrNull() }
-                val hasAnyOtherPrefs = prefs.asMap().keys.any { it != Keys.DNS_DEFAULTS_MIGRATED_V1 }
+                val hasAnyOtherPrefs = prefs.asMap().keys.any {
+                    it != Keys.DNS_DEFAULTS_MIGRATED_V1 && it != Keys.CONSOLE_LOG_MODE
+                }
 
                 when {
                     savedMode != null -> {
@@ -400,6 +407,7 @@ class SettingsDataStore(
             prefs[Keys.LANGUAGE] = updated.language.name
             prefs[Keys.STRICT_TLS] = updated.strictTlsVerification
             prefs[Keys.VERBOSE_LOGS] = updated.verboseDebugLogs
+            prefs[Keys.CONSOLE_LOG_MODE] = updated.consoleLogMode.name
             prefs[Keys.WAKE_LOCK_ENABLED] = updated.wakeLockEnabled
             prefs[Keys.BATTERY_OPT_PROMPT_SHOWN] = updated.hasSeenBatteryOptimizationPrompt
             prefs[Keys.FONT_COLOR_MODE] = updated.fontColorMode.name

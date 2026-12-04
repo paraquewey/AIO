@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,12 +31,14 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,10 +65,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.core.logger.ClientLogSanitizer
+import com.example.core.logger.ConsoleEnvironmentReader
+import com.example.core.logger.ConsoleLogProjector
+import com.example.core.logger.ConsoleSessionHeader
+import com.example.core.logger.ProjectedLogEntry
+import com.example.core.logger.ProjectedLogTone
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.LogEntry
-import com.example.domain.models.LogLevel
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.TextureScaleMode
 import com.example.presentation.components.EmeraldGlassCard
@@ -92,6 +99,13 @@ internal fun DashboardLogTabContent(
     isAdminMode: Boolean,
     onClearLogs: () -> Unit,
     onNotify: (String) -> Unit,
+    projectedLogs: List<ProjectedLogEntry>? = null,
+    consoleLogMode: ConsoleLogMode = ConsoleLogMode.SIMPLE,
+    consoleSessionHeader: ConsoleSessionHeader? = null,
+    showSixFailureBanner: Boolean = false,
+    onConsoleLogModeChange: (ConsoleLogMode) -> Unit = {},
+    onDismissSixFailureBanner: () -> Unit = {},
+    onSwitchServer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -102,9 +116,37 @@ internal fun DashboardLogTabContent(
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     var autoScrollEnabled by rememberSaveable { mutableStateOf(true) }
+    var activeMode by rememberSaveable { mutableStateOf(consoleLogMode) }
+    LaunchedEffect(consoleLogMode) {
+        activeMode = consoleLogMode
+    }
 
-    val displayLogs = remember(logs, isAdminMode) {
-        if (isAdminMode) logs else ClientLogSanitizer.sanitizeLogs(logs)
+    val displayLogs = remember(projectedLogs, logs, activeMode, isAdminMode) {
+        projectedLogs ?: ConsoleLogProjector.projectLogs(logs, activeMode, isAdminMode)
+    }
+
+    val effectiveHeader = remember(consoleSessionHeader, context, connectionState, isAdminMode) {
+        consoleSessionHeader ?: run {
+            val snap = ConsoleEnvironmentReader.readSnapshot(context, connectionState, isAdminMode)
+            ConsoleSessionHeader(
+                appVersionLabel = snap.appVersionLabel,
+                deviceLabel = snap.deviceLabel,
+                networkTransportLabel = snap.networkTransportLabel,
+                carrierName = snap.carrierName,
+                physicalIpAddress = snap.physicalIpAddress,
+                tunIpAddress = snap.tunIpAddress,
+                connectionStateLabel = when (connectionState) {
+                    is ConnectionState.Connected -> "Conectado"
+                    is ConnectionState.Preparing -> "Preparando"
+                    is ConnectionState.Connecting -> "Conectando"
+                    is ConnectionState.Reconnecting -> "Reconectando"
+                    is ConnectionState.Disconnecting -> "Deteniendo"
+                    is ConnectionState.Error -> "Error"
+                    ConnectionState.Disconnected -> "Inactivo"
+                },
+                attemptCount = (connectionState as? ConnectionState.Reconnecting)?.attempt ?: 0
+            )
+        }
     }
 
     val connectedState = connectionState as? ConnectionState.Connected
@@ -140,60 +182,32 @@ internal fun DashboardLogTabContent(
             }
     }
 
+    val totalListItems = displayLogs.size + if (serverBannerHtml != null && displayLogs.isNotEmpty()) 1 else 0
     val lastLogId = displayLogs.lastOrNull()?.id ?: 0L
-    LaunchedEffect(lastLogId, displayLogs.size, autoScrollEnabled) {
-        if (autoScrollEnabled && displayLogs.isNotEmpty()) {
-            listState.animateScrollToItem(displayLogs.lastIndex)
+    LaunchedEffect(lastLogId, displayLogs.size, serverBannerHtml, autoScrollEnabled) {
+        if (autoScrollEnabled && totalListItems > 0) {
+            listState.animateScrollToItem(totalListItems - 1)
         }
     }
 
-    fun formatLogsForShare(): String = displayLogs.joinToString("\n") { entry ->
-        "[${timeFormat.format(Date(entry.timestampMillis))}] ${entry.level}/${entry.tag}: ${entry.message}"
-    }
+    fun formatLogsForShare(): String = ConsoleLogProjector.formatConsoleOutput(
+        sessionHeader = effectiveHeader,
+        projectedEntries = displayLogs,
+        mode = activeMode
+    )
 
     Column(
         modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        // 1. ServerMessage rendered EXCLUSIVELY at top of LOG tab (never in SSH tab)
-        if (serverBannerHtml != null) {
-            EmeraldGlassCard(
-                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
-                contentPadding = 10.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("dashboard_log_server_message")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(3.dp)
-                            .height(14.dp)
-                            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
-                    )
-                    Text(
-                        text = "MENSAJE DEL SERVIDOR",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp
-                        ),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                ServerMessageWebView(
-                    htmlContent = serverBannerHtml,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dashboard_server_message_webview")
-                )
+        // 1. Dual Console Mode Selector: Sencillo | Dev
+        DashboardLogModeSelector(
+            selectedMode = activeMode,
+            onSelectMode = { chosen ->
+                activeMode = chosen
+                onConsoleLogModeChange(chosen)
             }
-        }
+        )
 
         // 2. Log Action Bar: Copiar / Limpiar / Exportar
         Row(
@@ -204,7 +218,7 @@ internal fun DashboardLogTabContent(
             LogActionChipButton(
                 icon = Icons.Default.ContentCopy,
                 label = "Copiar",
-                enabled = displayLogs.isNotEmpty(),
+                enabled = true,
                 onClick = {
                     val formatted = formatLogsForShare()
                     clipboard.setText(AnnotatedString(formatted))
@@ -217,7 +231,7 @@ internal fun DashboardLogTabContent(
             LogActionChipButton(
                 icon = Icons.Default.DeleteSweep,
                 label = "Limpiar",
-                enabled = displayLogs.isNotEmpty(),
+                enabled = logs.isNotEmpty() || displayLogs.isNotEmpty(),
                 onClick = onClearLogs,
                 modifier = Modifier
                     .weight(1f)
@@ -226,13 +240,13 @@ internal fun DashboardLogTabContent(
             LogActionChipButton(
                 icon = Icons.Default.Share,
                 label = "Exportar",
-                enabled = displayLogs.isNotEmpty(),
+                enabled = true,
                 onClick = {
                     val formatted = formatLogsForShare()
                     runCatching {
                         val sendIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "AIO Tunnel VPN Logs")
+                            putExtra(Intent.EXTRA_SUBJECT, "AIO Tunnel VPN Logs (${activeMode.label})")
                             putExtra(Intent.EXTRA_TEXT, formatted)
                         }
                         val chooser = Intent.createChooser(sendIntent, "Exportar logs")
@@ -248,7 +262,69 @@ internal fun DashboardLogTabContent(
             )
         }
 
-        // 3. Live Logs Stream Container
+        // 3. Suggestion Banner after 6 consecutive recoverable failures
+        AnimatedVisibility(visible = showSixFailureBanner) {
+            val warnColor = if (uiStyle.isLightForeground) SpaceAmber else Color(0xFFB45309)
+            EmeraldGlassCard(
+                borderColor = warnColor.copy(alpha = 0.70f),
+                contentPadding = 10.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dashboard_log_six_failure_banner")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.WarningAmber,
+                        contentDescription = "Sugerencia tras fallos repetidos",
+                        tint = warnColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "No se pudo conectar tras varios intentos seguidos. Prueba otro servidor o copia el diagnóstico.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = onSwitchServer,
+                        modifier = Modifier.testTag("dashboard_log_six_failure_switch_button")
+                    ) {
+                        Text("Otro servidor", color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(formatLogsForShare()))
+                            onNotify("Diagnóstico copiado al portapapeles.")
+                        },
+                        modifier = Modifier.testTag("dashboard_log_six_failure_copy_button")
+                    ) {
+                        Text("Copiar diagnóstico", color = MaterialTheme.colorScheme.primary)
+                    }
+                    TextButton(
+                        onClick = onDismissSixFailureBanner,
+                        modifier = Modifier.testTag("dashboard_log_six_failure_dismiss_button")
+                    ) {
+                        Text("Cerrar", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+
+        // 4. Persistent Session Header (decoupled from AppLogger; survives Limpiar LOG)
+        DashboardPersistentSessionHeaderCard(
+            header = effectiveHeader,
+            formattedTime = timeFormat.format(Date(effectiveHeader.sessionTimestampMillis))
+        )
+
+        // 5. Live Logs Stream Container (also hosts ServerMessage exclusively in LOG tab)
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = uiStyle.cardBackgroundColor,
@@ -269,27 +345,46 @@ internal fun DashboardLogTabContent(
                 )
                 if (displayLogs.isEmpty()) {
                     Column(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.fillMaxSize()
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Terminal,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(30.dp)
-                        )
-                        Text(
-                            text = "Sin eventos en vivo.\nConecta el túnel para ver el flujo en tiempo real.",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = uiStyle.terminalFontFamily
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.testTag("dashboard_log_empty_state")
-                        )
+                        if (serverBannerHtml != null) {
+                            DashboardServerMessageBannerCard(
+                                serverBannerHtml = serverBannerHtml,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Terminal,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Text(
+                                    text = if (activeMode == ConsoleLogMode.SIMPLE) {
+                                        "Sin eventos recientes.\nConecta el túnel para ver el progreso."
+                                    } else {
+                                        "Sin eventos técnicos en vivo.\nConecta el túnel para ver el flujo Dev."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = uiStyle.terminalFontFamily
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.testTag("dashboard_log_empty_state")
+                                )
+                            }
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -297,14 +392,23 @@ internal fun DashboardLogTabContent(
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("dashboard_log_list"),
-                        contentPadding = PaddingValues(vertical = 8.dp)
+                        contentPadding = PaddingValues(vertical = 6.dp)
                     ) {
+                        if (serverBannerHtml != null) {
+                            item(key = "dashboard_server_banner") {
+                                DashboardServerMessageBannerCard(
+                                    serverBannerHtml = serverBannerHtml,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                         items(
                             items = displayLogs,
                             key = { it.id }
                         ) { entry ->
                             DashboardLogEntryRow(
                                 entry = entry,
+                                mode = activeMode,
                                 formattedTime = timeFormat.format(Date(entry.timestampMillis))
                             )
                             HorizontalDivider(
@@ -316,7 +420,7 @@ internal fun DashboardLogTabContent(
                 }
 
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = !autoScrollEnabled && displayLogs.isNotEmpty() && listState.canScrollForward,
+                    visible = !autoScrollEnabled && totalListItems > 0 && listState.canScrollForward,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier
@@ -327,8 +431,8 @@ internal fun DashboardLogTabContent(
                         onClick = {
                             autoScrollEnabled = true
                             coroutineScope.launch {
-                                if (displayLogs.isNotEmpty()) {
-                                    listState.animateScrollToItem(displayLogs.lastIndex)
+                                if (totalListItems > 0) {
+                                    listState.animateScrollToItem(totalListItems - 1)
                                 }
                             }
                         },
@@ -343,6 +447,156 @@ internal fun DashboardLogTabContent(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DashboardServerMessageBannerCard(
+    serverBannerHtml: String,
+    modifier: Modifier = Modifier
+) {
+    EmeraldGlassCard(
+        borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.50f),
+        contentPadding = 8.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("dashboard_log_server_message")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(12.dp)
+                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
+            )
+            Text(
+                text = "MENSAJE DEL SERVIDOR",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
+                ),
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        ServerMessageWebView(
+            htmlContent = serverBannerHtml,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dashboard_server_message_webview")
+        )
+    }
+}
+
+@Composable
+private fun DashboardLogModeSelector(
+    selectedMode: ConsoleLogMode,
+    onSelectMode: (ConsoleLogMode) -> Unit
+) {
+    val uiStyle = LocalAioUiStyle.current
+    val primaryColor = MaterialTheme.colorScheme.primary
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = uiStyle.cardBackgroundColor,
+        border = BorderStroke(1.dp, uiStyle.cardBorderSubtleColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(40.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(
+                Triple(ConsoleLogMode.SIMPLE, "Sencillo", "dashboard_log_mode_simple"),
+                Triple(ConsoleLogMode.DEV, "Dev", "dashboard_log_mode_dev")
+            ).forEach { (mode, label, tag) ->
+                val selected = selectedMode == mode
+                val bg = if (selected) {
+                    primaryColor.copy(alpha = if (uiStyle.isLightForeground) 0.22f else 0.16f)
+                } else {
+                    Color.Transparent
+                }
+                val fg = if (selected) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant
+                Surface(
+                    onClick = { onSelectMode(mode) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = bg,
+                    border = if (selected) BorderStroke(1.dp, primaryColor.copy(alpha = 0.65f)) else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .testTag(tag)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = fg,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashboardPersistentSessionHeaderCard(
+    header: ConsoleSessionHeader,
+    formattedTime: String
+) {
+    val uiStyle = LocalAioUiStyle.current
+    val carrierSuffix = header.carrierName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+    val stateSuffix = if (header.attemptCount > 0) " (#${header.attemptCount})" else ""
+    val physicalIp = header.physicalIpAddress ?: "No disponible"
+    val tunIp = header.tunIpAddress ?: "No disponible"
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = uiStyle.cardElevatedColor,
+        border = BorderStroke(1.dp, uiStyle.cardBorderSubtleColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dashboard_log_session_header")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = "Sesión $formattedTime · ${header.appVersionLabel} · ${header.deviceLabel} · ${header.networkTransportLabel}$carrierSuffix · ${header.connectionStateLabel}$stateSuffix",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = uiStyle.terminalFontFamily,
+                    fontSize = 9.5.sp
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "IP física: $physicalIp · IP TUN: $tunIp",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = uiStyle.terminalFontFamily,
+                    fontSize = 9.5.sp
+                ),
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -405,22 +659,27 @@ private fun LogActionChipButton(
 
 @Composable
 private fun DashboardLogEntryRow(
-    entry: LogEntry,
+    entry: ProjectedLogEntry,
+    mode: ConsoleLogMode,
     formattedTime: String
 ) {
     val uiStyle = LocalAioUiStyle.current
     val timestampColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val msgColor = remember(entry.level, entry.message, uiStyle.isLightForeground) {
-        classifyDashboardLogColor(entry, isLightForeground = uiStyle.isLightForeground)
+    val msgColor = remember(entry.tone, uiStyle.isLightForeground) {
+        toneToDashboardColor(entry.tone, isLightForeground = uiStyle.isLightForeground)
     }
 
-    val lineText = remember(entry.id, formattedTime, msgColor, timestampColor) {
+    val lineText = remember(entry.id, mode, entry.message, entry.tag, entry.level, formattedTime, msgColor, timestampColor) {
         buildAnnotatedString {
             withStyle(SpanStyle(color = timestampColor)) {
                 append("[$formattedTime] ")
             }
             withStyle(SpanStyle(color = msgColor)) {
-                append("[${entry.tag}] ${entry.message}")
+                if (mode == ConsoleLogMode.DEV) {
+                    append("${entry.level}/${entry.tag}: ${entry.message}")
+                } else {
+                    append("[${entry.tag}] ${entry.message}")
+                }
             }
         }
     }
@@ -439,49 +698,10 @@ private fun DashboardLogEntryRow(
     )
 }
 
-private fun classifyDashboardLogColor(entry: LogEntry, isLightForeground: Boolean): Color {
-    val msg = entry.message
-    val isError = entry.level == LogLevel.ERROR ||
-        msg.contains("error", ignoreCase = true) ||
-        msg.contains("fallo", ignoreCase = true) ||
-        msg.contains("falló", ignoreCase = true) ||
-        msg.contains("fallida", ignoreCase = true) ||
-        msg.contains("rechazado", ignoreCase = true) ||
-        msg.contains("revocado", ignoreCase = true)
-
-    if (isError) {
-        return if (isLightForeground) SpaceCoral else Color(0xFFBE123C)
-    }
-
-    val isWarn = entry.level == LogLevel.WARN ||
-        msg.contains("reintento", ignoreCase = true) ||
-        msg.contains("reconex", ignoreCase = true) ||
-        msg.contains("timeout", ignoreCase = true)
-
-    if (isWarn) {
-        return if (isLightForeground) SpaceAmber else Color(0xFFB45309)
-    }
-
-    val isSuccess = msg.contains("HTTP/1.1 101", ignoreCase = true) ||
-        msg.contains("200 OK", ignoreCase = true) ||
-        msg.contains("Sesión SSH establecida", ignoreCase = true) ||
-        msg.contains("Sesión SSH activa", ignoreCase = true) ||
-        msg.contains("Handshake completado", ignoreCase = true) ||
-        msg.contains("Túnel activo", ignoreCase = true) ||
-        msg.contains("Túnel protegido", ignoreCase = true) ||
-        msg.contains("Auto-Replace", ignoreCase = true) ||
-        msg.contains("Payload SSH/WS aceptado", ignoreCase = true) ||
-        msg.contains("WakeLock acquire", ignoreCase = true) ||
-        msg.contains("Protección WakeLock activa", ignoreCase = true) ||
-        msg.contains("UDPGW conectado", ignoreCase = true)
-
-    if (isSuccess) {
-        return if (isLightForeground) SpaceEmerald else SpaceEmeraldDim
-    }
-
-    if (entry.level == LogLevel.DEBUG) {
-        return if (isLightForeground) Color(0xFF94A3B8) else Color(0xFF475569)
-    }
-
-    return if (isLightForeground) SpaceCyan else Color(0xFF0284C7)
+private fun toneToDashboardColor(tone: ProjectedLogTone, isLightForeground: Boolean): Color = when (tone) {
+    ProjectedLogTone.ERROR -> if (isLightForeground) SpaceCoral else Color(0xFFBE123C)
+    ProjectedLogTone.WARN -> if (isLightForeground) SpaceAmber else Color(0xFFB45309)
+    ProjectedLogTone.SUCCESS -> if (isLightForeground) SpaceEmerald else SpaceEmeraldDim
+    ProjectedLogTone.DEBUG -> if (isLightForeground) Color(0xFF94A3B8) else Color(0xFF475569)
+    ProjectedLogTone.INFO -> if (isLightForeground) SpaceCyan else Color(0xFF0284C7)
 }

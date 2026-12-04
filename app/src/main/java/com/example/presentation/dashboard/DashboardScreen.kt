@@ -65,7 +65,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.config.AppBuildMode
+import com.example.core.logger.ConsoleSessionHeader
+import com.example.core.logger.ProjectedLogEntry
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.LogEntry
 import com.example.domain.models.TunnelProfile
 import com.example.presentation.components.AioActionButton
@@ -102,6 +105,12 @@ fun DashboardScreen(
     isInitialClientSyncing: Boolean = false,
     catalogSyncError: String? = null,
     logs: List<LogEntry> = emptyList(),
+    projectedLogs: List<ProjectedLogEntry>? = null,
+    consoleLogMode: ConsoleLogMode = ConsoleLogMode.SIMPLE,
+    consoleSessionHeader: ConsoleSessionHeader? = null,
+    showSixFailureBanner: Boolean = false,
+    onConsoleLogModeChange: (ConsoleLogMode) -> Unit = {},
+    onDismissSixFailureBanner: () -> Unit = {},
     onClearLogs: () -> Unit = {},
     onNotify: (String) -> Unit = {},
     modifier: Modifier = Modifier
@@ -320,7 +329,7 @@ fun DashboardScreen(
                 // 2. HORIZONTAL TAB SELECTOR: SSH | LOG
                 DashboardSegmentedTabs(
                     selectedTabIndex = pagerState.currentPage,
-                    logCount = logs.size,
+                    logCount = projectedLogs?.size ?: logs.size,
                     onSelectTab = { targetPage ->
                         coroutineScope.launch {
                             pagerState.animateScrollToPage(targetPage)
@@ -366,7 +375,14 @@ fun DashboardScreen(
                             logs = logs,
                             isAdminMode = isAdminMode,
                             onClearLogs = onClearLogs,
-                            onNotify = onNotify
+                            onNotify = onNotify,
+                            projectedLogs = projectedLogs,
+                            consoleLogMode = consoleLogMode,
+                            consoleSessionHeader = consoleSessionHeader,
+                            showSixFailureBanner = showSixFailureBanner,
+                            onConsoleLogModeChange = onConsoleLogModeChange,
+                            onDismissSixFailureBanner = onDismissSixFailureBanner,
+                            onSwitchServer = onOpenServers
                         )
                     }
                 }

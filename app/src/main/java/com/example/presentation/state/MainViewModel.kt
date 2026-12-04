@@ -14,6 +14,12 @@ import com.example.ui.theme.TextureSlot
 import com.example.ui.theme.ThemePackManager
 import com.example.core.config.AppBuildMode
 import com.example.core.logger.AppLogger
+import com.example.core.logger.ConsoleEnvironmentReader
+import com.example.core.logger.ConsoleFailureEvaluation
+import com.example.core.logger.ConsoleLogProjector
+import com.example.core.logger.ConsoleSessionHeader
+import com.example.core.logger.IncrementalLogProjectionCache
+import com.example.core.logger.ProjectedLogEntry
 import com.example.core.network.AdaptiveNetworkTuner
 import com.example.core.network.AdaptiveTuningResult
 import com.example.data.import_export.ConfigParserAndExporter
@@ -24,6 +30,7 @@ import com.example.data.security.CloudAdminConfig
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.AppSettings
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.DiagnosticCheckResult
 import com.example.domain.models.DiagnosticStatus
 import com.example.domain.models.DnsLeakReport
@@ -51,6 +58,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -112,6 +120,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val pendingHostKeyChallenge: StateFlow<SshHostKeyChallenge?> = connectionManager.pendingHostKeyChallenge
     val wifiProxyActivePort: StateFlow<Int?> = connectionManager.wifiProxyActivePort
     val logs: StateFlow<List<LogEntry>> = AppLogger.logs
+
+    private val logProjectionCache = IncrementalLogProjectionCache()
+
+    val projectedConsoleLogs: StateFlow<List<ProjectedLogEntry>> = combine(
+        AppLogger.logs,
+        settingsRepo.settings
+    ) { rawLogs, currentSettings ->
+        logProjectionCache.project(
+            rawLogs = rawLogs,
+            mode = currentSettings.consoleLogMode,
+            isAdminMode = AppBuildMode.isAdminMode
+        )
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val sessionHeaderRefreshTick = MutableStateFlow(0L)
+    @Volatile
+    private var sessionHeaderTimestampMillis: Long = System.currentTimeMillis()
+    @Volatile
+    private var sessionHeaderAttemptCount: Int = 0
+    @Volatile
+    private var lastHeaderWasInactive: Boolean = true
+
+    val consoleSessionHeader: StateFlow<ConsoleSessionHeader> = combine(
+        connectionState,
+        app.adaptiveNetworkTuner.state,
+        sessionHeaderRefreshTick
+    ) { connState, _, _ ->
+        when (connState) {
+            is ConnectionState.Preparing,
+            is ConnectionState.Connecting -> {
+                if (lastHeaderWasInactive) {
+                    sessionHeaderTimestampMillis = System.currentTimeMillis()
+                    sessionHeaderAttemptCount = 1
+                }
+                lastHeaderWasInactive = false
+            }
+            is ConnectionState.Reconnecting -> {
+                sessionHeaderAttemptCount = connState.attempt
+                lastHeaderWasInactive = false
+            }
+            is ConnectionState.Connected -> {
+                lastHeaderWasInactive = false
+            }
+            is ConnectionState.Disconnected,
+            is ConnectionState.Error -> {
+                lastHeaderWasInactive = true
+            }
+            is ConnectionState.Disconnecting -> Unit
+        }
+        val snapshot = ConsoleEnvironmentReader.readSnapshot(
+            context = app,
+            connectionState = connState,
+            isAdminMode = AppBuildMode.isAdminMode
+        )
+        ConsoleSessionHeader(
+            sessionTimestampMillis = sessionHeaderTimestampMillis,
+            appVersionLabel = snapshot.appVersionLabel,
+            deviceLabel = snapshot.deviceLabel,
+            networkTransportLabel = snapshot.networkTransportLabel,
+            carrierName = snapshot.carrierName,
+            physicalIpAddress = snapshot.physicalIpAddress,
+            tunIpAddress = snapshot.tunIpAddress,
+            connectionStateLabel = when (connState) {
+                is ConnectionState.Connected -> "Conectado"
+                is ConnectionState.Preparing -> "Preparando"
+                is ConnectionState.Connecting -> "Conectando"
+                is ConnectionState.Reconnecting -> "Reconectando"
+                is ConnectionState.Disconnecting -> "Deteniendo"
+                is ConnectionState.Error -> "Error"
+                ConnectionState.Disconnected -> "Inactivo"
+            },
+            attemptCount = sessionHeaderAttemptCount
+        )
+    }.flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ConsoleSessionHeader())
+
+    private val _dismissedFailureSequenceKey = MutableStateFlow<String?>(null)
+
+    val consoleFailureEvaluation: StateFlow<ConsoleFailureEvaluation> = combine(
+        AppLogger.logs,
+        connectionState
+    ) { rawLogs, connState ->
+        ConsoleLogProjector.evaluateFailures(
+            rawLogs = rawLogs,
+            connectionState = connState,
+            readOnlyCoordinatorFailures = connectionManager.reconnectCoordinator.currentConsecutiveFailures
+        )
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ConsoleFailureEvaluation())
+
+    val showSixFailureBanner: StateFlow<Boolean> = combine(
+        consoleFailureEvaluation,
+        _dismissedFailureSequenceKey
+    ) { eval, dismissedKey ->
+        val sameDismissedSequence = dismissedKey != null && (
+            eval.sequenceKey == dismissedKey ||
+                eval.sequenceKey == "session_default" ||
+                eval.sequenceKey.startsWith("reconn_")
+            )
+        eval.shouldSuggestReport && !sameDismissedSequence
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private val _diagnosticResults = MutableStateFlow(defaultDiagnosticChecks())
     val diagnosticResults: StateFlow<List<DiagnosticCheckResult>> = _diagnosticResults.asStateFlow()
@@ -193,6 +303,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settingsRepo.settings.collect { current ->
                 AppLogger.verboseEnabled = current.verboseDebugLogs
                 _isSettingsHydrated.value = true
+            }
+        }
+        viewModelScope.launch {
+            connectionState.collect { connState ->
+                if (connState is ConnectionState.Connected) {
+                    _dismissedFailureSequenceKey.value = null
+                }
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -527,6 +644,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVpnConnection(profileId: String) {
+        _dismissedFailureSequenceKey.value = null
         connectionManager.startVpn(profileId)
     }
 
@@ -1691,6 +1809,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearLogs() {
         AppLogger.clear()
     }
+
+    fun setConsoleLogMode(mode: ConsoleLogMode) {
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(consoleLogMode = mode) }
+        }
+    }
+
+    fun dismissSixFailureBanner() {
+        _dismissedFailureSequenceKey.value = consoleFailureEvaluation.value.sequenceKey
+    }
+
+    fun refreshConsoleSessionHeader() {
+        sessionHeaderRefreshTick.value = System.nanoTime()
+    }
+
+    fun formatConsoleForShare(): String = ConsoleLogProjector.formatConsoleOutput(
+        sessionHeader = consoleSessionHeader.value,
+        projectedEntries = projectedConsoleLogs.value,
+        mode = settings.value.consoleLogMode
+    )
 
     private fun defaultDiagnosticChecks(connected: Boolean = false): List<DiagnosticCheckResult> = listOf(
         DiagnosticCheckResult(
