@@ -65,10 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.config.AppBuildMode
-import com.example.core.logger.ConsoleSessionHeader
-import com.example.core.logger.ProjectedLogEntry
 import com.example.domain.models.ConnectionState
-import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.LogEntry
 import com.example.domain.models.TunnelProfile
 import com.example.presentation.components.AioActionButton
@@ -105,13 +102,6 @@ fun DashboardScreen(
     isInitialClientSyncing: Boolean = false,
     catalogSyncError: String? = null,
     logs: List<LogEntry> = emptyList(),
-    projectedLogs: List<ProjectedLogEntry>? = null,
-    consoleLogMode: ConsoleLogMode = ConsoleLogMode.SIMPLE,
-    consoleSessionHeader: ConsoleSessionHeader? = null,
-    showSixFailureBanner: Boolean = false,
-    isAuthFailureBanner: Boolean = false,
-    onConsoleLogModeChange: (ConsoleLogMode) -> Unit = {},
-    onDismissSixFailureBanner: () -> Unit = {},
     onClearLogs: () -> Unit = {},
     onNotify: (String) -> Unit = {},
     modifier: Modifier = Modifier
@@ -213,8 +203,8 @@ fun DashboardScreen(
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
                     .height(viewportHeight)
-                    .padding(horizontal = if (isWide) 24.dp else 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = if (isWide) 24.dp else 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // 1. COMPACT TOP HEADER: Shield, AIO TUNNEL VPN, Status Badge & Console Button
                 Row(
@@ -330,7 +320,7 @@ fun DashboardScreen(
                 // 2. HORIZONTAL TAB SELECTOR: SSH | LOG
                 DashboardSegmentedTabs(
                     selectedTabIndex = pagerState.currentPage,
-                    logCount = projectedLogs?.size ?: logs.size,
+                    logCount = logs.size,
                     onSelectTab = { targetPage ->
                         coroutineScope.launch {
                             pagerState.animateScrollToPage(targetPage)
@@ -376,15 +366,7 @@ fun DashboardScreen(
                             logs = logs,
                             isAdminMode = isAdminMode,
                             onClearLogs = onClearLogs,
-                            onNotify = onNotify,
-                            projectedLogs = projectedLogs,
-                            consoleLogMode = consoleLogMode,
-                            consoleSessionHeader = consoleSessionHeader,
-                            showSixFailureBanner = showSixFailureBanner,
-                            isAuthFailureBanner = isAuthFailureBanner,
-                            onConsoleLogModeChange = onConsoleLogModeChange,
-                            onDismissSixFailureBanner = onDismissSixFailureBanner,
-                            onSwitchServer = onOpenServers
+                            onNotify = onNotify
                         )
                     }
                 }

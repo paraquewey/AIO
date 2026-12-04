@@ -186,22 +186,10 @@ class ConnectionManager(
         reason: String,
         expectedEpoch: Long? = null,
         initialFailure: Boolean = true,
-        reconnectReason: ReconnectReason = ReconnectReason.CONNECTION_FAILED,
-        recoverable: Boolean = true
+        reconnectReason: ReconnectReason = ReconnectReason.CONNECTION_FAILED
     ) {
         if (reconnectCoordinator.isUserStopped) {
             _connectionState.value = ConnectionState.Disconnected
-            return
-        }
-        val isAuthFailure = !recoverable || ReconnectCoordinator.isAuthenticationFailureMessage(reason)
-        if (isAuthFailure) {
-            val finalReason = if (ReconnectCoordinator.isAuthenticationFailureMessage(reason)) {
-                ReconnectCoordinator.SERVER_EXPIRED_MESSAGE
-            } else {
-                reason
-            }
-            reconnectCoordinator.onNonRecoverableFailure(finalReason)
-            _connectionState.value = ConnectionState.Error(finalReason, recoverable = false)
             return
         }
         val keepTrying = runCatching {

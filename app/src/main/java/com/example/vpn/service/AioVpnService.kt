@@ -19,7 +19,6 @@ import com.example.AioTunnelApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.core.connection.ConnectionManager
-import com.example.core.connection.ReconnectCoordinator
 import com.example.core.connection.ReconnectOutcome
 import com.example.core.connection.ReconnectReason
 import com.example.core.connection.TrafficStallWatchdog
@@ -40,7 +39,6 @@ import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.TransportDropCause
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.proxy.WifiShareProxyServer
-import com.example.engines.ssh.SshAuthenticationExpiredException
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.engines.ssh.UdpgwState
 import com.example.vpn.monitor.NetworkMonitor
@@ -213,10 +211,9 @@ class AioVpnService : VpnService() {
                     reason = outcome.reason,
                     expectedEpoch = epoch,
                     initialFailure = true,
-                    reconnectReason = ReconnectReason.CONNECTION_FAILED,
-                    recoverable = outcome.recoverable
+                    reconnectReason = ReconnectReason.CONNECTION_FAILED
                 )
-                !outcome.recoverable || (!coordinator.isReconnecting && !coordinator.isAwaitingNetworkResume)
+                !coordinator.isReconnecting && !coordinator.isAwaitingNetworkResume
             } else {
                 outcome is ReconnectOutcome.Aborted
             }
@@ -262,42 +259,28 @@ class AioVpnService : VpnService() {
                 tunInterface != null &&
                 activeDnsManager != null
 
-            val outcome = if (canHotSwap) {
-                performKeepVpnHotSwapLocked(
+            if (canHotSwap) {
+                val hotSwapResult = performKeepVpnHotSwapLocked(
                     profile = profile,
                     secrets = secrets,
                     appSettings = appSettings,
                     newEpoch = newEpoch,
                     connMgr = connMgr,
                     statsMgr = statsMgr
-                ) ?: run {
-                    AppLogger.warn(TAG, "Hot-swap KEEP_VPN degradado a reconstrucción completa TUN (epoch=$newEpoch)")
-                    connectProfileLocked(
-                        profile = profile,
-                        secrets = secrets,
-                        appSettings = appSettings,
-                        epoch = newEpoch,
-                        isReconnect = true
-                    )
+                )
+                if (hotSwapResult != null) {
+                    return@withLock hotSwapResult
                 }
-            } else {
-                connectProfileLocked(
-                    profile = profile,
-                    secrets = secrets,
-                    appSettings = appSettings,
-                    epoch = newEpoch,
-                    isReconnect = true
-                )
+                AppLogger.warn(TAG, "Hot-swap KEEP_VPN degradado a reconstrucción completa TUN (epoch=$newEpoch)")
             }
-            if (outcome is ReconnectOutcome.Failed && !outcome.recoverable) {
-                disconnectLocked(
-                    userRequested = false,
-                    stopNetworkMonitor = true,
-                    epoch = newEpoch
-                )
-                serviceScope.launch { stopForegroundAndSelf() }
-            }
-            outcome
+
+            connectProfileLocked(
+                profile = profile,
+                secrets = secrets,
+                appSettings = appSettings,
+                epoch = newEpoch,
+                isReconnect = true
+            )
         }
     }
 
@@ -356,22 +339,12 @@ class AioVpnService : VpnService() {
         updateNotification("Reconectando ${profile.name} (KEEP_VPN)...")
         val startResult = newEngine.start(profile, secrets)
         if (startResult.isFailure) {
-            val err = startResult.exceptionOrNull()
-            val isAuthFailure = SshTunnelEngine.isAuthenticationFailure(err)
-            val errMsg = err?.message ?: "Fallo al reconectar el transporte."
+            val errMsg = startResult.exceptionOrNull()?.message ?: "Fallo al reconectar el transporte."
             releaseEngineSafe(newEngine)
-            return when {
-                isAuthFailure -> {
-                    if (err !is SshAuthenticationExpiredException) {
-                        AppLogger.error(TAG, ReconnectCoordinator.SERVER_EXPIRED_MESSAGE)
-                    }
-                    ReconnectOutcome.Failed(
-                        reason = ReconnectCoordinator.SERVER_EXPIRED_MESSAGE,
-                        recoverable = false
-                    )
-                }
-                !connMgr.hasValidConnectivityProvider() -> ReconnectOutcome.PausedNoNetwork
-                else -> ReconnectOutcome.Failed(errMsg)
+            return if (!connMgr.hasValidConnectivityProvider()) {
+                ReconnectOutcome.PausedNoNetwork
+            } else {
+                ReconnectOutcome.Failed(errMsg)
             }
         }
 
@@ -508,26 +481,15 @@ class AioVpnService : VpnService() {
             return ReconnectOutcome.Aborted
         }
         if (startResult.isFailure) {
-            val err = startResult.exceptionOrNull()
-            val isAuthFailure = SshTunnelEngine.isAuthenticationFailure(err)
-            val errMsg = err?.message ?: "No se pudo iniciar el motor de túnel."
-            if (isAuthFailure) {
-                if (err !is SshAuthenticationExpiredException) {
-                    AppLogger.error(TAG, ReconnectCoordinator.SERVER_EXPIRED_MESSAGE)
-                }
-            } else {
-                AppLogger.error(TAG, "Conexión fallida para ${profile.name}: $errMsg")
-            }
+            val errMsg = startResult.exceptionOrNull()?.message ?: "No se pudo iniciar el motor de túnel."
+            AppLogger.error(TAG, "Conexión fallida para ${profile.name}: $errMsg")
             releaseEngineSafe(engine)
             dnsManager.close()
             connMgr.clearActiveTunnel(epoch)
-            return when {
-                isAuthFailure -> ReconnectOutcome.Failed(
-                    reason = ReconnectCoordinator.SERVER_EXPIRED_MESSAGE,
-                    recoverable = false
-                )
-                !connMgr.hasValidConnectivityProvider() -> ReconnectOutcome.PausedNoNetwork
-                else -> ReconnectOutcome.Failed(errMsg)
+            return if (!connMgr.hasValidConnectivityProvider()) {
+                ReconnectOutcome.PausedNoNetwork
+            } else {
+                ReconnectOutcome.Failed(errMsg)
             }
         }
 

@@ -151,22 +151,6 @@ class ReconnectCoordinator(
 
     fun onVpnRevoked(): Long = onManualDisconnect("Permiso VPN revocado por el sistema")
 
-    fun onNonRecoverableFailure(reason: String): Long {
-        val nextEpoch: Long
-        synchronized(coordinatorLock) {
-            awaitingNetworkResume.set(false)
-            awaitingStableDataPlaneAfterRestore = false
-            consecutiveFailures = 0
-            activeProfileId = null
-            reconnectJob?.cancel()
-            reconnectJob = null
-            nextEpoch = epochCounter.incrementAndGet()
-        }
-        onStopWatchdog()
-        AppLogger.warn(TAG, "RECONNECT_ABORTED_NON_RECOVERABLE epoch=$nextEpoch ($reason)")
-        return nextEpoch
-    }
-
     /**
      * Called when the transport / data plane has remained continuously healthy for [continuousHealthyMs].
      * Backoff counters are ONLY reset after >= 30s of sustained data-plane progress, never merely on SSH handshake.
@@ -405,11 +389,7 @@ class ReconnectCoordinator(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                val isAuth = isAuthenticationFailureMessage(t.message)
-                ReconnectOutcome.Failed(
-                    reason = if (isAuth) SERVER_EXPIRED_MESSAGE else (t.message ?: t.javaClass.simpleName),
-                    recoverable = !isAuth
-                )
+                ReconnectOutcome.Failed(t.message ?: t.javaClass.simpleName)
             }
 
             when (outcome) {
@@ -437,16 +417,6 @@ class ReconnectCoordinator(
                     break
                 }
                 is ReconnectOutcome.Failed -> {
-                    if (!outcome.recoverable || isAuthenticationFailureMessage(outcome.reason)) {
-                        val finalReason = if (isAuthenticationFailureMessage(outcome.reason)) {
-                            SERVER_EXPIRED_MESSAGE
-                        } else {
-                            outcome.reason
-                        }
-                        onNonRecoverableFailure(finalReason)
-                        onStateUpdate(ConnectionState.Error(finalReason, recoverable = false))
-                        break
-                    }
                     synchronized(coordinatorLock) {
                         consecutiveFailures++
                     }
@@ -470,33 +440,9 @@ class ReconnectCoordinator(
 
     companion object {
         private const val TAG = "ReconnectCoordinator"
-        const val SERVER_EXPIRED_MESSAGE = "Servidor vencido..."
         internal const val BASE_BACKOFF_MS = 500L
         internal const val MAX_BACKOFF_MS = 15_000L
         internal const val MAX_JITTER_MS = 1_000L
         internal const val STABLE_DATA_PLANE_RESET_MS = 30_000L
-
-        private val authFailureKeywords = listOf(
-            "servidor vencido",
-            "auth fail",
-            "userauth fail",
-            "auth cancel",
-            "authentication failed",
-            "autenticación socks5 fallida",
-            "permission denied",
-            "invalid credentials",
-            "invalid password",
-            "credenciales incorrectas",
-            "credenciales inválidas",
-            "clave privada rechazada"
-        )
-
-        fun isAuthenticationFailureMessage(message: String?): Boolean {
-            if (message.isNullOrBlank()) return false
-            val lower = message.lowercase()
-            if (lower.startsWith("autenticando sesión ssh")) return false
-            if (lower.contains("reject hostkey") || lower.contains("unknownhostkey")) return false
-            return authFailureKeywords.any { lower.contains(it) }
-        }
     }
 }
