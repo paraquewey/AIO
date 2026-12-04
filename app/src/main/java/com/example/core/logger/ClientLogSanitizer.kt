@@ -37,6 +37,26 @@ object ClientLogSanitizer {
     )
     private val bearerRegex = Regex("""(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*""")
 
+    private val httpTransitionMilestoneRegex = Regex("""^HTTP/1\.[01]\s+\d{3}\s*->\s*200 OK$""", RegexOption.IGNORE_CASE)
+    private val httpAutoReplaceMilestoneRegex = Regex("""^HTTP/1\.[01]\s+\d{3}\s+recibido\s*->\s*Auto-Replace a 200 OK$""", RegexOption.IGNORE_CASE)
+    private val fingerPrintMilestoneRegex = Regex("""^Finger Print:\s*[A-Za-z0-9:._+/=-]{8,128}$""")
+    private val kexMilestoneRegex = Regex("""^Key exchange algorithm:\s*[A-Za-z0-9._@+-]{3,128}$""")
+    private val usingAlgoMilestoneRegex = Regex("""^Using algorithm:\s*[A-Za-z0-9._@+-]+(?:\s+[A-Za-z0-9._@+-]+){0,3}$""")
+
+    internal fun isSafeProtocolMilestone(trimmed: String): Boolean {
+        if (trimmed.isEmpty()) return false
+        if (ipv4PortRegex.containsMatchIn(trimmed) || urlRegex.containsMatchIn(trimmed)) return false
+        return trimmed.equals("Conectando... 200 OK", ignoreCase = true) ||
+            trimmed.equals("Iniciando sesión SSH", ignoreCase = true) ||
+            trimmed.equals("CONECTADO", ignoreCase = true) ||
+            trimmed.equals("Servidor vencido...", ignoreCase = true) ||
+            httpTransitionMilestoneRegex.matches(trimmed) ||
+            httpAutoReplaceMilestoneRegex.matches(trimmed) ||
+            fingerPrintMilestoneRegex.matches(trimmed) ||
+            kexMilestoneRegex.matches(trimmed) ||
+            usingAlgoMilestoneRegex.matches(trimmed)
+    }
+
     /**
      * Security-only sanitization for Client Dev projection:
      * removes/redacts credentials, tokens, hosts, IPs, URLs, private payloads, and SSH banners
@@ -45,6 +65,10 @@ object ClientLogSanitizer {
     fun sanitizeTechnicalMessage(rawMessage: String): String {
         val trimmed = rawMessage.trim()
         if (trimmed.isEmpty()) return trimmed
+
+        if (isSafeProtocolMilestone(trimmed)) {
+            return trimmed
+        }
 
         if (trimmed.startsWith("SSH Banner", ignoreCase = true)) {
             return "SSH Banner recibido ($REDACTED_MARKER)"
@@ -96,6 +120,10 @@ object ClientLogSanitizer {
     fun sanitizeMessage(rawMessage: String): String {
         val trimmed = rawMessage.trim()
         if (trimmed.isEmpty()) return trimmed
+
+        if (isSafeProtocolMilestone(trimmed)) {
+            return trimmed
+        }
 
         // High-level clean progress milestones for client UX without leaking infrastructure internals
         when {

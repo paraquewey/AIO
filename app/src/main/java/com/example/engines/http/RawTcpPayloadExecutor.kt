@@ -153,10 +153,19 @@ object RawTcpPayloadExecutor {
         val maxAttempts = expectedResponses.coerceIn(1, 8)
         var effectiveStatusLine: String? = null
 
+        fun finishWithHttpSuccess(status: String): String {
+            AppLogger.info(TAG, "Conectando... 200 OK")
+            return status
+        }
+
         for (attempt in 1..maxAttempts) {
             // Preserve direct SSH-2.0- banner if server skipped intermediate HTTP responses
             if (peekStartsWithPrefix(socket, bufferedIn, "SSH-2.0-", baseReadTimeoutMs, peekTimeoutMs = 120)) {
-                return effectiveStatusLine ?: "SSH-2.0- (banner directo)"
+                return if (effectiveStatusLine != null) {
+                    finishWithHttpSuccess(effectiveStatusLine)
+                } else {
+                    "SSH-2.0- (banner directo)"
+                }
             }
 
             val head = readHttpResponseHead(bufferedIn)
@@ -166,21 +175,32 @@ object RawTcpPayloadExecutor {
                 throw IOException("Respuesta HTTP inválida del servidor -> ${head.statusLine}")
             }
 
-            effectiveStatusLine = if (head.statusCode == 101 || head.statusCode == 200) {
-                head.statusLine
-            } else {
-                AppLogger.info(TAG, "HTTP/1.1 ${head.statusCode} recibido -> Auto-Replace a 200 OK")
-                "HTTP/1.1 200 OK (Auto-Replace ${head.statusCode})"
+            val httpVersion = head.statusLine.trim()
+                .substringBefore(' ')
+                .uppercase()
+                .takeIf { it.startsWith("HTTP/1.") }
+                ?: "HTTP/1.1"
+
+            effectiveStatusLine = when (head.statusCode) {
+                200 -> head.statusLine
+                101 -> {
+                    AppLogger.info(TAG, "$httpVersion 101 -> 200 OK")
+                    head.statusLine
+                }
+                else -> {
+                    AppLogger.info(TAG, "$httpVersion ${head.statusCode} recibido -> Auto-Replace a 200 OK")
+                    "$httpVersion 200 OK (Auto-Replace ${head.statusCode})"
+                }
             }
 
             // Immediately stop without draining any body if SSH-2.0- banner follows headers
             if (peekStartsWithPrefix(socket, bufferedIn, "SSH-2.0-", baseReadTimeoutMs, peekTimeoutMs = 40)) {
-                return effectiveStatusLine
+                return finishWithHttpSuccess(effectiveStatusLine)
             }
 
             val hasMorePipelined = attempt < maxAttempts
             if (head.statusCode == 101 && !hasMorePipelined) {
-                return effectiveStatusLine
+                return finishWithHttpSuccess(effectiveStatusLine)
             }
 
             if (hasMorePipelined || isWebSocketUpgrade) {
@@ -193,17 +213,18 @@ object RawTcpPayloadExecutor {
                 ) {
                     drainExactBytes(bufferedIn, head.contentLength)
                     if (peekStartsWithPrefix(socket, bufferedIn, "SSH-2.0-", baseReadTimeoutMs, peekTimeoutMs = 40)) {
-                        return effectiveStatusLine
+                        return finishWithHttpSuccess(effectiveStatusLine)
                     }
                     if (peekStartsWithPrefix(socket, bufferedIn, "HTTP/", baseReadTimeoutMs, peekTimeoutMs = 250)) {
                         continue
                     }
                 }
             }
-            return effectiveStatusLine
+            return finishWithHttpSuccess(effectiveStatusLine)
         }
 
-        return effectiveStatusLine ?: throw IOException("No se recibió respuesta HTTP del servidor.")
+        val resolved = effectiveStatusLine ?: throw IOException("No se recibió respuesta HTTP del servidor.")
+        return finishWithHttpSuccess(resolved)
     }
 
     fun readHttpResponseHead(input: BufferedInputStream): HttpResponseHead {

@@ -162,10 +162,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastHeaderWasInactive = false
             }
             is ConnectionState.Connected -> {
+                sessionHeaderAttemptCount = 0
                 lastHeaderWasInactive = false
             }
             is ConnectionState.Disconnected,
             is ConnectionState.Error -> {
+                sessionHeaderAttemptCount = 0
                 lastHeaderWasInactive = true
             }
             is ConnectionState.Disconnecting -> Unit
@@ -184,15 +186,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             physicalIpAddress = snapshot.physicalIpAddress,
             tunIpAddress = snapshot.tunIpAddress,
             connectionStateLabel = when (connState) {
-                is ConnectionState.Connected -> "Conectado"
-                is ConnectionState.Preparing -> "Preparando"
-                is ConnectionState.Connecting -> "Conectando"
-                is ConnectionState.Reconnecting -> "Reconectando"
-                is ConnectionState.Disconnecting -> "Deteniendo"
-                is ConnectionState.Error -> "Error"
-                ConnectionState.Disconnected -> "Inactivo"
+                is ConnectionState.Connected -> "CONECTADO"
+                is ConnectionState.Preparing,
+                is ConnectionState.Connecting,
+                is ConnectionState.Reconnecting -> "INTENTANDO"
+                is ConnectionState.Disconnecting,
+                is ConnectionState.Error,
+                ConnectionState.Disconnected -> "DESCONECTADO"
             },
-            attemptCount = sessionHeaderAttemptCount
+            attemptCount = sessionHeaderAttemptCount,
+            hardwareLabel = snapshot.hardwareLabel,
+            androidOsLabel = snapshot.androidOsLabel
         )
     }.flowOn(Dispatchers.IO)
         .stateIn(viewModelScope, SharingStarted.Eagerly, ConsoleSessionHeader())

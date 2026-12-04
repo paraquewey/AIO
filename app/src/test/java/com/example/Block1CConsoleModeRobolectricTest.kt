@@ -8,13 +8,19 @@ import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.connection.ConnectionManager
+import com.example.core.connection.ReconnectCoordinator
+import com.example.core.connection.ReconnectOutcome
+import com.example.core.connection.ReconnectReason
 import com.example.core.logger.AppLogger
 import com.example.core.logger.ClientLogSanitizer
 import com.example.core.logger.ConsoleEnvironmentReader
@@ -22,8 +28,8 @@ import com.example.core.logger.ConsoleFailureCategory
 import com.example.core.logger.ConsoleLogProjector
 import com.example.core.logger.ConsoleSessionHeader
 import com.example.core.logger.IncrementalLogProjectionCache
+import com.example.core.logger.ProjectedLogTone
 import com.example.data.preferences.SettingsDataStore
-import com.example.domain.models.AppSettings
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.DnsMode
@@ -31,10 +37,17 @@ import com.example.domain.models.LogEntry
 import com.example.domain.models.LogLevel
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
+import com.example.engines.ssh.SshAuthenticationExpiredException
+import com.example.engines.ssh.SshTunnelEngine
+import com.example.presentation.components.TerminalTextFormatter
 import com.example.presentation.dashboard.DashboardScreen
 import com.example.presentation.diagnostics.DiagnosticsScreen
 import com.example.presentation.state.MainViewModel
 import com.example.ui.theme.AioTunnelTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -71,7 +84,7 @@ class Block1CConsoleModeRobolectricTest {
     }
 
     @Test
-    fun `single source projection differentiates simple and dev modes while preserving metrics and redacting client secrets`() {
+    fun `single source projection differentiates simple and dev modes while preserving safe SSH HTTP milestones`() {
         val rawEntries = listOf(
             LogEntry(
                 id = 1L,
@@ -89,43 +102,110 @@ class Block1CConsoleModeRobolectricTest {
             ),
             LogEntry(
                 id = 3L,
+                timestampMillis = 1_700_000_000_150L,
+                level = LogLevel.INFO,
+                tag = "RawTcpPayloadExecutor",
+                message = "HTTP/1.1 301 recibido -> Auto-Replace a 200 OK"
+            ),
+            LogEntry(
+                id = 4L,
+                timestampMillis = 1_700_000_000_180L,
+                level = LogLevel.INFO,
+                tag = "RawTcpPayloadExecutor",
+                message = "Conectando... 200 OK"
+            ),
+            LogEntry(
+                id = 5L,
                 timestampMillis = 1_700_000_000_200L,
+                level = LogLevel.INFO,
+                tag = "SSH",
+                message = "Iniciando sesión SSH"
+            ),
+            LogEntry(
+                id = 6L,
+                timestampMillis = 1_700_000_000_220L,
                 level = LogLevel.INFO,
                 tag = "SSH",
                 message = "Autenticando sesión SSH contra secret.vip-node.org:443 (usuario vip_user password=supersecret token=tok_9988) win=2097152 buf=65536"
             ),
             LogEntry(
-                id = 4L,
+                id = 7L,
+                timestampMillis = 1_700_000_000_250L,
+                level = LogLevel.INFO,
+                tag = "SSH",
+                message = "Finger Print: SHA256:9xAbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+            ),
+            LogEntry(
+                id = 8L,
+                timestampMillis = 1_700_000_000_260L,
+                level = LogLevel.INFO,
+                tag = "SSH",
+                message = "Key exchange algorithm: curve25519-sha256@libssh.org"
+            ),
+            LogEntry(
+                id = 9L,
+                timestampMillis = 1_700_000_000_270L,
+                level = LogLevel.INFO,
+                tag = "SSH",
+                message = "Using algorithm: aes256-gcm@openssh.com hmac-sha2-256-etm@openssh.com"
+            ),
+            LogEntry(
+                id = 10L,
                 timestampMillis = 1_700_000_000_300L,
                 level = LogLevel.INFO,
                 tag = "Catalog",
                 message = "GET catálogo (https://raw.githubusercontent.com/private/repo/main/catalog.json?token=ghp_abc123) Bearer my_secret_bearer"
             ),
             LogEntry(
-                id = 5L,
+                id = 11L,
                 timestampMillis = 1_700_000_000_400L,
                 level = LogLevel.INFO,
                 tag = "SSH",
                 message = "Sesión SSH establecida contra 198.51.100.77:443 rtt=38ms"
+            ),
+            LogEntry(
+                id = 12L,
+                timestampMillis = 1_700_000_000_450L,
+                level = LogLevel.INFO,
+                tag = "SSH",
+                message = "CONECTADO"
+            ),
+            LogEntry(
+                id = 13L,
+                timestampMillis = 1_700_000_000_500L,
+                level = LogLevel.INFO,
+                tag = "Reconn",
+                message = "RECONNECT_BACKOFF attempt=3 delay=2000ms reason=TRANSPORT_DEAD"
             )
         )
 
         val simpleClient = ConsoleLogProjector.projectLogs(rawEntries, ConsoleLogMode.SIMPLE, isAdminMode = false)
-        // DEBUG and SSH_CHANNEL_OPEN filtered out in SIMPLE mode
         assertFalse(simpleClient.any { it.id == 1L })
         assertTrue(simpleClient.any { it.message == "Iniciando túnel..." })
+        assertTrue(simpleClient.any { it.id == 3L && it.message == "HTTP/1.1 301 -> 200 OK" && it.tone == ProjectedLogTone.SUCCESS })
+        assertTrue(simpleClient.any { it.id == 4L && it.message == "Conectando... 200 OK" && it.tone == ProjectedLogTone.SUCCESS })
+        assertTrue(simpleClient.any { it.id == 5L && it.message == "Iniciando sesión SSH" })
         assertTrue(simpleClient.any { it.message == "Autenticando sesión SSH..." })
+        assertTrue(simpleClient.any { it.id == 7L && it.message == "Finger Print: SHA256:9xAbCdEfGhIjKlMnOpQrStUvWxYz0123456789" })
+        assertTrue(simpleClient.any { it.id == 8L && it.message == "Key exchange algorithm: curve25519-sha256@libssh.org" })
+        assertTrue(simpleClient.any { it.id == 9L && it.message == "Using algorithm: aes256-gcm@openssh.com hmac-sha2-256-etm@openssh.com" })
         assertTrue(simpleClient.any { it.message == "Sesión SSH activa" })
+        assertTrue(simpleClient.any { it.id == 12L && it.message == "CONECTADO" && it.tone == ProjectedLogTone.SUCCESS })
+        assertTrue(simpleClient.any { it.id == 13L && it.message == "Intentando... (intento 3)" && it.tone == ProjectedLogTone.WARN })
 
         val devClient = ConsoleLogProjector.projectLogs(rawEntries, ConsoleLogMode.DEV, isAdminMode = false)
-        // DEV retains DEBUG & technical metrics while redacting ALL sensitive values
         assertEquals(rawEntries.size, devClient.size)
         val channelDev = devClient.first { it.id == 1L }.message
         assertTrue(channelDev.contains("SSH_CHANNEL_OPEN"))
         assertTrue(channelDev.contains("win=2097152"))
         assertFalse(channelDev.contains("203.0.113.44"))
 
-        val authDev = devClient.first { it.id == 3L }.message
+        // Safe SSH algorithm identifiers must NOT be stripped by @/domain regex in Client DEV
+        assertEquals("Key exchange algorithm: curve25519-sha256@libssh.org", devClient.first { it.id == 8L }.message)
+        assertEquals("Using algorithm: aes256-gcm@openssh.com hmac-sha2-256-etm@openssh.com", devClient.first { it.id == 9L }.message)
+        assertEquals("HTTP/1.1 301 -> 200 OK", devClient.first { it.id == 3L }.message)
+
+        val authDev = devClient.first { it.id == 6L }.message
         assertTrue(authDev.contains("win=2097152"))
         assertTrue(authDev.contains("buf=65536"))
         assertFalse(authDev.contains("secret.vip-node.org"))
@@ -134,7 +214,7 @@ class Block1CConsoleModeRobolectricTest {
         assertFalse(authDev.contains("tok_9988"))
         assertTrue(authDev.contains(ClientLogSanitizer.REDACTED_MARKER))
 
-        val catalogDev = devClient.first { it.id == 4L }.message
+        val catalogDev = devClient.first { it.id == 10L }.message
         assertFalse(catalogDev.contains("raw.githubusercontent.com"))
         assertFalse(catalogDev.contains("ghp_abc123"))
         assertFalse(catalogDev.contains("my_secret_bearer"))
@@ -142,7 +222,7 @@ class Block1CConsoleModeRobolectricTest {
 
         // Admin DEV retains host/IP telemetry
         val devAdmin = ConsoleLogProjector.projectLogs(rawEntries, ConsoleLogMode.DEV, isAdminMode = true)
-        assertTrue(devAdmin.first { it.id == 5L }.message.contains("198.51.100.77:443"))
+        assertTrue(devAdmin.first { it.id == 11L }.message.contains("198.51.100.77:443"))
 
         // Incremental cache returns matching results and reacts to mode switches cleanly
         val cache = IncrementalLogProjectionCache()
@@ -151,7 +231,7 @@ class Block1CConsoleModeRobolectricTest {
     }
 
     @Test
-    fun `client sanitization holds across UI, Copy, and Export in both SIMPLE and DEV for Dashboard and Diagnostics`() {
+    fun `client sanitization holds across UI, Copy, and Export with unified 6-line terminal header`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val appShadow = shadowOf(ApplicationProvider.getApplicationContext<Application>())
@@ -165,13 +245,15 @@ class Block1CConsoleModeRobolectricTest {
         )
         val header = ConsoleSessionHeader(
             sessionTimestampMillis = 1_700_000_000_000L,
-            appVersionLabel = "v1.0.0 · Client",
-            deviceLabel = "Samsung Galaxy A54 · Android 14",
+            appVersionLabel = "v1.0.0 (1) · Client",
+            deviceLabel = "samsung SM-A546E · Android 14",
+            hardwareLabel = "samsung (SM-A546E)",
+            androidOsLabel = "Android 14 API-34",
             networkTransportLabel = "Wi-Fi",
             carrierName = null,
             physicalIpAddress = "192.168.1.45",
             tunIpAddress = null,
-            connectionStateLabel = "Inactivo"
+            connectionStateLabel = "DESCONECTADO"
         )
         val profile = TunnelProfile(id = "p1", name = "Nodo 1", protocol = TunnelProtocol.SSH, host = "hidden.origin.net", port = 443)
 
@@ -220,19 +302,28 @@ class Block1CConsoleModeRobolectricTest {
             }
         }
 
-        // Verify SIMPLE UI hides secrets and shows persistent header + IPs
+        // Verify SIMPLE UI shows the exact 6-line persistent header and hides secrets
         composeRule.onNodeWithTag("dashboard_log_session_header").assertIsDisplayed()
-        assertTrue(composeRule.onAllNodesWithText("IP física: 192.168.1.45 · IP TUN: No disponible", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("AIO Tunnel VPN v1.0.0 (1)", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("running on samsung (SM-A546E)", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Android 14 API-34", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Local IP 192.168.1.45", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("DESCONECTADO", substring = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeRule.onAllNodesWithText("jump.secret-host.io", substring = true).fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("topsecretpass", substring = true).fetchSemanticsNodes().isEmpty())
 
-        // Verify SIMPLE Copy & Export
+        // Verify SIMPLE Copy & Export use exact same header and clean lines (no [tag] prefix)
         composeRule.onNodeWithTag("dashboard_log_copy_button").performClick()
         composeRule.waitForIdle()
         val copiedSimple = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-        assertTrue(copiedSimple.contains("Modo de consola: Sencillo"))
-        assertTrue(copiedSimple.contains("IP física: 192.168.1.45"))
-        assertTrue(copiedSimple.contains("IP TUN: No disponible"))
+        assertTrue(copiedSimple.contains("AIO Tunnel VPN v1.0.0 (1)"))
+        assertTrue(copiedSimple.contains("running on samsung (SM-A546E)"))
+        assertTrue(copiedSimple.contains("Android 14 API-34"))
+        assertTrue(copiedSimple.contains("Wi-Fi"))
+        assertTrue(copiedSimple.contains("Local IP 192.168.1.45"))
+        assertTrue(copiedSimple.contains("DESCONECTADO"))
+        assertFalse(copiedSimple.contains("IP TUN"))
+        assertFalse(copiedSimple.contains("[Túnel]"))
         assertNoLeaks(copiedSimple)
 
         composeRule.onNodeWithTag("dashboard_log_export_button").performClick()
@@ -253,7 +344,6 @@ class Block1CConsoleModeRobolectricTest {
         composeRule.onNodeWithTag("dashboard_log_copy_button").performClick()
         composeRule.waitForIdle()
         val copiedDev = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-        assertTrue(copiedDev.contains("Modo de consola: Dev"))
         assertTrue(copiedDev.contains("INFO/"))
         assertNoLeaks(copiedDev)
 
@@ -281,13 +371,15 @@ class Block1CConsoleModeRobolectricTest {
         var mode by mutableStateOf(ConsoleLogMode.SIMPLE)
         val header = ConsoleSessionHeader(
             sessionTimestampMillis = 1_700_000_000_000L,
-            appVersionLabel = "v1.0.0 · Client",
+            appVersionLabel = "v1.0.0 (1) · Client",
             deviceLabel = "Pixel · Android 14",
-            networkTransportLabel = "Móvil 4G",
+            hardwareLabel = "Google (Pixel)",
+            androidOsLabel = "Android 14 API-34",
+            networkTransportLabel = "4G",
             carrierName = "OperadoraDemo",
             physicalIpAddress = "10.0.0.15",
             tunIpAddress = null,
-            connectionStateLabel = "Inactivo"
+            connectionStateLabel = "DESCONECTADO"
         )
 
         composeRule.setContent {
@@ -311,6 +403,7 @@ class Block1CConsoleModeRobolectricTest {
 
         // Session header visible initially
         composeRule.onNodeWithTag("console_session_header").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("OperadoraDemo / 4G", substring = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeRule.onAllNodesWithText("Sesión SSH activa", substring = true).fetchSemanticsNodes().isNotEmpty())
         // DEBUG entry hidden in SIMPLE mode
         assertTrue(composeRule.onAllNodesWithText("SSH_CHANNEL_OPEN", substring = true).fetchSemanticsNodes().isEmpty())
@@ -330,9 +423,10 @@ class Block1CConsoleModeRobolectricTest {
         composeRule.onNodeWithTag("console_copy_button").performClick()
         composeRule.waitForIdle()
         val copiedAfterClear = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-        assertTrue(copiedAfterClear.contains("=== SESIÓN AIO TUNNEL ==="))
-        assertTrue(copiedAfterClear.contains("IP física: 10.0.0.15"))
-        assertTrue(copiedAfterClear.contains("IP TUN: No disponible"))
+        assertTrue(copiedAfterClear.contains("AIO Tunnel VPN v1.0.0 (1)"))
+        assertTrue(copiedAfterClear.contains("OperadoraDemo / 4G"))
+        assertTrue(copiedAfterClear.contains("Local IP 10.0.0.15"))
+        assertFalse(copiedAfterClear.contains("IP TUN"))
     }
 
     @Test
@@ -363,7 +457,7 @@ class Block1CConsoleModeRobolectricTest {
     }
 
     @Test
-    fun `auth failures are excluded from 6-failure counter and 6 recoverable failures show banner once per sequence`() {
+    fun `auth failures project Servidor vencido in SIMPLE and DEV, trigger immediate banner, and stay out of 6-failure counter`() {
         val authSequenceLogs = listOf(
             LogEntry(1L, 1000L, LogLevel.INFO, "Conn", "EXPLICIT_CONNECT epoch=1 profile=Test"),
             LogEntry(2L, 1100L, LogLevel.ERROR, "SSH", "Error estableciendo túnel SSH"),
@@ -375,18 +469,21 @@ class Block1CConsoleModeRobolectricTest {
         )
         val authEval = ConsoleLogProjector.evaluateFailures(
             rawLogs = authSequenceLogs,
-            connectionState = ConnectionState.Error("Auth fail"),
+            connectionState = ConnectionState.Error(ConsoleLogProjector.SERVER_EXPIRED_MESSAGE, recoverable = false),
             readOnlyCoordinatorFailures = 0
         )
         assertTrue(authEval.lastFailureWasAuth)
         assertEquals(0, authEval.consecutiveRecoverableFailures)
-        assertFalse(authEval.shouldSuggestReport)
-        assertEquals(
-            ConsoleFailureCategory.AUTH_FAILURE,
-            ConsoleLogProjector.projectEntry(authSequenceLogs[3], ConsoleLogMode.SIMPLE, isAdminMode = false)?.failureCategory
-        )
-        val projectedAuthMsg = ConsoleLogProjector.projectEntry(authSequenceLogs[3], ConsoleLogMode.SIMPLE, isAdminMode = false)?.message.orEmpty()
-        assertTrue(projectedAuthMsg.contains("autenticación", ignoreCase = true))
+        assertTrue("Auth expiration must immediately trigger suggestion banner", authEval.shouldSuggestReport)
+
+        listOf(3, 4, 5, 6).forEach { idx ->
+            val simpleProj = ConsoleLogProjector.projectEntry(authSequenceLogs[idx], ConsoleLogMode.SIMPLE, isAdminMode = false)
+            val devProj = ConsoleLogProjector.projectEntry(authSequenceLogs[idx], ConsoleLogMode.DEV, isAdminMode = true)
+            assertEquals(ConsoleFailureCategory.AUTH_FAILURE, simpleProj?.failureCategory)
+            assertEquals(ConsoleLogProjector.SERVER_EXPIRED_MESSAGE, simpleProj?.message)
+            assertEquals(ConsoleFailureCategory.AUTH_FAILURE, devProj?.failureCategory)
+            assertEquals(ConsoleLogProjector.SERVER_EXPIRED_MESSAGE, devProj?.message)
+        }
 
         // Ensure engine error + RECONNECT_ATTEMPT_FAILED in the same cycle counts once (not twice!)
         val fiveAttemptsLogs = mutableListOf(
@@ -411,7 +508,7 @@ class Block1CConsoleModeRobolectricTest {
         assertTrue(sixEval.shouldSuggestReport)
         assertEquals("epoch_2", sixEval.sequenceKey)
 
-        // Connected resets immediately
+        // CONECTADO / Connected resets immediately
         val connectedEval = ConsoleLogProjector.evaluateFailures(
             rawLogs = sixAttemptsLogs,
             connectionState = ConnectionState.Connected("id1", "Test", TunnelProtocol.SSH, "1.1.1.1:22", connectedSinceMillis = 5000L)
@@ -431,6 +528,91 @@ class Block1CConsoleModeRobolectricTest {
     }
 
     @Test
+    fun `auth failure triggers immediate non-recoverable cutoff in ReconnectCoordinator and ConnectionManager with zero retries`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            var lastState: ConnectionState = ConnectionState.Disconnected
+            var watchdogStopped = false
+            val coordinator = ReconnectCoordinator(
+                scope = scope,
+                delayFn = { /* no-op */ },
+                jitterProvider = { 0L },
+                hasValidConnectivity = { true },
+                shouldAutoReconnect = { true },
+                onStateUpdate = { lastState = it },
+                onStopWatchdog = { watchdogStopped = true }
+            )
+
+            var executorCalls = 0
+            coordinator.registerExecutor { _, _, _, _, _ ->
+                executorCalls++
+                ReconnectOutcome.Failed(ReconnectCoordinator.SERVER_EXPIRED_MESSAGE, recoverable = false)
+            }
+
+            coordinator.onExplicitConnect("p1", "ServerVIP")
+            coordinator.requestReconnect(
+                reason = ReconnectReason.TRANSPORT_DEAD,
+                expectedEpoch = coordinator.currentEpoch,
+                profileId = "p1",
+                profileName = "ServerVIP"
+            )
+
+            assertEquals(1, executorCalls)
+            assertFalse(coordinator.isReconnecting)
+            assertFalse(coordinator.isAwaitingNetworkResume)
+            assertEquals(0, coordinator.currentConsecutiveFailures)
+            assertTrue(watchdogStopped)
+            assertEquals(
+                ConnectionState.Error(ReconnectCoordinator.SERVER_EXPIRED_MESSAGE, recoverable = false),
+                lastState
+            )
+
+            // Also verify throwing SshAuthenticationExpiredException aborts immediately
+            executorCalls = 0
+            coordinator.registerExecutor { _, _, _, _, _ ->
+                executorCalls++
+                throw SshAuthenticationExpiredException(cause = RuntimeException("Auth fail"))
+            }
+            coordinator.onExplicitConnect("p1", "ServerVIP")
+            coordinator.requestReconnect(
+                reason = ReconnectReason.TRANSPORT_DEAD,
+                expectedEpoch = coordinator.currentEpoch,
+                profileId = "p1",
+                profileName = "ServerVIP"
+            )
+            assertEquals(1, executorCalls)
+            assertEquals(
+                ConnectionState.Error(ReconnectCoordinator.SERVER_EXPIRED_MESSAGE, recoverable = false),
+                lastState
+            )
+
+            // Verify ConnectionManager stops immediately without scheduling reconnects on auth failure
+            val connMgr = ConnectionManager(context)
+            connMgr.handleUnexpectedDisconnectOrFailure(
+                profileId = "p1",
+                profileName = "ServerVIP",
+                reason = "USERAUTH fail",
+                expectedEpoch = connMgr.reconnectCoordinator.currentEpoch,
+                initialFailure = true,
+                reconnectReason = ReconnectReason.CONNECTION_FAILED,
+                recoverable = false
+            )
+            assertFalse(connMgr.reconnectCoordinator.isReconnecting)
+            assertEquals(0, connMgr.reconnectCoordinator.currentConsecutiveFailures)
+            assertEquals(
+                ConnectionState.Error(ReconnectCoordinator.SERVER_EXPIRED_MESSAGE, recoverable = false),
+                connMgr.connectionState.value
+            )
+            assertTrue(SshTunnelEngine.isAuthenticationFailure(SshAuthenticationExpiredException()))
+            assertTrue(SshTunnelEngine.isAuthenticationFailure(RuntimeException("Permission denied (publickey)")))
+            assertFalse(SshTunnelEngine.isAuthenticationFailure(RuntimeException("SocketTimeoutException: connect timed out")))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun `mainViewModel manages 6-failure banner dismissal per sequence, resets on new session, and survives log clear`() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<AioTunnelApplication>()
         val vm = MainViewModel(app)
@@ -446,7 +628,6 @@ class Block1CConsoleModeRobolectricTest {
             AppLogger.warn("Reconn", "RECONNECT_ATTEMPT_FAILED attempt=$i reason=connect timed out")
         }
 
-        // Wait briefly for Dispatchers.Default + MainLooper flow collection
         var appeared = false
         repeat(40) {
             mainLooperShadow.idle()
@@ -499,7 +680,110 @@ class Block1CConsoleModeRobolectricTest {
     }
 
     @Test
-    fun `banner UI dismissal hides banner and local environment reader returns null tun ip when unverifiable`() {
+    fun `terminal text formatter highlights valid IPs green underlined, 200 OK and CONECTADO green, retries amber, never DESCONECTADO or redacted`() {
+        val tsColor = Color.Gray
+        val baseColor = Color.White
+        val green = TerminalTextFormatter.DarkGreenHighlight
+        val amber = TerminalTextFormatter.DarkAmberHighlight
+
+        val ipAnnotated = TerminalTextFormatter.formatTerminalLine(
+            timestamp = "12:34:56",
+            body = "Local IP 192.168.1.45",
+            timestampColor = tsColor,
+            baseColor = baseColor,
+            greenColor = green,
+            amberColor = amber
+        )
+        assertTrue(
+            ipAnnotated.spanStyles.any {
+                it.item.color == green &&
+                    it.item.textDecoration == TextDecoration.Underline &&
+                    ipAnnotated.text.substring(it.start, it.end) == "192.168.1.45"
+            }
+        )
+
+        val okAnnotated = TerminalTextFormatter.formatTerminalLine(
+            timestamp = "12:34:57",
+            body = "Conectando... 200 OK",
+            timestampColor = tsColor,
+            baseColor = baseColor,
+            greenColor = green,
+            amberColor = amber
+        )
+        assertTrue(
+            okAnnotated.spanStyles.any {
+                it.item.color == green &&
+                    okAnnotated.text.substring(it.start, it.end) == "200 OK"
+            }
+        )
+
+        val retryAnnotated = TerminalTextFormatter.formatTerminalLine(
+            timestamp = "12:34:58",
+            body = "Intentando... (intento 2)",
+            timestampColor = tsColor,
+            baseColor = baseColor,
+            greenColor = green,
+            amberColor = amber
+        )
+        assertTrue(
+            retryAnnotated.spanStyles.any {
+                it.item.color == amber &&
+                    retryAnnotated.text.substring(it.start, it.end) == "Intentando... (intento 2)"
+            }
+        )
+
+        val disconnectedAnnotated = TerminalTextFormatter.formatTerminalLine(
+            timestamp = "12:34:59",
+            body = "DESCONECTADO",
+            timestampColor = tsColor,
+            baseColor = baseColor,
+            greenColor = green,
+            amberColor = amber
+        )
+        assertFalse(disconnectedAnnotated.spanStyles.any { it.item.color == green })
+
+        val redactedAnnotated = TerminalTextFormatter.formatTerminalLine(
+            timestamp = "12:35:00",
+            body = "Error conectando hacia ${ClientLogSanitizer.REDACTED_MARKER}",
+            timestampColor = tsColor,
+            baseColor = baseColor,
+            greenColor = green,
+            amberColor = amber
+        )
+        assertFalse(redactedAnnotated.spanStyles.any { it.item.color == green })
+    }
+
+    @Test
+    fun `session header formats separate IP TUN only when verifiable and banner shows auth expiration message`() {
+        val headerWithTun = ConsoleSessionHeader(
+            sessionTimestampMillis = 1_700_000_000_000L,
+            appVersionLabel = "v1.0.0 (1) · Client",
+            hardwareLabel = "samsung (SM-A546E)",
+            androidOsLabel = "Android 14 API-34",
+            networkTransportLabel = "5G",
+            carrierName = "Claro",
+            physicalIpAddress = "10.12.0.4",
+            tunIpAddress = "10.89.0.2",
+            connectionStateLabel = "CONECTADO"
+        )
+        val linesWithTun = headerWithTun.toTerminalHeaderLines()
+        assertEquals(7, linesWithTun.size)
+        assertTrue(linesWithTun.any { it.endsWith("Local IP 10.12.0.4") })
+        assertTrue(linesWithTun.any { it.endsWith("IP TUN 10.89.0.2") })
+        assertTrue(linesWithTun.any { it.endsWith("CONECTADO") })
+
+        val headerAttemptNoCarrier = headerWithTun.copy(
+            carrierName = null,
+            networkTransportLabel = "Wi-Fi",
+            tunIpAddress = null,
+            connectionStateLabel = "INTENTANDO",
+            attemptCount = 4
+        )
+        val linesAttempt = headerAttemptNoCarrier.toTerminalHeaderLines()
+        assertEquals(6, linesAttempt.size)
+        assertTrue(linesAttempt.any { it.endsWith("] Wi-Fi") })
+        assertTrue(linesAttempt.any { it.endsWith("INTENTANDO (intento 4)") })
+
         val context = ApplicationProvider.getApplicationContext<Context>()
         val snap = ConsoleEnvironmentReader.readSnapshot(context, ConnectionState.Disconnected, isAdminMode = false)
         assertNull(snap.tunIpAddress)
@@ -509,7 +793,7 @@ class Block1CConsoleModeRobolectricTest {
         composeRule.setContent {
             AioTunnelTheme {
                 DashboardScreen(
-                    connectionState = ConnectionState.Disconnected,
+                    connectionState = ConnectionState.Error(ConsoleLogProjector.SERVER_EXPIRED_MESSAGE, recoverable = false),
                     profiles = emptyList(),
                     selectedProfile = null,
                     sessionDurationSeconds = 0L,
@@ -523,6 +807,7 @@ class Block1CConsoleModeRobolectricTest {
                     onDismissError = {},
                     isAdminMode = false,
                     showSixFailureBanner = bannerVisible,
+                    isAuthFailureBanner = true,
                     onDismissSixFailureBanner = { bannerVisible = false }
                 )
             }
@@ -531,6 +816,10 @@ class Block1CConsoleModeRobolectricTest {
         composeRule.onNodeWithTag("dashboard_tab_log").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("dashboard_log_six_failure_banner").assertIsDisplayed()
+        assertTrue(
+            composeRule.onAllNodesWithText("Este servidor venció o dejó de funcionar", substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        )
         composeRule.onNodeWithTag("dashboard_log_six_failure_dismiss_button").performClick()
         composeRule.waitForIdle()
         assertTrue(composeRule.onAllNodesWithTag("dashboard_log_six_failure_banner").fetchSemanticsNodes().isEmpty())

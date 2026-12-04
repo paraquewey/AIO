@@ -419,6 +419,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                      val projectedLogs by viewModel.projectedConsoleLogs.collectAsStateWithLifecycle()
                                      val sessionHeader by viewModel.consoleSessionHeader.collectAsStateWithLifecycle()
                                      val showSixFailureBanner by viewModel.showSixFailureBanner.collectAsStateWithLifecycle()
+                                     val failureEval by viewModel.consoleFailureEvaluation.collectAsStateWithLifecycle()
                                      DashboardScreen(
                                          connectionState = connectionState,
                                          profiles = profiles,
@@ -442,6 +443,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                          consoleLogMode = settings.consoleLogMode,
                                          consoleSessionHeader = sessionHeader,
                                          showSixFailureBanner = showSixFailureBanner,
+                                         isAuthFailureBanner = failureEval.lastFailureWasAuth,
                                          onConsoleLogModeChange = { mode -> viewModel.setConsoleLogMode(mode) },
                                          onDismissSixFailureBanner = { viewModel.dismissSixFailureBanner() },
                                          onClearLogs = { viewModel.clearLogs() },
@@ -529,6 +531,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                     val projectedLogs by viewModel.projectedConsoleLogs.collectAsStateWithLifecycle()
                                     val sessionHeader by viewModel.consoleSessionHeader.collectAsStateWithLifecycle()
                                     val showSixFailureBanner by viewModel.showSixFailureBanner.collectAsStateWithLifecycle()
+                                    val failureEval by viewModel.consoleFailureEvaluation.collectAsStateWithLifecycle()
                                     val knownHosts by viewModel.knownHostKeys.collectAsStateWithLifecycle()
                                     LaunchedEffect(Unit) {
                                         viewModel.refreshConsoleSessionHeader()
@@ -548,6 +551,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         consoleLogMode = settings.consoleLogMode,
                                         consoleSessionHeader = sessionHeader,
                                         showSixFailureBanner = showSixFailureBanner,
+                                        isAuthFailureBanner = failureEval.lastFailureWasAuth,
                                         onConsoleLogModeChange = { mode -> viewModel.setConsoleLogMode(mode) },
                                         onDismissSixFailureBanner = { viewModel.dismissSixFailureBanner() },
                                         onSwitchServer = {

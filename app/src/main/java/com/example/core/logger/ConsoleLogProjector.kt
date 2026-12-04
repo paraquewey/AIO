@@ -51,34 +51,63 @@ data class ConsoleSessionHeader(
     val carrierName: String? = null,
     val physicalIpAddress: String? = null,
     val tunIpAddress: String? = null,
-    val connectionStateLabel: String = "Inactivo",
-    val attemptCount: Int = 0
+    val connectionStateLabel: String = "DESCONECTADO",
+    val attemptCount: Int = 0,
+    val hardwareLabel: String = "",
+    val androidOsLabel: String = ""
 ) {
-    fun toExportLines(locale: Locale = Locale.getDefault()): List<String> {
-        val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", locale)
-        val networkLine = buildString {
-            append(networkTransportLabel)
-            if (!carrierName.isNullOrBlank()) {
-                append(" · Operadora: ")
-                append(carrierName)
+    fun toTerminalHeaderLines(locale: Locale = Locale.getDefault()): List<String> {
+        val ts = SimpleDateFormat("HH:mm:ss", locale).format(Date(sessionTimestampMillis))
+        val versionPart = formatTerminalVersion(appVersionLabel)
+        val hwPart = hardwareLabel.takeIf { it.isNotBlank() }
+            ?: deviceLabel.substringBefore(" · ").trim().ifBlank { "Dispositivo Android" }
+        val osPart = androidOsLabel.takeIf { it.isNotBlank() }
+            ?: deviceLabel.substringAfter(" · ", "").trim().takeIf { it.startsWith("Android", ignoreCase = true) }
+            ?: "Android ${Build.VERSION.RELEASE.orEmpty().ifBlank { "?" }} API-${Build.VERSION.SDK_INT}"
+        val netPart = if (!carrierName.isNullOrBlank()) {
+            "$carrierName / $networkTransportLabel"
+        } else {
+            networkTransportLabel
+        }
+        val statePart = formatTerminalStateLabel(connectionStateLabel, attemptCount)
+        val lines = mutableListOf(
+            "[$ts] AIO Tunnel VPN $versionPart",
+            "[$ts] running on $hwPart",
+            "[$ts] $osPart",
+            "[$ts] $netPart",
+            "[$ts] Local IP ${physicalIpAddress ?: "No disponible"}"
+        )
+        if (!tunIpAddress.isNullOrBlank()) {
+            lines.add("[$ts] IP TUN $tunIpAddress")
+        }
+        lines.add("[$ts] $statePart")
+        return lines
+    }
+
+    fun toExportLines(locale: Locale = Locale.getDefault()): List<String> =
+        toTerminalHeaderLines(locale)
+
+    companion object {
+        private fun formatTerminalVersion(raw: String): String {
+            val cleaned = raw.substringBefore(" · ").trim()
+            return if (cleaned.isNotBlank()) {
+                cleaned
+            } else {
+                "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
             }
         }
-        val stateLine = if (attemptCount > 0) {
-            "$connectionStateLabel (intento #$attemptCount)"
-        } else {
-            connectionStateLabel
+
+        private fun formatTerminalStateLabel(rawLabel: String, attemptCount: Int): String {
+            val upper = rawLabel.trim().uppercase(Locale.ROOT)
+            return when {
+                upper == "CONECTADO" -> "CONECTADO"
+                upper == "INTENTANDO" || upper == "PREPARANDO" || upper == "CONECTANDO" || upper == "RECONECTANDO" -> {
+                    val attempt = attemptCount.coerceAtLeast(1)
+                    "INTENTANDO (intento $attempt)"
+                }
+                else -> "DESCONECTADO"
+            }
         }
-        return listOf(
-            "=== SESIÓN AIO TUNNEL ===",
-            "Fecha/Hora: ${dateFormat.format(Date(sessionTimestampMillis))}",
-            "Versión: ${appVersionLabel.ifBlank { "No disponible" }}",
-            "Dispositivo: ${deviceLabel.ifBlank { "No disponible" }}",
-            "Red: $networkLine",
-            "IP física: ${physicalIpAddress ?: "No disponible"}",
-            "IP TUN: ${tunIpAddress ?: "No disponible"}",
-            "Estado: $stateLine",
-            "========================="
-        )
     }
 }
 
@@ -94,6 +123,8 @@ object ConsoleEnvironmentReader {
     data class Snapshot(
         val appVersionLabel: String,
         val deviceLabel: String,
+        val hardwareLabel: String,
+        val androidOsLabel: String,
         val networkTransportLabel: String,
         val carrierName: String?,
         val physicalIpAddress: String?,
@@ -107,11 +138,17 @@ object ConsoleEnvironmentReader {
     ): Snapshot {
         val edition = if (isAdminMode) "Admin" else "Client"
         val appVersion = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · $edition"
+        val manufacturer = Build.MANUFACTURER.orEmpty()
+        val model = Build.MODEL.orEmpty()
+        val androidRelease = Build.VERSION.RELEASE.orEmpty()
+        val sdkInt = Build.VERSION.SDK_INT
         val deviceLabel = formatDeviceLabel(
-            manufacturer = Build.MANUFACTURER.orEmpty(),
-            model = Build.MODEL.orEmpty(),
-            androidRelease = Build.VERSION.RELEASE.orEmpty()
+            manufacturer = manufacturer,
+            model = model,
+            androidRelease = androidRelease
         )
+        val hardwareLabel = formatHardwareLabel(manufacturer, model)
+        val androidOsLabel = formatAndroidOsLabel(androidRelease, sdkInt)
         val (transportLabel, carrierName) = readPhysicalTransportAndCarrier(context)
         val physicalIp = LocalNetworkHelper.getPrimaryShareIp()
         val tunIp = if (connectionState.isActiveOrTransitioning) {
@@ -122,11 +159,35 @@ object ConsoleEnvironmentReader {
         return Snapshot(
             appVersionLabel = appVersion,
             deviceLabel = deviceLabel,
+            hardwareLabel = hardwareLabel,
+            androidOsLabel = androidOsLabel,
             networkTransportLabel = transportLabel,
             carrierName = carrierName,
             physicalIpAddress = physicalIp,
             tunIpAddress = tunIp
         )
+    }
+
+    internal fun formatHardwareLabel(
+        manufacturer: String,
+        model: String
+    ): String {
+        val cleanMfg = manufacturer.trim()
+        val cleanModel = model.trim()
+        return when {
+            cleanMfg.isEmpty() && cleanModel.isEmpty() -> "Android Device"
+            cleanMfg.isEmpty() -> cleanModel
+            cleanModel.isEmpty() -> cleanMfg
+            else -> "$cleanMfg ($cleanModel)"
+        }
+    }
+
+    internal fun formatAndroidOsLabel(
+        androidRelease: String,
+        sdkInt: Int
+    ): String {
+        val rel = androidRelease.trim().ifEmpty { "?" }
+        return "Android $rel API-$sdkInt"
     }
 
     internal fun formatDeviceLabel(
@@ -153,6 +214,7 @@ object ConsoleEnvironmentReader {
         val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
         val rawOperator = runCatching {
             tm?.networkOperatorName?.trim()?.takeIf { it.isNotBlank() }
+                ?: tm?.simOperatorName?.trim()?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
         if (cm == null) {
@@ -194,7 +256,7 @@ object ConsoleEnvironmentReader {
                 "Wi-Fi" to rawOperator
             selectedCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
                 val gen = detectCellularGen(tm)
-                "Móvil $gen" to rawOperator
+                gen to rawOperator
             }
             else -> "Red activa" to rawOperator
         }
@@ -202,7 +264,7 @@ object ConsoleEnvironmentReader {
 
     @Suppress("DEPRECATION")
     private fun detectCellularGen(tm: TelephonyManager?): String {
-        if (tm == null) return "Red"
+        if (tm == null) return "Datos móviles"
         val networkType = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) tm.dataNetworkType else tm.networkType
         }.getOrDefault(TelephonyManager.NETWORK_TYPE_UNKNOWN)
@@ -222,7 +284,7 @@ object ConsoleEnvironmentReader {
             TelephonyManager.NETWORK_TYPE_GPRS,
             TelephonyManager.NETWORK_TYPE_1xRTT,
             TelephonyManager.NETWORK_TYPE_CDMA -> "2G"
-            else -> "Datos"
+            else -> "Datos móviles"
         }
     }
 
@@ -277,7 +339,18 @@ object ConsoleLogProjector {
     private val epochRegex = Regex("""\bepoch=(\d+)\b""")
     private val reasonRegex = Regex("""\breason=(.+)$""")
 
+    private val httpAutoReplaceRegex = Regex(
+        """^(HTTP/1\.[01]\s+\d{3})\s+recibido\s*->\s*Auto-Replace a 200 OK$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val httpDirectTransitionRegex = Regex(
+        """^HTTP/1\.[01]\s+\d{3}\s*->\s*200 OK$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val connectedExactWordRegex = Regex("""\bCONECTADO\b""")
+
     private val authFailureKeywords = listOf(
+        "servidor vencido",
         "auth fail",
         "userauth fail",
         "auth cancel",
@@ -288,8 +361,7 @@ object ConsoleLogProjector {
         "invalid password",
         "credenciales incorrectas",
         "credenciales inválidas",
-        "clave privada rechazada",
-        "publickey"
+        "clave privada rechazada"
     )
 
     private val hostKeyFailureKeywords = listOf(
@@ -330,6 +402,9 @@ object ConsoleLogProjector {
         "STALE_STALL_IGNORED",
         "RECONNECT_SINGLE_FLIGHT_DEDUP",
         "RECONNECT_IGNORED_USER_STOPPED",
+        "RECONNECT_ABORTED_NON_RECOVERABLE",
+        "Ejecutando reconexión",
+        "Payload SSH/WS aceptado",
         "AioTunnel VPN inicializado",
         "Ajuste manual",
         "Plano de datos TUN activo",
@@ -396,6 +471,17 @@ object ConsoleLogProjector {
         return ConsoleFailureCategory.NONE
     }
 
+    private fun normalizeHttpHandshakeLine(msg: String): String? {
+        val trimmed = msg.trim()
+        httpAutoReplaceRegex.matchEntire(trimmed)?.let { m ->
+            return "${m.groupValues[1].replace(Regex("\\s+"), " ")} -> 200 OK"
+        }
+        if (httpDirectTransitionRegex.matches(trimmed)) {
+            return trimmed
+        }
+        return null
+    }
+
     /**
      * Stage 2: SIMPLE mode projection from an already security-sanitized LogEntry.
      * Filters internal noise and translates milestones into actionable Spanish while
@@ -418,7 +504,7 @@ object ConsoleLogProjector {
                 timestampMillis = sanitizedEntry.timestampMillis,
                 level = LogLevel.ERROR,
                 tag = "Auth",
-                message = "Error de autenticación en el servidor. Verifica tus credenciales o clave de acceso.",
+                message = SERVER_EXPIRED_MESSAGE,
                 tone = ProjectedLogTone.ERROR,
                 failureCategory = ConsoleFailureCategory.AUTH_FAILURE
             )
@@ -436,7 +522,33 @@ object ConsoleLogProjector {
             )
         }
 
+        normalizeHttpHandshakeLine(msg)?.let { normalizedHttp ->
+            return ProjectedLogEntry(
+                id = sanitizedEntry.id,
+                timestampMillis = sanitizedEntry.timestampMillis,
+                level = LogLevel.INFO,
+                tag = "HTTP",
+                message = normalizedHttp,
+                tone = ProjectedLogTone.SUCCESS,
+                failureCategory = failureCategory
+            )
+        }
+
         val (friendlyTag, friendlyMsg, tone) = when {
+            msg.equals("Conectando... 200 OK", ignoreCase = true) ->
+                Triple("HTTP", "Conectando... 200 OK", ProjectedLogTone.SUCCESS)
+
+            msg.equals("Iniciando sesión SSH", ignoreCase = true) ->
+                Triple("SSH", "Iniciando sesión SSH", ProjectedLogTone.INFO)
+
+            msg.startsWith("Finger Print:", ignoreCase = true) ||
+                msg.startsWith("Key exchange algorithm:", ignoreCase = true) ||
+                msg.startsWith("Using algorithm:", ignoreCase = true) ->
+                Triple("SSH", msg, ProjectedLogTone.INFO)
+
+            msg.equals("CONECTADO", ignoreCase = true) ->
+                Triple("VPN", "CONECTADO", ProjectedLogTone.SUCCESS)
+
             msg.startsWith("Solicitando inicio de AioVpnService", ignoreCase = true) ||
                 msg.equals("Iniciando túnel...", ignoreCase = true) ->
                 Triple("Túnel", "Iniciando túnel...", ProjectedLogTone.INFO)
@@ -450,9 +562,7 @@ object ConsoleLogProjector {
             msg.startsWith("Autenticando sesión SSH", ignoreCase = true) ->
                 Triple("SSH", "Autenticando sesión SSH...", ProjectedLogTone.INFO)
 
-            msg.startsWith("Payload SSH/WS aceptado", ignoreCase = true) ||
-                msg.startsWith("Handshake payload completado", ignoreCase = true) ||
-                msg.contains("Auto-Replace a 200 OK", ignoreCase = true) ->
+            msg.startsWith("Handshake payload completado", ignoreCase = true) ->
                 Triple("Transporte", "Handshake completado", ProjectedLogTone.SUCCESS)
 
             msg.startsWith("Sesión SSH establecida", ignoreCase = true) ||
@@ -482,14 +592,13 @@ object ConsoleLogProjector {
                 Triple("Reconexión", "Conexión restablecida", ProjectedLogTone.SUCCESS)
 
             msg.startsWith("RECONNECT_BACKOFF", ignoreCase = true) ||
-                msg.startsWith("RECONNECT_IMMEDIATE", ignoreCase = true) ||
-                msg.startsWith("Ejecutando reconexión", ignoreCase = true) -> {
+                msg.startsWith("RECONNECT_IMMEDIATE", ignoreCase = true) -> {
                 val attempt = attemptRegex.find(msg)?.groupValues?.getOrNull(1)
                     ?: Regex("""#(\d+)""").find(msg)?.groupValues?.getOrNull(1)
                 val label = if (attempt != null) {
-                    "Reconectando túnel (intento #$attempt)..."
+                    "Intentando... (intento $attempt)"
                 } else {
-                    "Reconectando túnel..."
+                    "Intentando..."
                 }
                 Triple("Reconexión", label, ProjectedLogTone.WARN)
             }
@@ -558,15 +667,35 @@ object ConsoleLogProjector {
     fun projectDev(
         sanitizedEntry: LogEntry,
         failureCategory: ConsoleFailureCategory = classifyFailure(sanitizedEntry.message, sanitizedEntry.level)
-    ): ProjectedLogEntry = ProjectedLogEntry(
-        id = sanitizedEntry.id,
-        timestampMillis = sanitizedEntry.timestampMillis,
-        level = sanitizedEntry.level,
-        tag = sanitizedEntry.tag,
-        message = sanitizedEntry.message,
-        tone = classifyTone(sanitizedEntry),
-        failureCategory = failureCategory
-    )
+    ): ProjectedLogEntry {
+        if (failureCategory == ConsoleFailureCategory.AUTH_FAILURE) {
+            return ProjectedLogEntry(
+                id = sanitizedEntry.id,
+                timestampMillis = sanitizedEntry.timestampMillis,
+                level = LogLevel.ERROR,
+                tag = sanitizedEntry.tag,
+                message = SERVER_EXPIRED_MESSAGE,
+                tone = ProjectedLogTone.ERROR,
+                failureCategory = ConsoleFailureCategory.AUTH_FAILURE
+            )
+        }
+        val normalizedHttp = normalizeHttpHandshakeLine(sanitizedEntry.message)
+        val effectiveMsg = normalizedHttp ?: sanitizedEntry.message
+        val effectiveEntry = if (normalizedHttp != null) {
+            sanitizedEntry.copy(message = normalizedHttp)
+        } else {
+            sanitizedEntry
+        }
+        return ProjectedLogEntry(
+            id = effectiveEntry.id,
+            timestampMillis = effectiveEntry.timestampMillis,
+            level = effectiveEntry.level,
+            tag = effectiveEntry.tag,
+            message = effectiveMsg,
+            tone = classifyTone(effectiveEntry),
+            failureCategory = failureCategory
+        )
+    }
 
     private fun translateRecoverableErrorToSpanish(rawOrSanitized: String): String {
         val lower = rawOrSanitized.lowercase(Locale.ROOT)
@@ -593,6 +722,7 @@ object ConsoleLogProjector {
         val msg = entry.message
         return when {
             entry.level == LogLevel.ERROR ||
+                msg.equals(SERVER_EXPIRED_MESSAGE, ignoreCase = true) ||
                 msg.contains("error", ignoreCase = true) ||
                 msg.contains("fallo", ignoreCase = true) ||
                 msg.contains("falló", ignoreCase = true) ||
@@ -602,12 +732,14 @@ object ConsoleLogProjector {
                 msg.contains("revocado", ignoreCase = true) -> ProjectedLogTone.ERROR
 
             entry.level == LogLevel.WARN ||
+                msg.contains("intentando", ignoreCase = true) ||
                 msg.contains("reintento", ignoreCase = true) ||
                 msg.contains("reconex", ignoreCase = true) ||
                 msg.contains("timeout", ignoreCase = true) -> ProjectedLogTone.WARN
 
             msg.contains("HTTP/1.1 101", ignoreCase = true) ||
                 msg.contains("200 OK", ignoreCase = true) ||
+                connectedExactWordRegex.containsMatchIn(msg) ||
                 msg.contains("Sesión SSH establecida", ignoreCase = true) ||
                 msg.contains("Sesión SSH activa", ignoreCase = true) ||
                 msg.contains("Handshake completado", ignoreCase = true) ||
@@ -646,6 +778,7 @@ object ConsoleLogProjector {
                     m.startsWith("Solicitando inicio de AioVpnService", ignoreCase = true) ||
                     m.startsWith("Sesión SSH establecida", ignoreCase = true) ||
                     m.startsWith("Sesión SSH activa", ignoreCase = true) ||
+                    m.equals("CONECTADO", ignoreCase = true) ||
                     m.startsWith("RECONNECT_RESTORED", ignoreCase = true) ||
                     m.startsWith("MANUAL_DISCONNECT", ignoreCase = true)
             if (isSessionReset) {
@@ -757,18 +890,22 @@ object ConsoleLogProjector {
             else -> 0
         }
 
+        val isNonRecoverableError = connectionState is ConnectionState.Error && !connectionState.recoverable
+        val finalAuthFailure = lastFailureWasAuth || isNonRecoverableError
+
         val seqKey = when {
             boundaryEpoch != null -> "epoch_$boundaryEpoch"
             boundaryId > 0L -> "log_$boundaryId"
             connectionState is ConnectionState.Reconnecting -> "reconn_${connectionState.profileName}"
+            isNonRecoverableError -> "auth_error"
             else -> "session_default"
         }
 
         return ConsoleFailureEvaluation(
-            consecutiveRecoverableFailures = effectiveCount,
-            shouldSuggestReport = !lastFailureWasAuth && effectiveCount >= SIX_FAILURE_THRESHOLD,
+            consecutiveRecoverableFailures = if (finalAuthFailure) 0 else effectiveCount,
+            shouldSuggestReport = finalAuthFailure || effectiveCount >= SIX_FAILURE_THRESHOLD,
             sequenceKey = seqKey,
-            lastFailureWasAuth = lastFailureWasAuth
+            lastFailureWasAuth = finalAuthFailure
         )
     }
 
@@ -783,16 +920,15 @@ object ConsoleLogProjector {
         locale: Locale = Locale.getDefault()
     ): String {
         val timeFormat = SimpleDateFormat("HH:mm:ss", locale)
-        val lines = ArrayList<String>(projectedEntries.size + 12)
+        val lines = ArrayList<String>(projectedEntries.size + 10)
         if (sessionHeader != null) {
-            lines.addAll(sessionHeader.toExportLines(locale))
-            lines.add("Modo de consola: ${mode.label}")
+            lines.addAll(sessionHeader.toTerminalHeaderLines(locale))
         }
         for (entry in projectedEntries) {
             val ts = timeFormat.format(Date(entry.timestampMillis))
             lines.add(
                 when (mode) {
-                    ConsoleLogMode.SIMPLE -> "[$ts] [${entry.tag}] ${entry.message}"
+                    ConsoleLogMode.SIMPLE -> "[$ts] ${entry.message}"
                     ConsoleLogMode.DEV -> "[$ts] ${entry.level}/${entry.tag}: ${entry.message}"
                 }
             )
@@ -815,6 +951,7 @@ object ConsoleLogProjector {
     }
 
     const val SIX_FAILURE_THRESHOLD = 6
+    const val SERVER_EXPIRED_MESSAGE = "Servidor vencido..."
 }
 
 /**

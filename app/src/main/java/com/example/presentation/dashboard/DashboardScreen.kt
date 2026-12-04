@@ -109,6 +109,7 @@ fun DashboardScreen(
     consoleLogMode: ConsoleLogMode = ConsoleLogMode.SIMPLE,
     consoleSessionHeader: ConsoleSessionHeader? = null,
     showSixFailureBanner: Boolean = false,
+    isAuthFailureBanner: Boolean = false,
     onConsoleLogModeChange: (ConsoleLogMode) -> Unit = {},
     onDismissSixFailureBanner: () -> Unit = {},
     onClearLogs: () -> Unit = {},
@@ -212,8 +213,8 @@ fun DashboardScreen(
                     .widthIn(max = 680.dp)
                     .fillMaxWidth()
                     .height(viewportHeight)
-                    .padding(horizontal = if (isWide) 24.dp else 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = if (isWide) 24.dp else 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // 1. COMPACT TOP HEADER: Shield, AIO TUNNEL VPN, Status Badge & Console Button
                 Row(
@@ -380,6 +381,7 @@ fun DashboardScreen(
                             consoleLogMode = consoleLogMode,
                             consoleSessionHeader = consoleSessionHeader,
                             showSixFailureBanner = showSixFailureBanner,
+                            isAuthFailureBanner = isAuthFailureBanner,
                             onConsoleLogModeChange = onConsoleLogModeChange,
                             onDismissSixFailureBanner = onDismissSixFailureBanner,
                             onSwitchServer = onOpenServers

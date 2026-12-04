@@ -67,12 +67,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -96,6 +101,7 @@ import com.example.domain.models.LogEntry
 import com.example.domain.models.ServerMessageMode
 import com.example.presentation.components.AioActionButton
 import com.example.presentation.components.ServerMessageWebView
+import com.example.presentation.components.TerminalTextFormatter
 import com.example.presentation.components.TexturedNavContainer
 import com.example.presentation.components.formatServerBannerAsHtml
 import com.example.ui.theme.LocalAioUiStyle
@@ -132,6 +138,7 @@ fun DiagnosticsScreen(
     consoleLogMode: ConsoleLogMode = ConsoleLogMode.SIMPLE,
     consoleSessionHeader: ConsoleSessionHeader? = null,
     showSixFailureBanner: Boolean = false,
+    isAuthFailureBanner: Boolean = false,
     onConsoleLogModeChange: (ConsoleLogMode) -> Unit = {},
     onDismissSixFailureBanner: () -> Unit = {},
     onSwitchServer: () -> Unit = {},
@@ -171,15 +178,18 @@ fun DiagnosticsScreen(
                 physicalIpAddress = snap.physicalIpAddress,
                 tunIpAddress = snap.tunIpAddress,
                 connectionStateLabel = when (connectionState) {
-                    is ConnectionState.Connected -> "Conectado"
-                    is ConnectionState.Preparing -> "Preparando"
-                    is ConnectionState.Connecting -> "Conectando"
-                    is ConnectionState.Reconnecting -> "Reconectando"
-                    is ConnectionState.Disconnecting -> "Deteniendo"
-                    is ConnectionState.Error -> "Error"
-                    ConnectionState.Disconnected -> "Inactivo"
+                    is ConnectionState.Connected -> "CONECTADO"
+                    is ConnectionState.Preparing,
+                    is ConnectionState.Connecting,
+                    is ConnectionState.Reconnecting -> "INTENTANDO"
+                    is ConnectionState.Disconnecting,
+                    is ConnectionState.Error,
+                    ConnectionState.Disconnected -> "DESCONECTADO"
                 },
-                attemptCount = (connectionState as? ConnectionState.Reconnecting)?.attempt ?: 0
+                attemptCount = (connectionState as? ConnectionState.Reconnecting)?.attempt
+                    ?: if (connectionState is ConnectionState.Preparing || connectionState is ConnectionState.Connecting) 1 else 0,
+                hardwareLabel = snap.hardwareLabel,
+                androidOsLabel = snap.androidOsLabel
             )
         }
     }
@@ -205,7 +215,8 @@ fun DiagnosticsScreen(
             -1
         } else {
             displayLogs.indexOfLast {
-                it.message.contains("Sesión SSH establecida", ignoreCase = true) ||
+                it.message.equals("CONECTADO", ignoreCase = true) ||
+                    it.message.contains("Sesión SSH establecida", ignoreCase = true) ||
                     it.message.contains("Sesión SSH activa", ignoreCase = true) ||
                     it.message.contains("Túnel activo", ignoreCase = true) ||
                     it.message.contains("Túnel protegido", ignoreCase = true)
@@ -235,7 +246,7 @@ fun DiagnosticsScreen(
 
     val lastLogId = displayLogs.lastOrNull()?.id ?: 0L
     LaunchedEffect(lastLogId, displayLogs.size, serverBannerHtml, autoScrollEnabled) {
-        if (autoScrollEnabled && totalTerminalItems > 0) {
+        if (autoScrollEnabled && totalTerminalItems > 0 && (serverBannerHtml == null || displayLogs.size > 1)) {
             listState.animateScrollToItem(totalTerminalItems - 1)
         }
     }
@@ -427,16 +438,14 @@ fun DiagnosticsScreen(
         }
 
         // Persistent Session Header (decoupled from AppLogger; survives Limpiar LOG)
-        TerminalSessionHeaderBar(
-            header = effectiveHeader,
-            formattedTime = timeFormat.format(Date(effectiveHeader.sessionTimestampMillis))
-        )
+        TerminalSessionHeaderBar(header = effectiveHeader)
 
-        // 6-Failure Recoverable Suggestion Banner (shown once per sequence)
+        // Suggestion Banner (auth failure immediately OR 6 consecutive recoverable failures)
         AnimatedVisibility(visible = showSixFailureBanner) {
+            val bannerAccent = if (isAuthFailureBanner) TerminalError else TerminalTextFormatter.amberHighlight(isDarkTerminal = true)
             Surface(
-                color = TerminalWarn.copy(alpha = 0.12f),
-                border = BorderStroke(0.5.dp, TerminalWarn.copy(alpha = 0.55f)),
+                color = bannerAccent.copy(alpha = 0.12f),
+                border = BorderStroke(0.5.dp, bannerAccent.copy(alpha = 0.55f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp, vertical = 6.dp)
@@ -449,12 +458,16 @@ fun DiagnosticsScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Default.WarningAmber,
-                            contentDescription = "Sugerencia tras fallos repetidos",
-                            tint = TerminalWarn,
+                            contentDescription = if (isAuthFailureBanner) "Servidor vencido" else "Sugerencia tras fallos repetidos",
+                            tint = bannerAccent,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "No se pudo establecer conexión tras varios intentos seguidos. Prueba otro servidor o copia el diagnóstico.",
+                            text = if (isAuthFailureBanner) {
+                                "Este servidor venció o dejó de funcionar (error de autenticación). Prueba otro servidor o copia el diagnóstico."
+                            } else {
+                                "No se pudo establecer conexión tras varios intentos seguidos. Prueba otro servidor o copia el diagnóstico."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = TerminalTextInfo,
                             modifier = Modifier.weight(1f)
@@ -676,59 +689,60 @@ private fun TerminalModeSegmentedSelector(
 
 @Composable
 private fun TerminalSessionHeaderBar(
-    header: ConsoleSessionHeader,
-    formattedTime: String
+    header: ConsoleSessionHeader
 ) {
     val uiStyle = LocalAioUiStyle.current
-    val carrierSuffix = header.carrierName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-    val stateSuffix = if (header.attemptCount > 0) " (#${header.attemptCount})" else ""
-    val physicalIp = header.physicalIpAddress ?: "No disponible"
-    val tunIp = header.tunIpAddress ?: "No disponible"
+    val lines = remember(header) { header.toTerminalHeaderLines() }
+    val greenColor = TerminalTextFormatter.greenHighlight(isDarkTerminal = true)
+    val amberColor = TerminalTextFormatter.amberHighlight(isDarkTerminal = true)
+    val dividerColor = TerminalDivider.copy(alpha = 0.55f)
+
+    val annotated = remember(lines, greenColor, amberColor) {
+        TerminalTextFormatter.formatRawPrefixedLinesBlock(
+            lines = lines,
+            timestampColor = TerminalTimestamp,
+            baseColor = TerminalTextInfo,
+            greenColor = greenColor,
+            amberColor = amberColor
+        )
+    }
+    var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val headerFontSize = (9.5f * uiStyle.terminalFontScale.coerceIn(0.80f, 1.35f)).coerceIn(8f, 13f).sp
+    val headerLineHeight = (12.5f * uiStyle.terminalFontScale.coerceIn(0.80f, 1.35f)).coerceIn(10.5f, 17f).sp
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(TerminalTopBarBg.copy(alpha = 0.55f))
+            .background(TerminalBg)
             .testTag("console_session_header")
     ) {
-        Column(
+        Text(
+            text = annotated,
+            style = TextStyle(
+                fontFamily = uiStyle.terminalFontFamily,
+                fontSize = headerFontSize,
+                lineHeight = headerLineHeight,
+                platformStyle = PlatformTextStyle(includeFontPadding = false)
+            ),
+            onTextLayout = { textLayout = it },
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = "Sesión $formattedTime · ${header.appVersionLabel} · ${header.deviceLabel}",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = uiStyle.terminalFontFamily,
-                    fontSize = 10.sp
-                ),
-                color = TerminalTextInfo,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "Red: ${header.networkTransportLabel}$carrierSuffix · Estado: ${header.connectionStateLabel}$stateSuffix",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = uiStyle.terminalFontFamily,
-                    fontSize = 10.sp
-                ),
-                color = TerminalTimestamp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "IP física: $physicalIp · IP TUN: $tunIp",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = uiStyle.terminalFontFamily,
-                    fontSize = 10.sp
-                ),
-                color = TerminalSuccess,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        HorizontalDivider(thickness = 0.5.dp, color = TerminalDivider)
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .drawBehind {
+                    val layout = textLayout ?: return@drawBehind
+                    val strokePx = 0.5.dp.toPx()
+                    for (lineIdx in 0 until (layout.lineCount - 1)) {
+                        val y = layout.getLineBottom(lineIdx)
+                        drawLine(
+                            color = dividerColor,
+                            start = Offset(0f, y),
+                            end = Offset(size.width, y),
+                            strokeWidth = strokePx
+                        )
+                    }
+                }
+        )
+        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
     }
 }
 
@@ -742,20 +756,25 @@ private fun TerminalLogRow(
     val msgColor = remember(entry.tone) {
         toneToTerminalColor(entry.tone)
     }
-
-    val lineText = remember(entry.id, mode, entry.message, entry.tag, entry.level, formattedTime, msgColor) {
-        buildAnnotatedString {
-            withStyle(SpanStyle(color = TerminalTimestamp)) {
-                append("[$formattedTime] ")
-            }
-            withStyle(SpanStyle(color = msgColor)) {
-                if (mode == ConsoleLogMode.DEV) {
-                    append("${entry.level}/${entry.tag}: ${entry.message}")
-                } else {
-                    append("[${entry.tag}] ${entry.message}")
-                }
-            }
+    val greenColor = TerminalTextFormatter.greenHighlight(isDarkTerminal = true)
+    val amberColor = TerminalTextFormatter.amberHighlight(isDarkTerminal = true)
+    val bodyText = remember(entry.id, mode, entry.message, entry.tag, entry.level) {
+        if (mode == ConsoleLogMode.DEV) {
+            "${entry.level}/${entry.tag}: ${entry.message}"
+        } else {
+            entry.message
         }
+    }
+
+    val lineText = remember(entry.id, bodyText, formattedTime, msgColor, greenColor, amberColor) {
+        TerminalTextFormatter.formatTerminalLine(
+            timestamp = formattedTime,
+            body = bodyText,
+            timestampColor = TerminalTimestamp,
+            baseColor = msgColor,
+            greenColor = greenColor,
+            amberColor = amberColor
+        )
     }
 
     val scaledSize = (11.5f * uiStyle.terminalFontScale.coerceIn(0.80f, 1.35f)).coerceIn(9f, 16f)
@@ -774,8 +793,8 @@ private fun TerminalLogRow(
 
 private fun toneToTerminalColor(tone: ProjectedLogTone): Color = when (tone) {
     ProjectedLogTone.ERROR -> TerminalError
-    ProjectedLogTone.WARN -> TerminalWarn
-    ProjectedLogTone.SUCCESS -> TerminalSuccess
+    ProjectedLogTone.WARN -> TerminalTextFormatter.amberHighlight(isDarkTerminal = true)
+    ProjectedLogTone.SUCCESS -> TerminalTextFormatter.greenHighlight(isDarkTerminal = true)
     ProjectedLogTone.DEBUG -> TerminalTimestamp
     ProjectedLogTone.INFO -> TerminalTextInfo
 }

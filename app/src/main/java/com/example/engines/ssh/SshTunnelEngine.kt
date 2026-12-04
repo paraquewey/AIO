@@ -1,5 +1,6 @@
 package com.example.engines.ssh
 
+import com.example.core.connection.ReconnectCoordinator
 import com.example.core.logger.AppLogger
 import com.example.data.security.HostKeyVerificationResult
 import com.example.data.security.SshHostKeyStore
@@ -33,7 +34,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -57,6 +57,7 @@ import java.util.IdentityHashMap
 import java.util.Properties
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Thread-safe, suspendible, dynamically resizable concurrency limiter for simultaneous SSH direct-tcpip channels.
@@ -224,6 +225,11 @@ internal class DynamicChannelLimiter(
         toCancel.forEach { it.complete(false) }
     }
 }
+
+class SshAuthenticationExpiredException(
+    message: String = SshTunnelEngine.SERVER_EXPIRED_MESSAGE,
+    cause: Throwable? = null
+) : IOException(message, cause)
 
 class SshTunnelEngine(
     private val hostKeyStore: SshHostKeyStore,
@@ -406,16 +412,18 @@ class SshTunnelEngine(
             val tuning = tuningConfig
             _status.value = EngineStatus.STARTING
 
-            return@withContext runCatching {
+            return@withContext try {
                 stopInternal()
                 channelLimiter.setLimit(tuning.clampedConcurrency)
+                val primaryFpRef = AtomicReference<String?>(null)
                 val jsch = JSch()
-                jsch.hostKeyRepository = createVerifiedHostKeyRepository(ctx)
+                jsch.hostKeyRepository = createVerifiedHostKeyRepository(ctx, primaryFpRef)
 
                 val useJump = profile.jumpHostEnabled || profile.protocol == TunnelProtocol.SSH_JUMP
                 if (useJump) {
+                    val jumpFpRef = AtomicReference<String?>(null)
                     val jumpJsch = JSch()
-                    jumpJsch.hostKeyRepository = createVerifiedHostKeyRepository(ctx)
+                    jumpJsch.hostKeyRepository = createVerifiedHostKeyRepository(ctx, jumpFpRef)
                     if (profile.jumpAuthMethod == SshAuthMethod.PRIVATE_KEY && secrets.jumpPrivateKeyPem.isNotBlank()) {
                         jumpJsch.addIdentity(
                             "jump-key",
@@ -480,8 +488,10 @@ class SshTunnelEngine(
                 session.hostKeyAlias = "${profile.host}:${profile.port}"
                 configureSession(session, profile.serverMessageMode, profile.host, profile.port, tuning)
 
+                AppLogger.info(TAG, "Iniciando sesión SSH")
                 AppLogger.info(TAG, "Autenticando sesión SSH contra ${profile.host}:${profile.port} (timeout=${timeoutMs} ms)...")
                 session.connect(timeoutMs)
+                logNegotiatedSshParameters(jsch, session, primaryFpRef.get())
                 session.serverAliveInterval = tuningConfig.sshKeepAliveMs
                 session.serverAliveCountMax = SSH_SERVER_ALIVE_COUNT_MAX
                 primarySession = session
@@ -503,10 +513,19 @@ class SshTunnelEngine(
                     "Sesión SSH establecida (win=${tuningConfig.sshWindowKb}KB, buf=${tuningConfig.transferBufferKb}KB, concurrencia=${tuningConfig.clampedConcurrency}, keepAlive=${tuningConfig.sshKeepAliveSeconds}s)."
                 )
                 AppLogger.info(TAG, "SSH Port Forwarding (direct-tcpip / SOCKS5 127.0.0.1:$socksPort) listo")
-            }.onFailure { err ->
+                AppLogger.info(TAG, "CONECTADO")
+                Result.success(Unit)
+            } catch (err: Throwable) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 stopInternal()
                 _status.value = EngineStatus.ERROR
-                AppLogger.error(TAG, "Error estableciendo túnel SSH", err)
+                if (isAuthenticationFailure(err)) {
+                    AppLogger.error(TAG, SERVER_EXPIRED_MESSAGE)
+                    Result.failure(SshAuthenticationExpiredException(cause = err))
+                } else {
+                    AppLogger.error(TAG, "Error estableciendo túnel SSH", err)
+                    Result.failure(err)
+                }
             }
         }
 
@@ -870,14 +889,60 @@ class SshTunnelEngine(
         }
     }
 
-    private fun createVerifiedHostKeyRepository(ctx: EngineContext): HostKeyRepository {
+    private fun logNegotiatedSshParameters(
+        jsch: JSch,
+        session: Session,
+        verifiedFingerprint: String?
+    ) {
+        val fingerprint = verifiedFingerprint?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                session.hostKey?.let { hk ->
+                    runCatching {
+                        val decoded = android.util.Base64.decode(hk.key, android.util.Base64.DEFAULT)
+                        hostKeyStore.computeSha256Fingerprint(decoded)
+                    }.getOrNull() ?: hk.getFingerPrint(jsch)
+                }
+            }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (fingerprint != null) {
+            AppLogger.info(TAG, "Finger Print: $fingerprint")
+        }
+
+        val kex = runCatching { session.kexAlgorithm }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        if (kex != null) {
+            AppLogger.info(TAG, "Key exchange algorithm: $kex")
+        }
+
+        val cipher = runCatching {
+            session.cipherAlgorithmC2S?.trim()?.takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+                ?: session.cipherAlgorithmS2C?.trim()?.takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+        }.getOrNull()
+
+        val mac = runCatching {
+            session.macAlgorithmC2S?.trim()?.takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+                ?: session.macAlgorithmS2C?.trim()?.takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+        }.getOrNull()
+
+        val usingAlgo = listOfNotNull(cipher, mac).joinToString(" ").trim()
+        if (usingAlgo.isNotEmpty()) {
+            AppLogger.info(TAG, "Using algorithm: $usingAlgo")
+        }
+    }
+
+    private fun createVerifiedHostKeyRepository(
+        ctx: EngineContext,
+        verifiedFingerprintRef: AtomicReference<String?>? = null
+    ): HostKeyRepository {
         return object : HostKeyRepository {
             override fun check(host: String?, key: ByteArray?): Int {
                 if (host == null || key == null) return HostKeyRepository.NOT_INCLUDED
                 val (parsedHost, parsedPort) = parseHostPortAlias(host)
                 val hk = HostKey(host, key)
                 return when (val result = hostKeyStore.verify(parsedHost, parsedPort, hk.type, key)) {
-                    is HostKeyVerificationResult.Trusted -> HostKeyRepository.OK
+                    is HostKeyVerificationResult.Trusted -> {
+                        verifiedFingerprintRef?.set(hostKeyStore.computeSha256Fingerprint(key))
+                        HostKeyRepository.OK
+                    }
                     is HostKeyVerificationResult.UnknownHost -> {
                         val approved = runBlocking {
                             ctx.onSshHostKeyChallenge(
@@ -892,6 +957,7 @@ class SshTunnelEngine(
                         }
                         if (approved) {
                             hostKeyStore.trustHostKey(parsedHost, parsedPort, hk.type, result.sha256Fingerprint)
+                            verifiedFingerprintRef?.set(result.sha256Fingerprint)
                             HostKeyRepository.OK
                         } else {
                             HostKeyRepository.NOT_INCLUDED
@@ -912,6 +978,7 @@ class SshTunnelEngine(
                         }
                         if (approved) {
                             hostKeyStore.trustHostKey(parsedHost, parsedPort, hk.type, result.actualFingerprint)
+                            verifiedFingerprintRef?.set(result.actualFingerprint)
                             HostKeyRepository.OK
                         } else {
                             HostKeyRepository.CHANGED
@@ -1062,6 +1129,7 @@ class SshTunnelEngine(
      */
     companion object {
         private const val TAG = "SshTunnelEngine"
+        const val SERVER_EXPIRED_MESSAGE = ReconnectCoordinator.SERVER_EXPIRED_MESSAGE
         private const val CONNECT_TIMEOUT_MS = 12_000
         private const val UDPGW_PROBE_TIMEOUT_MS = 3_000
         private const val WATCHDOG_CHECK_INTERVAL_MS = 250L
@@ -1072,5 +1140,17 @@ class SshTunnelEngine(
         private const val SSH_SERVER_ALIVE_COUNT_MAX = 3
         private const val HANDSHAKE_BUFFER_BYTES = 16_384
         private const val SOCKET_BUFFER_BYTES = 262_144
+
+        fun isAuthenticationFailure(throwable: Throwable?): Boolean {
+            var current: Throwable? = throwable
+            var depth = 0
+            while (current != null && depth < 6) {
+                if (current is SshAuthenticationExpiredException) return true
+                if (ReconnectCoordinator.isAuthenticationFailureMessage(current.message)) return true
+                current = current.cause
+                depth++
+            }
+            return false
+        }
     }
 }
