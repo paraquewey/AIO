@@ -19,6 +19,7 @@ import com.example.AioTunnelApplication
 import com.example.MainActivity
 import com.example.R
 import com.example.core.connection.ConnectionManager
+import com.example.core.connection.ReconnectCoordinator
 import com.example.core.connection.ReconnectOutcome
 import com.example.core.connection.ReconnectReason
 import com.example.core.connection.TrafficStallWatchdog
@@ -39,6 +40,7 @@ import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.TransportDropCause
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.proxy.WifiShareProxyServer
+import com.example.engines.ssh.SshAuthenticationExpiredException
 import com.example.engines.ssh.SshTunnelEngine
 import com.example.engines.ssh.UdpgwState
 import com.example.vpn.monitor.NetworkMonitor
@@ -65,6 +67,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -146,6 +149,7 @@ class AioVpnService : VpnService() {
             }
             ACTION_CONNECT, null -> {
                 val requestedProfileId = intent?.getStringExtra(EXTRA_PROFILE_ID)
+                val sessionRequestId = intent?.getStringExtra(EXTRA_SESSION_REQUEST_ID)
                 val expectedEpoch = if (intent?.hasExtra(EXTRA_EXPECTED_EPOCH) == true) {
                     intent.getLongExtra(EXTRA_EXPECTED_EPOCH, -1L).takeIf { it > 0L }
                 } else {
@@ -156,11 +160,12 @@ class AioVpnService : VpnService() {
                     val profileId = requestedProfileId
                         ?: app.settingsRepository.settings.first().selectedProfileId
                     if (profileId == null) {
+                        sessionRequestId?.let { app.vpnSessionCoordinator.cancelPreparing(it) }
                         connMgr.reportError("No hay ningún perfil seleccionado para Always-on o conexión rápida.")
                         stopForegroundAndSelf()
                         return@launch
                     }
-                    connectProfile(profileId, expectedEpoch)
+                    connectProfile(profileId, expectedEpoch, sessionRequestId)
                 }
                 return START_STICKY
             }
@@ -170,7 +175,8 @@ class AioVpnService : VpnService() {
 
     private suspend fun connectProfile(
         profileId: String,
-        expectedEpoch: Long?
+        expectedEpoch: Long?,
+        sessionRequestId: String? = null
     ) {
         val app = application as AioTunnelApplication
         val connMgr = app.connectionManager
@@ -178,9 +184,11 @@ class AioVpnService : VpnService() {
 
         val shouldStopService = coordinator.lifecycleMutex.withLock {
             if (connMgr.userRequestedStop) {
+                sessionRequestId?.let { app.vpnSessionCoordinator.cancelPreparing(it) }
                 return@withLock true
             }
             if (expectedEpoch != null && !coordinator.isEpochCurrent(expectedEpoch)) {
+                sessionRequestId?.let { app.vpnSessionCoordinator.cancelPreparing(it) }
                 AppLogger.info(
                     TAG,
                     "connectProfile ignorado por época obsoleta (expected=$expectedEpoch, current=${coordinator.currentEpoch})"
@@ -188,13 +196,16 @@ class AioVpnService : VpnService() {
                 return@withLock false
             }
 
-            val profile = app.profileRepository.getProfile(profileId)
-            if (profile == null) {
-                connMgr.reportError("El perfil seleccionado ya no existe.")
+            val materialResult = app.profileRepository.loadSessionMaterialForVpn(profileId)
+            if (materialResult.isFailure) {
+                sessionRequestId?.let { app.vpnSessionCoordinator.cancelPreparing(it) }
+                val errMsg = materialResult.exceptionOrNull()?.message
+                    ?: "El perfil seleccionado ya no existe o sus credenciales no están disponibles."
+                connMgr.reportError(errMsg)
                 return@withLock true
             }
+            val (profile, secrets) = materialResult.getOrThrow()
             val epoch = expectedEpoch ?: coordinator.onExplicitConnect(profile.id, profile.name)
-            val secrets = app.profileRepository.getSecrets(profile.id)
             val appSettings = app.settingsRepository.settings.first()
 
             val outcome = connectProfileLocked(
@@ -202,7 +213,8 @@ class AioVpnService : VpnService() {
                 secrets = secrets,
                 appSettings = appSettings,
                 epoch = epoch,
-                isReconnect = false
+                isReconnect = false,
+                sessionRequestId = sessionRequestId
             )
             if (outcome is ReconnectOutcome.Failed) {
                 connMgr.handleUnexpectedDisconnectOrFailure(
@@ -211,9 +223,10 @@ class AioVpnService : VpnService() {
                     reason = outcome.reason,
                     expectedEpoch = epoch,
                     initialFailure = true,
-                    reconnectReason = ReconnectReason.CONNECTION_FAILED
+                    reconnectReason = ReconnectReason.CONNECTION_FAILED,
+                    recoverable = outcome.recoverable
                 )
-                !coordinator.isReconnecting && !coordinator.isAwaitingNetworkResume
+                !outcome.recoverable || (!coordinator.isReconnecting && !coordinator.isAwaitingNetworkResume)
             } else {
                 outcome is ReconnectOutcome.Aborted
             }
@@ -243,9 +256,16 @@ class AioVpnService : VpnService() {
                 return@withLock ReconnectOutcome.PausedNoNetwork
             }
 
-            val profile = app.profileRepository.getProfile(profileId)
-                ?: return@withLock ReconnectOutcome.Aborted
-            val secrets = app.profileRepository.getSecrets(profile.id)
+            val snapshot = app.vpnSessionCoordinator.currentActiveSnapshot()
+                ?.takeIf { it.hydratedProfile.id == profileId }
+            val (profile, secrets) = if (snapshot != null) {
+                snapshot.hydratedProfile to snapshot.secrets
+            } else {
+                app.profileRepository.loadSessionMaterialForVpn(profileId).getOrElse { err ->
+                    AppLogger.warn(TAG, "No se pudo hidratar material VPN para reconexión: ${err.message}")
+                    return@withLock ReconnectOutcome.Aborted
+                }
+            }
             val appSettings = app.settingsRepository.settings.first()
             val effectivePolicy = appSettings.effectiveTunReconnectPolicy()
 
@@ -259,28 +279,42 @@ class AioVpnService : VpnService() {
                 tunInterface != null &&
                 activeDnsManager != null
 
-            if (canHotSwap) {
-                val hotSwapResult = performKeepVpnHotSwapLocked(
+            val outcome = if (canHotSwap) {
+                performKeepVpnHotSwapLocked(
                     profile = profile,
                     secrets = secrets,
                     appSettings = appSettings,
                     newEpoch = newEpoch,
                     connMgr = connMgr,
                     statsMgr = statsMgr
-                )
-                if (hotSwapResult != null) {
-                    return@withLock hotSwapResult
+                ) ?: run {
+                    AppLogger.warn(TAG, "Hot-swap KEEP_VPN degradado a reconstrucción completa TUN (epoch=$newEpoch)")
+                    connectProfileLocked(
+                        profile = profile,
+                        secrets = secrets,
+                        appSettings = appSettings,
+                        epoch = newEpoch,
+                        isReconnect = true
+                    )
                 }
-                AppLogger.warn(TAG, "Hot-swap KEEP_VPN degradado a reconstrucción completa TUN (epoch=$newEpoch)")
+            } else {
+                connectProfileLocked(
+                    profile = profile,
+                    secrets = secrets,
+                    appSettings = appSettings,
+                    epoch = newEpoch,
+                    isReconnect = true
+                )
             }
-
-            connectProfileLocked(
-                profile = profile,
-                secrets = secrets,
-                appSettings = appSettings,
-                epoch = newEpoch,
-                isReconnect = true
-            )
+            if (outcome is ReconnectOutcome.Failed && !outcome.recoverable) {
+                disconnectLocked(
+                    userRequested = false,
+                    stopNetworkMonitor = true,
+                    epoch = newEpoch
+                )
+                serviceScope.launch { stopForegroundAndSelf() }
+            }
+            outcome
         }
     }
 
@@ -339,12 +373,22 @@ class AioVpnService : VpnService() {
         updateNotification("Reconectando ${profile.name} (KEEP_VPN)...")
         val startResult = newEngine.start(profile, secrets)
         if (startResult.isFailure) {
-            val errMsg = startResult.exceptionOrNull()?.message ?: "Fallo al reconectar el transporte."
+            val err = startResult.exceptionOrNull()
+            val isAuthFailure = SshTunnelEngine.isAuthenticationFailure(err)
+            val errMsg = err?.message ?: "Fallo al reconectar el transporte."
             releaseEngineSafe(newEngine)
-            return if (!connMgr.hasValidConnectivityProvider()) {
-                ReconnectOutcome.PausedNoNetwork
-            } else {
-                ReconnectOutcome.Failed(errMsg)
+            return when {
+                isAuthFailure -> {
+                    if (err !is SshAuthenticationExpiredException) {
+                        AppLogger.error(TAG, ReconnectCoordinator.SERVER_EXPIRED_MESSAGE)
+                    }
+                    ReconnectOutcome.Failed(
+                        reason = ReconnectCoordinator.SERVER_EXPIRED_MESSAGE,
+                        recoverable = false
+                    )
+                }
+                !connMgr.hasValidConnectivityProvider() -> ReconnectOutcome.PausedNoNetwork
+                else -> ReconnectOutcome.Failed(errMsg)
             }
         }
 
@@ -409,7 +453,8 @@ class AioVpnService : VpnService() {
         secrets: ProfileSecrets,
         appSettings: AppSettings,
         epoch: Long,
-        isReconnect: Boolean
+        isReconnect: Boolean,
+        sessionRequestId: String? = null
     ): ReconnectOutcome {
         val app = application as AioTunnelApplication
         val connMgr = app.connectionManager
@@ -417,6 +462,7 @@ class AioVpnService : VpnService() {
         val statsMgr = app.statisticsManager
 
         if (connMgr.userRequestedStop || !coordinator.isEpochCurrent(epoch)) {
+            sessionRequestId?.let { app.vpnSessionCoordinator.cancelPreparing(it) }
             return ReconnectOutcome.Aborted
         }
 
@@ -425,6 +471,15 @@ class AioVpnService : VpnService() {
             userRequested = false,
             stopNetworkMonitor = !isReconnect,
             epoch = epoch
+        )
+        val sessionId = UUID.randomUUID().toString()
+        val sessionGen = app.vpnSessionCoordinator.beginStarting(
+            profileId = profile.id,
+            remoteId = profile.remoteId,
+            requestId = sessionRequestId,
+            sessionId = sessionId,
+            hydratedProfile = profile,
+            secrets = secrets
         )
         activeProfileId = profile.id
         disconnectingFlag = false
@@ -478,18 +533,31 @@ class AioVpnService : VpnService() {
         if (connMgr.userRequestedStop || !coordinator.isEpochCurrent(epoch)) {
             releaseEngineSafe(engine)
             dnsManager.close()
+            app.vpnSessionCoordinator.transitionToDisconnected(sessionGen)
             return ReconnectOutcome.Aborted
         }
         if (startResult.isFailure) {
-            val errMsg = startResult.exceptionOrNull()?.message ?: "No se pudo iniciar el motor de túnel."
-            AppLogger.error(TAG, "Conexión fallida para ${profile.name}: $errMsg")
+            val err = startResult.exceptionOrNull()
+            val isAuthFailure = SshTunnelEngine.isAuthenticationFailure(err)
+            val errMsg = err?.message ?: "No se pudo iniciar el motor de túnel."
+            if (isAuthFailure) {
+                if (err !is SshAuthenticationExpiredException) {
+                    AppLogger.error(TAG, ReconnectCoordinator.SERVER_EXPIRED_MESSAGE)
+                }
+            } else {
+                AppLogger.error(TAG, "Conexión fallida para ${profile.name}: $errMsg")
+            }
             releaseEngineSafe(engine)
             dnsManager.close()
             connMgr.clearActiveTunnel(epoch)
-            return if (!connMgr.hasValidConnectivityProvider()) {
-                ReconnectOutcome.PausedNoNetwork
-            } else {
-                ReconnectOutcome.Failed(errMsg)
+            app.vpnSessionCoordinator.transitionToDisconnected(sessionGen)
+            return when {
+                isAuthFailure -> ReconnectOutcome.Failed(
+                    reason = ReconnectCoordinator.SERVER_EXPIRED_MESSAGE,
+                    recoverable = false
+                )
+                !connMgr.hasValidConnectivityProvider() -> ReconnectOutcome.PausedNoNetwork
+                else -> ReconnectOutcome.Failed(errMsg)
             }
         }
 
@@ -509,6 +577,7 @@ class AioVpnService : VpnService() {
             releaseEngineSafe(engine)
             dnsManager.close()
             connMgr.clearActiveTunnel(epoch)
+            app.vpnSessionCoordinator.transitionToDisconnected(sessionGen)
             return ReconnectOutcome.Failed(
                 "Android rechazó la creación de la interfaz TUN (verifica permisos VPN)."
             )
@@ -632,6 +701,7 @@ class AioVpnService : VpnService() {
         updateNotification("Conectado · ${profile.name} (${profile.protocol.badgeCode})")
         startNotificationTicker(profile.name)
         launchExitIpProbe(profile, engine, dnsManager, epoch)
+        app.vpnSessionCoordinator.promoteToActive(sessionId, sessionGen)
         return ReconnectOutcome.Restored
     }
 
@@ -1057,13 +1127,17 @@ class AioVpnService : VpnService() {
     }
 
     private suspend fun disconnectInternal(userRequested: Boolean) {
-        val connMgr = (application as AioTunnelApplication).connectionManager
+        val app = application as AioTunnelApplication
+        val connMgr = app.connectionManager
         connMgr.reconnectCoordinator.lifecycleMutex.withLock {
             disconnectLocked(
                 userRequested = userRequested,
                 stopNetworkMonitor = true,
                 epoch = connMgr.reconnectCoordinator.currentEpoch
             )
+        }
+        app.applicationScope.launch(Dispatchers.IO) {
+            app.catalogSyncRepository.reconcilePendingPrunes()
         }
     }
 
@@ -1122,6 +1196,7 @@ class AioVpnService : VpnService() {
         releaseVpnWakeLock()
         connMgr.clearActiveTunnel(epoch)
         app.statisticsManager.stopSession()
+        app.vpnSessionCoordinator.transitionToDisconnected()
         if (userRequested) {
             connMgr.setState(ConnectionState.Disconnected)
         }
@@ -1186,6 +1261,11 @@ class AioVpnService : VpnService() {
         }
         releaseVpnWakeLock()
         connMgr?.clearActiveTunnel(connMgr.reconnectCoordinator.currentEpoch)
+        val aioApp = application as? AioTunnelApplication
+        aioApp?.vpnSessionCoordinator?.transitionToDisconnected()
+        aioApp?.applicationScope?.launch(Dispatchers.IO) {
+            aioApp.catalogSyncRepository.reconcilePendingPrunes()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -1333,6 +1413,7 @@ class AioVpnService : VpnService() {
         const val ACTION_DISCONNECT = "com.example.vpn.ACTION_DISCONNECT"
         const val EXTRA_PROFILE_ID = "extra_profile_id"
         const val EXTRA_EXPECTED_EPOCH = "extra_expected_epoch"
+        const val EXTRA_SESSION_REQUEST_ID = "extra_session_request_id"
 
         fun readSystemVpnLockdownStatus(
             vpnService: VpnService,

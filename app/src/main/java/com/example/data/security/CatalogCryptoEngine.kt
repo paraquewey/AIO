@@ -36,14 +36,16 @@ data class CatalogServerSecrets(
     val privateKeyPem: String = "",
     val keyPassphrase: String = "",
     val jumpPassword: String = "",
-    val jumpPrivateKeyPem: String = ""
+    val jumpPrivateKeyPem: String = "",
+    val rawHttpPayload: String = ""
 ) {
     fun toProfileSecrets(): ProfileSecrets = ProfileSecrets(
         password = password,
         privateKeyPem = privateKeyPem,
         keyPassphrase = keyPassphrase,
         jumpPassword = jumpPassword,
-        jumpPrivateKeyPem = jumpPrivateKeyPem
+        jumpPrivateKeyPem = jumpPrivateKeyPem,
+        rawHttpPayload = rawHttpPayload
     )
 
     companion object {
@@ -52,7 +54,8 @@ data class CatalogServerSecrets(
             privateKeyPem = secrets.privateKeyPem,
             keyPassphrase = secrets.keyPassphrase,
             jumpPassword = secrets.jumpPassword,
-            jumpPrivateKeyPem = secrets.jumpPrivateKeyPem
+            jumpPrivateKeyPem = secrets.jumpPrivateKeyPem,
+            rawHttpPayload = secrets.rawHttpPayload
         )
     }
 }
@@ -61,7 +64,16 @@ data class CatalogServerSecrets(
 data class CatalogServerEntry(
     val profile: TunnelProfile,
     val secrets: CatalogServerSecrets = CatalogServerSecrets()
-)
+) {
+    fun resolvedSecrets(): ProfileSecrets {
+        val base = secrets.toProfileSecrets()
+        return if (base.rawHttpPayload.isNotEmpty()) {
+            base
+        } else {
+            base.copy(rawHttpPayload = profile.rawHttpPayload)
+        }
+    }
+}
 
 @Serializable
 data class CatalogEncryptedPayloadBundle(
@@ -150,12 +162,15 @@ object CatalogCryptoEngine {
         val sanitizedEntries = servers.map { (profile, secrets) ->
             val effectiveHealth = profile.effectiveHealthStatus()
             val effectiveReason = profile.effectiveHealthReason()
+            val effectiveRawPayload = secrets.rawHttpPayload.ifEmpty { profile.rawHttpPayload }
+            val mergedSecrets = secrets.copy(rawHttpPayload = effectiveRawPayload)
             val cleanProfile = profile.copy(
                 passwordSecretId = null,
                 privateKeySecretId = null,
                 passphraseSecretId = null,
                 jumpPasswordSecretId = null,
                 jumpPrivateKeySecretId = null,
+                rawHttpPayload = "",
                 noteHtmlEnabled = false,
                 noteHtml = "",
                 healthStatus = effectiveHealth,
@@ -163,7 +178,7 @@ object CatalogCryptoEngine {
             )
             CatalogServerEntry(
                 profile = cleanProfile,
-                secrets = CatalogServerSecrets.fromProfileSecrets(secrets)
+                secrets = CatalogServerSecrets.fromProfileSecrets(mergedSecrets)
             )
         }
         val bundle = CatalogEncryptedPayloadBundle(schemaVersion = 1, servers = sanitizedEntries)

@@ -411,34 +411,45 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                 startDestination = AioRoute.Home
                             ) {
                                 composable<AioRoute.Home> {
-                                    val statistics by viewModel.statistics.collectAsStateWithLifecycle()
-                                    val isRefreshingExitIp by viewModel.isRefreshingExitIp.collectAsStateWithLifecycle()
-                                    val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
-                                    val catalogSyncError by viewModel.catalogSyncError.collectAsStateWithLifecycle()
-                                    val logs by viewModel.logs.collectAsStateWithLifecycle()
-                                    DashboardScreen(
-                                        connectionState = connectionState,
-                                        profiles = profiles,
-                                        selectedProfile = selectedProfile,
-                                        sessionDurationSeconds = statistics.sessionDurationSeconds,
-                                        isRefreshingExitIp = isRefreshingExitIp,
-                                        onToggleConnection = startOrStopVpn,
-                                        onSelectProfile = { id -> viewModel.selectProfile(id) },
-                                        onRefreshExitIp = { viewModel.refreshExitIp() },
-                                        onOpenServers = { navigateTopLevel(AioRoute.Servers) },
-                                        onOpenCreateConfig = {
-                                            if (isAdminMode) navController.navigate(AioRoute.ProfileEditor(null))
-                                        },
-                                        onOpenConsole = { navController.navigate(AioRoute.Diagnostics) },
-                                        onDismissError = { viewModel.clearConnectionError() },
-                                        isAdminMode = isAdminMode,
-                                        isInitialClientSyncing = isInitialClientSyncing,
-                                        catalogSyncError = catalogSyncError,
-                                        logs = logs,
-                                        onClearLogs = { viewModel.clearLogs() },
-                                        onNotify = { viewModel.postMessage(it) }
-                                    )
-                                }
+                                     val statistics by viewModel.statistics.collectAsStateWithLifecycle()
+                                     val isRefreshingExitIp by viewModel.isRefreshingExitIp.collectAsStateWithLifecycle()
+                                     val isInitialClientSyncing by viewModel.isInitialClientSyncing.collectAsStateWithLifecycle()
+                                     val catalogSyncError by viewModel.catalogSyncError.collectAsStateWithLifecycle()
+                                     val logs by viewModel.logs.collectAsStateWithLifecycle()
+                                     val projectedLogs by viewModel.projectedConsoleLogs.collectAsStateWithLifecycle()
+                                     val sessionHeader by viewModel.consoleSessionHeader.collectAsStateWithLifecycle()
+                                     val showSixFailureBanner by viewModel.showSixFailureBanner.collectAsStateWithLifecycle()
+                                     val failureEval by viewModel.consoleFailureEvaluation.collectAsStateWithLifecycle()
+                                     DashboardScreen(
+                                         connectionState = connectionState,
+                                         profiles = profiles,
+                                         selectedProfile = selectedProfile,
+                                         sessionDurationSeconds = statistics.sessionDurationSeconds,
+                                         isRefreshingExitIp = isRefreshingExitIp,
+                                         onToggleConnection = startOrStopVpn,
+                                         onSelectProfile = { id -> viewModel.selectProfile(id) },
+                                         onRefreshExitIp = { viewModel.refreshExitIp() },
+                                         onOpenServers = { navigateTopLevel(AioRoute.Servers) },
+                                         onOpenCreateConfig = {
+                                             if (isAdminMode) navController.navigate(AioRoute.ProfileEditor(null))
+                                         },
+                                         onOpenConsole = { navController.navigate(AioRoute.Diagnostics) },
+                                         onDismissError = { viewModel.clearConnectionError() },
+                                         isAdminMode = isAdminMode,
+                                         isInitialClientSyncing = isInitialClientSyncing,
+                                         catalogSyncError = catalogSyncError,
+                                         logs = logs,
+                                         projectedLogs = projectedLogs,
+                                         consoleLogMode = settings.consoleLogMode,
+                                         consoleSessionHeader = sessionHeader,
+                                         showSixFailureBanner = showSixFailureBanner,
+                                         isAuthFailureBanner = failureEval.lastFailureWasAuth,
+                                         onConsoleLogModeChange = { mode -> viewModel.setConsoleLogMode(mode) },
+                                         onDismissSixFailureBanner = { viewModel.dismissSixFailureBanner() },
+                                         onClearLogs = { viewModel.clearLogs() },
+                                         onNotify = { viewModel.postMessage(it) }
+                                     )
+                                 }
                                 composable<AioRoute.Servers> {
                                     val isMeasuringLatency by viewModel.isMeasuringLatency.collectAsStateWithLifecycle()
                                     val cloudAdminConfig by viewModel.cloudAdminConfig.collectAsStateWithLifecycle()
@@ -463,7 +474,7 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         },
                                         isAdminMode = isAdminMode,
                                         cloudAdminConfig = cloudAdminConfig,
-                                        catalogVersion = settings.lastCatalogVersion,
+                                        catalogVersion = settings.lastCatalogVersion.toInt(),
                                         catalogAnnouncement = settings.lastCatalogAnnouncement,
                                         isSyncingCatalog = isSyncingCatalog,
                                         isPublishingCatalog = isPublishingCatalog,
@@ -517,7 +528,14 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                 composable<AioRoute.Diagnostics> {
                                     val diagnosticResults by viewModel.diagnosticResults.collectAsStateWithLifecycle()
                                     val logs by viewModel.logs.collectAsStateWithLifecycle()
+                                    val projectedLogs by viewModel.projectedConsoleLogs.collectAsStateWithLifecycle()
+                                    val sessionHeader by viewModel.consoleSessionHeader.collectAsStateWithLifecycle()
+                                    val showSixFailureBanner by viewModel.showSixFailureBanner.collectAsStateWithLifecycle()
+                                    val failureEval by viewModel.consoleFailureEvaluation.collectAsStateWithLifecycle()
                                     val knownHosts by viewModel.knownHostKeys.collectAsStateWithLifecycle()
+                                    LaunchedEffect(Unit) {
+                                        viewModel.refreshConsoleSessionHeader()
+                                    }
                                     DiagnosticsScreen(
                                         checks = diagnosticResults,
                                         logs = logs,
@@ -528,7 +546,18 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                                         onRemoveKnownHost = { host, port -> viewModel.removeKnownHost(host, port) },
                                         onNotify = { viewModel.postMessage(it) },
                                         onBack = { navController.popBackStack() },
-                                        isAdminMode = isAdminMode
+                                        isAdminMode = isAdminMode,
+                                        projectedLogs = projectedLogs,
+                                        consoleLogMode = settings.consoleLogMode,
+                                        consoleSessionHeader = sessionHeader,
+                                        showSixFailureBanner = showSixFailureBanner,
+                                        isAuthFailureBanner = failureEval.lastFailureWasAuth,
+                                        onConsoleLogModeChange = { mode -> viewModel.setConsoleLogMode(mode) },
+                                        onDismissSixFailureBanner = { viewModel.dismissSixFailureBanner() },
+                                        onSwitchServer = {
+                                            navController.popBackStack()
+                                            navigateTopLevel(AioRoute.Servers)
+                                        }
                                     )
                                 }
                                 composable<AioRoute.Settings> {

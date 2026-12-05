@@ -1,8 +1,10 @@
 package com.example.data.database
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.domain.models.DnsMode
+import com.example.domain.models.ProfileOrigin
 import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.ServerMessageMode
 import com.example.domain.models.SplitTunnelMode
@@ -13,7 +15,10 @@ import com.example.domain.models.TunnelProtocol
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-@Entity(tableName = "tunnel_profiles")
+@Entity(
+    tableName = "tunnel_profiles",
+    indices = [Index(value = ["remoteId"], unique = false)]
+)
 data class TunnelProfileEntity(
     @PrimaryKey val id: String,
     val serverNumber: Int = 0,
@@ -60,7 +65,14 @@ data class TunnelProfileEntity(
     val expiresAtMillis: Long? = null,
     val healthStatusName: String = ServerHealthStatus.UNTESTED.name,
     val healthFailureReason: String? = null,
-    val rawNativeConfigJson: String?
+    val rawNativeConfigJson: String?,
+    val originName: String = ProfileOrigin.LOCAL.name,
+    val remoteId: String? = null,
+    val catalogVersion: Long = 0L,
+    val secretRevision: Long = 0L,
+    val isEditable: Boolean = true,
+    val isExportable: Boolean = true,
+    val pendingPrune: Boolean = false
 )
 
 private val dbJson = Json { ignoreUnknownKeys = true }
@@ -118,7 +130,14 @@ fun TunnelProfileEntity.toDomain(): TunnelProfile = TunnelProfile(
     expiresAtMillis = expiresAtMillis,
     healthStatus = runCatching { ServerHealthStatus.valueOf(healthStatusName) }.getOrDefault(ServerHealthStatus.UNTESTED),
     healthFailureReason = healthFailureReason,
-    rawNativeConfigJson = rawNativeConfigJson
+    rawNativeConfigJson = rawNativeConfigJson,
+    origin = runCatching { ProfileOrigin.valueOf(originName) }.getOrDefault(ProfileOrigin.LOCAL),
+    remoteId = remoteId,
+    catalogVersion = catalogVersion,
+    secretRevision = secretRevision,
+    isEditable = isEditable,
+    isExportable = isExportable,
+    pendingPrune = pendingPrune
 )
 
 fun TunnelProfile.toEntity(): TunnelProfileEntity = TunnelProfileEntity(
@@ -167,5 +186,12 @@ fun TunnelProfile.toEntity(): TunnelProfileEntity = TunnelProfileEntity(
     expiresAtMillis = expiresAtMillis,
     healthStatusName = healthStatus.name,
     healthFailureReason = healthFailureReason,
-    rawNativeConfigJson = rawNativeConfigJson
+    rawNativeConfigJson = rawNativeConfigJson,
+    originName = origin.name,
+    remoteId = remoteId,
+    catalogVersion = catalogVersion,
+    secretRevision = secretRevision,
+    isEditable = isEditable,
+    isExportable = isExportable,
+    pendingPrune = pendingPrune
 )

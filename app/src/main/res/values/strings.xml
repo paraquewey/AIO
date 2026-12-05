@@ -3,4 +3,12 @@
     <string name="vpn_notification_channel_desc">Notificación persistente mientras el túnel AIO Tunnel VPN está activo</string>
     <string name="vpn_action_disconnect">Desconectar</string>
     <string name="privacy_notice_summary">AIO Tunnel VPN no recopila telemetría ni incluye rastreadores ni publicidad. El proveedor del servidor proxy, SSH o VPN al que te conectes puede observar metadatos de conexión (dirección IP de origen, volumen de tráfico y marcas temporales).</string>
+    <string name="unified_ssh_title">Edición rápida unificada</string>
+    <string name="unified_ssh_subtitle">Pega o edita HOST:PUERTO@USUARIO:CONTRASEÑA (IPv6 entre corchetes [::1]:443@usuario:clave).</string>
+    <string name="unified_ssh_input_label">Formato unificado SSH</string>
+    <string name="unified_ssh_input_placeholder">vpn.ejemplo.com:443@usuario:contraseña</string>
+    <string name="unified_ssh_apply_button">Aplicar formato</string>
+    <string name="unified_ssh_fill_button">Rellenar desde campos</string>
+    <string name="unified_ssh_applied_hint">Host, puerto, usuario y contraseña actualizados sin alterar Payload, TLS ni UDPGW.</string>
+    <string name="unified_ssh_invalid_fallback">Formato inválido. Usa HOST:PUERTO@USUARIO:CONTRASEÑA.</string>
 </resources>

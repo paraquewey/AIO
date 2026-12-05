@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.config.AppBuildMode
 import com.example.core.logger.AppLogger
 import com.example.data.database.AioDatabase
 import com.example.data.security.AtomicVaultWriter
@@ -43,6 +44,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -123,64 +125,70 @@ class ProfileSecretsPersistenceTest {
     )
 
     @Test
-    fun `corrupt vault file returns explicit Error instead of empty secrets and preserves file`() {
+    fun `corrupt vault file returns explicit Error instead of empty secrets and preserves file`() = runBlocking {
         val crypto = createCryptoManager()
         val profileId = "corrupt-profile-1"
         val original = ProfileSecrets(password = "KeepMeSafe!2026")
-        assertTrue(crypto.saveProfileSecretsResult(profileId, original).isSuccess)
+        val rev = crypto.saveProfileSecretsVersioned(profileId, 0L, original).getOrThrow()
 
-        val encFile = File(vaultDir, "$profileId.enc")
+        val encFile = File(vaultDir, "$profileId.r$rev.enc")
         assertTrue(encFile.exists())
         // Corrupt GCM payload
         encFile.writeText("{\"v\":1,\"data\":\"INVALID_BASE64_TAMPERED\"}")
         val corruptedSnapshot = encFile.readBytes()
 
-        val state = crypto.loadProfileSecretsState(profileId)
+        val state = crypto.loadProfileSecretsStateVersioned(profileId, rev)
         assertTrue("Expected SecretsLoadState.Error on corrupt .enc, got $state", state is SecretsLoadState.Error)
         assertTrue(encFile.exists())
         assertArrayEquals(corruptedSnapshot, encFile.readBytes())
 
         // Also test 0-byte truncated file
         encFile.writeBytes(ByteArray(0))
-        val emptyFileState = crypto.loadProfileSecretsState(profileId)
+        val emptyFileState = crypto.loadProfileSecretsStateVersioned(profileId, rev)
         assertTrue(emptyFileState is SecretsLoadState.Error)
     }
 
     @Test
-    fun `empty secrets write without allowClearExisting preserves existing encrypted vault`() {
+    fun `empty secrets write without allowClearExisting preserves existing encrypted vault`() = runBlocking {
         val crypto = createCryptoManager()
         val profileId = "preserve-vault-1"
         val original = ProfileSecrets(password = "UltraSecret99!")
-        assertTrue(crypto.saveProfileSecretsResult(profileId, original).isSuccess)
+        val rev1 = crypto.saveProfileSecretsVersioned(profileId, 0L, original).getOrThrow()
 
-        val encFile = File(vaultDir, "$profileId.enc")
+        val encFile = File(vaultDir, "$profileId.r$rev1.enc")
         assertFalse(encFile.readText().contains("UltraSecret99!"))
 
         // Non-clearing write with empty secrets MUST NOT wipe existing .enc
-        val nonClear = crypto.saveProfileSecretsResult(
+        val nonClear = crypto.saveProfileSecretsVersioned(
             profileId = profileId,
+            expectedOldRevision = rev1,
             secrets = ProfileSecrets(),
             allowClearExisting = false
         )
         assertTrue(nonClear.isSuccess)
-        val stillLoaded = crypto.loadProfileSecretsState(profileId) as SecretsLoadState.Loaded
+        val retainedRev = nonClear.getOrThrow()
+        val stillLoaded = crypto.loadProfileSecretsStateVersioned(profileId, retainedRev) as SecretsLoadState.Loaded
         assertEquals("UltraSecret99!", stillLoaded.secrets.password)
 
-        // Explicit clearing removes .enc
-        val explicitClear = crypto.saveProfileSecretsResult(
+        // Explicit clearing removes .enc and returns negative revision
+        val explicitClear = crypto.saveProfileSecretsVersioned(
             profileId = profileId,
+            expectedOldRevision = retainedRev,
             secrets = ProfileSecrets(),
             allowClearExisting = true
         )
         assertTrue(explicitClear.isSuccess)
+        val clearedRev = explicitClear.getOrThrow()
+        assertTrue(clearedRev < 0L)
         assertFalse(encFile.exists())
-        val afterClear = crypto.loadProfileSecretsState(profileId) as SecretsLoadState.Loaded
+        val afterClear = crypto.loadProfileSecretsStateVersioned(profileId, clearedRev) as SecretsLoadState.Loaded
         assertEquals(ProfileSecrets(), afterClear.secrets)
         assertFalse(afterClear.hasStoredVaultEntry)
     }
 
     @Test
     fun `atomic vault write failure preserves previous encrypted file and aborts Room commit`() = runBlocking {
+        assumeTrue(AppBuildMode.isAdminMode)
         val keyProvider = TestAesKeyProvider()
         var failWrite = false
         val flakyWriter = AtomicVaultWriter { targetFile, content ->
@@ -198,14 +206,14 @@ class ProfileSecretsPersistenceTest {
         val profileId = "atomic-fail-profile"
         val initialProfile = buildProfile(id = profileId, name = "Original Server")
         val initialSecrets = ProfileSecrets(password = "InitialVaultPass!1")
-        assertTrue(repo.saveProfileResult(initialProfile, initialSecrets).isSuccess)
+        assertTrue(repo.saveUserProfileResult(initialProfile, initialSecrets).isSuccess)
 
-        val encFile = File(vaultDir, "$profileId.enc")
+        val encFile = File(vaultDir, "$profileId.r1.enc")
         val initialBytes = encFile.readBytes()
 
         // Simulate IO failure when saving updated password + name
         failWrite = true
-        val failedResult = repo.saveProfileResult(
+        val failedResult = repo.saveUserProfileResult(
             profile = initialProfile.copy(name = "Renamed Should Rollback"),
             secrets = ProfileSecrets(password = "NewPasswordThatFailed!2")
         )
@@ -213,32 +221,34 @@ class ProfileSecretsPersistenceTest {
 
         // Vault and Room must BOTH remain at their prior valid state
         assertArrayEquals(initialBytes, encFile.readBytes())
-        assertEquals("InitialVaultPass!1", (repo.getSecretsState(profileId) as SecretsLoadState.Loaded).secrets.password)
+        assertEquals("InitialVaultPass!1", (repo.loadProfileSecretsForUi(profileId) as SecretsLoadState.Loaded).secrets.password)
         assertEquals("Original Server", repo.getProfile(profileId)?.name)
         assertFalse(AppLogger.logs.value.any { it.message.contains("NewPasswordThatFailed!2") })
     }
 
     @Test
     fun `duplicateProfile refuses to clone when secrets cannot be decrypted`() = runBlocking {
+        assumeTrue(AppBuildMode.isAdminMode)
         val crypto = createCryptoManager()
         val repo = ProfileRepository(db.tunnelProfileDao(), crypto)
         val profile = buildProfile(id = "dup-guard-1", name = "Source Node")
-        assertTrue(repo.saveProfileResult(profile, ProfileSecrets(password = "SecretForCopy")).isSuccess)
+        assertTrue(repo.saveUserProfileResult(profile, ProfileSecrets(password = "SecretForCopy")).isSuccess)
 
         // Corrupt vault
-        File(vaultDir, "${profile.id}.enc").writeText("CORRUPTED")
-        assertNull(repo.duplicateProfile(profile.id))
+        File(vaultDir, "${profile.id}.r1.enc").writeText("CORRUPTED")
+        assertNull(repo.duplicateUserProfile(profile.id))
     }
 
     @Test
     fun `concurrent vault writes for same profile stay serialized and uncorrupted`() = runBlocking {
+        assumeTrue(AppBuildMode.isAdminMode)
         val crypto = createCryptoManager()
         val repo = ProfileRepository(db.tunnelProfileDao(), crypto)
         val profile = buildProfile(id = "concurrent-1", name = "Concurrent Node")
 
         val jobs = (1..12).map { idx ->
             async(Dispatchers.IO) {
-                repo.saveProfileResult(
+                repo.saveUserProfileResult(
                     profile = profile.copy(name = "Concurrent Node $idx"),
                     secrets = ProfileSecrets(password = "Pass#$idx")
                 )
@@ -246,13 +256,14 @@ class ProfileSecretsPersistenceTest {
         }
         val results = jobs.awaitAll()
         assertTrue(results.all { it.isSuccess })
-        val loaded = repo.getSecretsState(profile.id)
+        val loaded = repo.loadProfileSecretsForUi(profile.id)
         assertTrue(loaded is SecretsLoadState.Loaded)
         assertTrue((loaded as SecretsLoadState.Loaded).secrets.password.startsWith("Pass#"))
     }
 
     @Test
     fun `ui create profile with password then reopen edit only name preserves password`() {
+        assumeTrue(AppBuildMode.isAdminMode)
         val crypto = createCryptoManager()
         val repo = ProfileRepository(db.tunnelProfileDao(), crypto)
 
@@ -278,7 +289,7 @@ class ProfileSecretsPersistenceTest {
                         onSave = { _, _ -> },
                         onSaveRequest = { profile, secretsToPersist, allowClear ->
                             scope.launch {
-                                val res = repo.saveProfileResult(profile, secretsToPersist, allowClear)
+                                val res = repo.saveUserProfileResult(profile, secretsToPersist, allowClear)
                                 if (res.isSuccess) {
                                     savedProfileId = profile.id
                                     editorOpen = false
@@ -301,13 +312,13 @@ class ProfileSecretsPersistenceTest {
         val profileId = savedProfileId!!
 
         // Verify encrypted on disk (no plaintext)
-        val rawEnc = File(vaultDir, "$profileId.enc").readText()
+        val rawEnc = File(vaultDir, "$profileId.r1.enc").readText()
         assertFalse(rawEnc.contains("MySshPass!2026"))
 
         // 2. Reopen editor for the created profile
         runBlocking {
             loadedProfile = repo.getProfile(profileId)
-            secretsState = repo.getSecretsState(profileId)
+            secretsState = repo.loadProfileSecretsForUi(profileId)
             editingProfileId = profileId
             editorOpen = true
         }
@@ -325,7 +336,7 @@ class ProfileSecretsPersistenceTest {
         composeRule.waitUntil(3_000L) { !editorOpen }
         runBlocking {
             loadedProfile = repo.getProfile(profileId)
-            secretsState = repo.getSecretsState(profileId)
+            secretsState = repo.loadProfileSecretsForUi(profileId)
             editorOpen = true
         }
         composeRule.waitForIdle()
@@ -339,6 +350,7 @@ class ProfileSecretsPersistenceTest {
 
     @Test
     fun `ui preserves privateKeyPem, keyPassphrase, and jumpPassword across partial edit`() = runBlocking {
+        assumeTrue(AppBuildMode.isAdminMode)
         val crypto = createCryptoManager()
         val repo = ProfileRepository(db.tunnelProfileDao(), crypto)
         val profileId = "pem-jump-profile-1"
@@ -354,11 +366,11 @@ class ProfileSecretsPersistenceTest {
             keyPassphrase = "PemPassphrase!77",
             jumpPassword = "BastionJumpPass!88"
         )
-        assertTrue(repo.saveProfileResult(profile, secrets).isSuccess)
+        assertTrue(repo.saveUserProfileResult(profile, secrets).isSuccess)
 
         var editorOpen by mutableStateOf(true)
         var currentProfile by mutableStateOf(repo.getProfile(profileId))
-        var currentSecretsState by mutableStateOf(repo.getSecretsState(profileId))
+        var currentSecretsState by mutableStateOf(repo.loadProfileSecretsForUi(profileId))
 
         composeRule.setContent {
             AioTunnelTheme {
@@ -374,7 +386,7 @@ class ProfileSecretsPersistenceTest {
                         onSave = { _, _ -> },
                         onSaveRequest = { updated, secretsToPersist, allowClear ->
                             scope.launch {
-                                val res = repo.saveProfileResult(updated, secretsToPersist, allowClear)
+                                val res = repo.saveUserProfileResult(updated, secretsToPersist, allowClear)
                                 if (res.isSuccess) editorOpen = false
                             }
                         },
@@ -405,7 +417,7 @@ class ProfileSecretsPersistenceTest {
 
         composeRule.waitUntil(3_000L) { !editorOpen }
         currentProfile = repo.getProfile(profileId)
-        currentSecretsState = repo.getSecretsState(profileId)
+        currentSecretsState = repo.loadProfileSecretsForUi(profileId)
         assertEquals("PEM Jump Renamed", currentProfile?.name)
         val persisted = (currentSecretsState as SecretsLoadState.Loaded).secrets
         assertEquals(secrets.privateKeyPem, persisted.privateKeyPem)
@@ -431,15 +443,16 @@ class ProfileSecretsPersistenceTest {
 
     @Test
     fun `ui explicitly clearing password clears persisted secret intentionally`() = runBlocking {
+        assumeTrue(AppBuildMode.isAdminMode)
         val crypto = createCryptoManager()
         val repo = ProfileRepository(db.tunnelProfileDao(), crypto)
         val profileId = "clear-pass-1"
         val profile = buildProfile(id = profileId, name = "Clearable Node")
-        assertTrue(repo.saveProfileResult(profile, ProfileSecrets(password = "OldPassToClear")).isSuccess)
+        assertTrue(repo.saveUserProfileResult(profile, ProfileSecrets(password = "OldPassToClear")).isSuccess)
 
         var editorOpen by mutableStateOf(true)
         val currentProfile = repo.getProfile(profileId)
-        val currentSecretsState = repo.getSecretsState(profileId)
+        val currentSecretsState = repo.loadProfileSecretsForUi(profileId)
 
         composeRule.setContent {
             AioTunnelTheme {
@@ -455,7 +468,7 @@ class ProfileSecretsPersistenceTest {
                         onSave = { _, _ -> },
                         onSaveRequest = { updated, secretsToPersist, allowClear ->
                             scope.launch {
-                                val res = repo.saveProfileResult(updated, secretsToPersist, allowClear)
+                                val res = repo.saveUserProfileResult(updated, secretsToPersist, allowClear)
                                 if (res.isSuccess) editorOpen = false
                             }
                         },
@@ -469,7 +482,7 @@ class ProfileSecretsPersistenceTest {
         composeRule.onNodeWithTag("editor_save_button").performClick()
 
         composeRule.waitUntil(3_000L) { !editorOpen }
-        val reloaded = repo.getSecretsState(profileId) as SecretsLoadState.Loaded
+        val reloaded = repo.loadProfileSecretsForUi(profileId) as SecretsLoadState.Loaded
         assertEquals("", reloaded.secrets.password)
         assertFalse(reloaded.hasStoredVaultEntry)
     }
@@ -539,12 +552,12 @@ class ProfileSecretsPersistenceTest {
     fun `decryption error blocks save and shows error banner while keeping vault intact`() = runBlocking {
         val crypto = createCryptoManager()
         val profile = buildProfile(id = "err-ui-1", name = "Protected Node")
-        assertTrue(crypto.saveProfileSecretsResult(profile.id, ProfileSecrets(password = "DoNotWipe")).isSuccess)
-        val encFile = File(vaultDir, "${profile.id}.enc")
+        val rev = crypto.saveProfileSecretsVersioned(profile.id, 0L, ProfileSecrets(password = "DoNotWipe")).getOrThrow()
+        val encFile = File(vaultDir, "${profile.id}.r$rev.enc")
         encFile.writeText("CORRUPT_PAYLOAD")
         val corruptSnapshot = encFile.readBytes()
 
-        val errorState = crypto.loadProfileSecretsState(profile.id)
+        val errorState = crypto.loadProfileSecretsStateVersioned(profile.id, rev)
         assertTrue(errorState is SecretsLoadState.Error)
 
         var saveInvoked = false
@@ -572,6 +585,7 @@ class ProfileSecretsPersistenceTest {
 
     @Test
     fun `save write failure keeps editor open, displays error banner, and preserves prior vault`() = runBlocking {
+        assumeTrue(AppBuildMode.isAdminMode)
         val keyProvider = TestAesKeyProvider()
         var failWrite = false
         val writer = AtomicVaultWriter { targetFile, content ->
@@ -586,14 +600,14 @@ class ProfileSecretsPersistenceTest {
 
         val profileId = "save-err-ui-1"
         val profile = buildProfile(id = profileId, name = "Stable Node")
-        assertTrue(repo.saveProfileResult(profile, ProfileSecrets(password = "OriginalSecret")).isSuccess)
-        val encFile = File(vaultDir, "$profileId.enc")
+        assertTrue(repo.saveUserProfileResult(profile, ProfileSecrets(password = "OriginalSecret")).isSuccess)
+        val encFile = File(vaultDir, "$profileId.r1.enc")
         val originalEncBytes = encFile.readBytes()
 
         var editorOpen by mutableStateOf(true)
         var saveErrorMessage by mutableStateOf<String?>(null)
         val currentProfile = repo.getProfile(profileId)
-        val currentSecretsState = repo.getSecretsState(profileId)
+        val currentSecretsState = repo.loadProfileSecretsForUi(profileId)
 
         failWrite = true
         composeRule.setContent {
@@ -611,7 +625,7 @@ class ProfileSecretsPersistenceTest {
                         onSave = { _, _ -> },
                         onSaveRequest = { updated, secretsToPersist, allowClear ->
                             scope.launch {
-                                val res = repo.saveProfileResult(updated, secretsToPersist, allowClear)
+                                val res = repo.saveUserProfileResult(updated, secretsToPersist, allowClear)
                                 if (res.isSuccess) {
                                     editorOpen = false
                                 } else {
@@ -632,6 +646,6 @@ class ProfileSecretsPersistenceTest {
         assertTrue("Editor must stay open on save failure", editorOpen)
         composeRule.onNodeWithTag("editor_save_error_banner").performScrollTo().assertIsDisplayed()
         assertArrayEquals(originalEncBytes, encFile.readBytes())
-        assertEquals("OriginalSecret", (repo.getSecretsState(profileId) as SecretsLoadState.Loaded).secrets.password)
+        assertEquals("OriginalSecret", (repo.loadProfileSecretsForUi(profileId) as SecretsLoadState.Loaded).secrets.password)
     }
 }

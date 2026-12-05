@@ -9,7 +9,6 @@ import com.example.core.logger.AppLogger
 import com.example.data.security.CatalogAppUpdate
 import com.example.data.security.CatalogCryptoEngine
 import com.example.domain.models.ServerHealthStatus
-import com.example.domain.models.TunnelProfile
 import com.example.domain.repositories.ProfileRepository
 import com.example.domain.repositories.SettingsRepository
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +19,8 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.net.InetAddress
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 sealed class CatalogSyncOutcome {
     data class Updated(
@@ -49,6 +50,9 @@ class CatalogSyncRepository(
         tunnelDnsResolver = tunnelDnsResolver
     )
 
+    suspend fun reconcilePendingPrunes(): Int =
+        profileRepository.reconcilePendingPrunes()
+
     suspend fun syncCatalog(
         forceNetworkCheck: Boolean = true,
         overrideUrl: String? = null
@@ -62,8 +66,9 @@ class CatalogSyncRepository(
                 localProfiles.isNotEmpty() &&
                 (now - settings.lastCatalogSyncMillis) in 0 until SYNC_COOLDOWN_MS
             ) {
+                profileRepository.reconcilePendingPrunes()
                 return@runCatching CatalogSyncOutcome.NotModified(
-                    catalogVersion = settings.lastCatalogVersion,
+                    catalogVersion = settings.lastCatalogVersion.toInt(),
                     cooldownSkipped = true
                 )
             }
@@ -92,9 +97,10 @@ class CatalogSyncRepository(
                         settingsRepository.update {
                             it.copy(lastCatalogSyncMillis = now)
                         }
+                        profileRepository.reconcilePendingPrunes()
                         AppLogger.info(TAG, "Catálogo sin cambios (304 Not Modified · 0 bytes descargados)")
                         return@executeWithRoutingAndRetry CatalogSyncOutcome.NotModified(
-                            catalogVersion = settings.lastCatalogVersion,
+                            catalogVersion = settings.lastCatalogVersion.toInt(),
                             cooldownSkipped = false
                         )
                     }
@@ -109,65 +115,31 @@ class CatalogSyncRepository(
                     }
 
                     val newEtag = resp.header("ETag")?.trim()?.takeIf { it.isNotBlank() }
+                    val rawHash = sha256Hex(rawJson)
                     val doc = CatalogCryptoEngine.decodeDocumentFromJson(rawJson).getOrThrow()
                     val decryptedServers = CatalogCryptoEngine.decryptServers(doc.encryptedPayload).getOrThrow()
 
-                    val existingMap = localProfiles.associateBy { it.id }
-                    val syncedIds = HashSet<String>(decryptedServers.size)
-                    val syncedProfiles = ArrayList<TunnelProfile>(decryptedServers.size)
-
-                    for (entry in decryptedServers) {
-                        val existing = existingMap[entry.profile.id]
-                        val mergedTags = (entry.profile.tags + CLOUD_CATALOG_TAG).distinct()
-                        val sameRevision = existing != null && existing.updatedAtMillis == entry.profile.updatedAtMillis
-                        val keepExistingHealth = sameRevision && existing != null && existing.healthStatus != ServerHealthStatus.UNTESTED
-                        val profileToSave = entry.profile.copy(
-                            isFavorite = existing?.isFavorite ?: entry.profile.isFavorite,
-                            lastLatencyMs = if (sameRevision && existing != null) {
-                                existing.lastLatencyMs ?: entry.profile.lastLatencyMs
-                            } else {
-                                entry.profile.lastLatencyMs
-                            },
-                            healthStatus = if (keepExistingHealth && existing != null) {
-                                existing.healthStatus
-                            } else {
-                                entry.profile.healthStatus
-                            },
-                            healthFailureReason = if (keepExistingHealth && existing != null) {
-                                existing.healthFailureReason
-                            } else {
-                                entry.profile.healthFailureReason
-                            },
-                            noteHtmlEnabled = if (AppBuildMode.isAdminMode) existing?.noteHtmlEnabled ?: false else false,
-                            noteHtml = if (AppBuildMode.isAdminMode) existing?.noteHtml.orEmpty() else "",
-                            tags = mergedTags
-                        )
-                        profileRepository.saveProfile(
-                            profile = profileToSave,
-                            secrets = entry.secrets.toProfileSecrets()
-                        )
-                        syncedIds.add(profileToSave.id)
-                        syncedProfiles.add(profileToSave)
+                    val syncedEntries = decryptedServers.map { entry ->
+                        entry.profile to entry.resolvedSecrets()
                     }
+                    val batchResult = profileRepository.upsertCatalogBatch(
+                        syncedEntries = syncedEntries,
+                        catalogVersion = doc.catalogVersion.toLong(),
+                        pruneRemovedRemoteProfiles = !AppBuildMode.isAdminMode
+                    ).getOrThrow()
 
+                    profileRepository.reconcilePendingPrunes()
+
+                    val syncedProfiles = batchResult.syncedProfiles
+                    val syncedIds = syncedProfiles.mapTo(HashSet(syncedProfiles.size)) { it.id }
+                    val allPrunedIds = batchResult.immediatelyPrunedIds + batchResult.deferredPruneIds
                     val preferredActiveId = syncedProfiles.firstOrNull {
                         it.effectiveHealthStatus(now) == ServerHealthStatus.WORKING
                     }?.id ?: syncedProfiles.firstOrNull { !it.isExpired(now) }?.id ?: syncedProfiles.firstOrNull()?.id
 
-                    // In Client mode, prune stale cloud-catalog servers removed remotely
-                    val prunedIds = HashSet<String>()
-                    if (!AppBuildMode.isAdminMode) {
-                        for (local in localProfiles) {
-                            if (CLOUD_CATALOG_TAG in local.tags && local.id !in syncedIds) {
-                                profileRepository.deleteProfile(local.id)
-                                prunedIds.add(local.id)
-                            }
-                        }
-                    }
-
                     settingsRepository.update { current ->
                         val currentSelectedValid = current.selectedProfileId != null &&
-                            current.selectedProfileId !in prunedIds &&
+                            current.selectedProfileId !in allPrunedIds &&
                             (AppBuildMode.isAdminMode || current.selectedProfileId in syncedIds)
                         current.copy(
                             selectedProfileId = if (currentSelectedValid) {
@@ -177,7 +149,8 @@ class CatalogSyncRepository(
                             },
                             catalogEtag = newEtag ?: current.catalogEtag,
                             lastCatalogSyncMillis = now,
-                            lastCatalogVersion = doc.catalogVersion,
+                            lastCatalogVersion = doc.catalogVersion.toLong(),
+                            lastCatalogHash = rawHash,
                             lastCatalogAnnouncement = doc.announcement
                         )
                     }
@@ -269,6 +242,12 @@ class CatalogSyncRepository(
             }
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
         }
+    }
+
+    private fun sha256Hex(raw: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     companion object {

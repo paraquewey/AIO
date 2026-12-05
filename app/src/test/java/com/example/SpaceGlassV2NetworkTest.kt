@@ -515,7 +515,8 @@ class SpaceGlassV2NetworkTest {
         val entry = decrypted.first()
         assertEquals("srv-mx-1", entry.profile.id)
         assertEquals("México Ultra SSH", entry.profile.name)
-        assertEquals(profile.rawHttpPayload, entry.profile.rawHttpPayload)
+        assertEquals("", entry.profile.rawHttpPayload)
+        assertEquals(profile.rawHttpPayload, entry.secrets.rawHttpPayload)
         assertEquals(null, entry.profile.passwordSecretId)
         assertEquals("pw-main-123", entry.secrets.password)
         assertEquals(secrets.privateKeyPem, entry.secrets.privateKeyPem)
@@ -717,7 +718,7 @@ class SpaceGlassV2NetworkTest {
             assertNotNull(updated.pendingAppUpdate)
             assertEquals(BuildConfig.VERSION_CODE + 5, updated.pendingAppUpdate!!.latestVersionCode)
             assertEquals("Brasil Pro", profileRepo.getProfile("cloud-br-1")?.name)
-            assertEquals("br-pass-55", profileRepo.getSecrets("cloud-br-1").password)
+            assertEquals("br-pass-55", profileRepo.loadSessionMaterialForVpn("cloud-br-1").getOrThrow().second.password)
             assertEquals("\"etag-v5\"", settingsRepo.settings.first().catalogEtag)
 
             // 2. Subsequent check sends If-None-Match and receives 304 Not Modified
@@ -736,6 +737,7 @@ class SpaceGlassV2NetworkTest {
 
     @Test
     fun `immutable server numbering never reuses deleted numbers and preserves audit metadata on edit`() = runBlocking {
+        org.junit.Assume.assumeTrue(com.example.core.config.AppBuildMode.isAdminMode)
         val context = RuntimeEnvironment.getApplication()
         val db = Room.inMemoryDatabaseBuilder(context, AioDatabase::class.java)
             .allowMainThreadQueries()
@@ -761,7 +763,7 @@ class SpaceGlassV2NetworkTest {
                 updatedAtMillis = baseTime + i * 1_000L
             )
             ids += p.id
-            repo.saveProfile(p, ProfileSecrets(password = "pw-$i"))
+            repo.saveUserProfileResult(p, ProfileSecrets(password = "pw-$i")).getOrThrow()
         }
 
         val initialNumbers = repo.getAllProfiles().associate { it.id to it.serverNumber }
@@ -769,8 +771,8 @@ class SpaceGlassV2NetworkTest {
         assertEquals(5, settingsRepo.settings.first().lastAssignedServerNumber)
 
         // Delete #2 and #4 -> remaining keep #1, #3, #5 untouched
-        repo.deleteProfile("srv-2")
-        repo.deleteProfile("srv-4")
+        repo.deleteUserProfile("srv-2").getOrThrow()
+        repo.deleteUserProfile("srv-4").getOrThrow()
         val afterDelete = repo.getAllProfiles().associate { it.id to it.serverNumber }
         assertEquals(mapOf("srv-1" to 1, "srv-3" to 3, "srv-5" to 5), afterDelete)
         assertEquals(5, settingsRepo.settings.first().lastAssignedServerNumber)
@@ -785,20 +787,20 @@ class SpaceGlassV2NetworkTest {
             createdAtMillis = baseTime + 10_000L,
             updatedAtMillis = baseTime + 10_000L
         )
-        repo.saveProfile(srv6, ProfileSecrets(password = "pw-6"))
+        repo.saveUserProfileResult(srv6, ProfileSecrets(password = "pw-6")).getOrThrow()
         assertEquals(6, repo.getProfile("srv-6")?.serverNumber)
         assertEquals(6, settingsRepo.settings.first().lastAssignedServerNumber)
 
         // Editing srv-3 preserves #3 and original createdAtMillis while updating editCount
         val existing3 = repo.getProfile("srv-3")!!
-        repo.saveProfile(
+        repo.saveUserProfileResult(
             existing3.copy(
                 name = "Nodo 3 Editado",
                 updatedAtMillis = baseTime + 99_000L,
                 editCount = existing3.editCount + 1
             ),
             null
-        )
+        ).getOrThrow()
         val edited3 = repo.getProfile("srv-3")!!
         assertEquals(3, edited3.serverNumber)
         assertEquals(existing3.createdAtMillis, edited3.createdAtMillis)

@@ -56,7 +56,7 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [36], application = TestAioTunnelApplication::class)
 class AioRobolectricUiTest {
 
     @get:Rule

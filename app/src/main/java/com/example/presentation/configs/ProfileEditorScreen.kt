@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -52,15 +53,19 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.core.config.AppBuildMode
 import com.example.domain.models.AppSettings
 import com.example.domain.models.DnsMode
 import com.example.domain.models.ProfileSecrets
@@ -72,6 +77,7 @@ import com.example.domain.models.SshAuthMethod
 import com.example.domain.models.TransportType
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
+import com.example.domain.models.UnifiedSshEndpointParser
 import com.example.presentation.components.GlassCard
 import com.example.presentation.components.SafeNoteHtmlWebView
 import com.example.presentation.components.ServerAuditFormatters
@@ -99,7 +105,8 @@ fun ProfileEditorScreen(
     expectedProfileId: String? = existingProfile?.id,
     isSaving: Boolean = false,
     saveErrorMessage: String? = null,
-    onSaveRequest: ((TunnelProfile, ProfileSecrets?, Boolean) -> Unit)? = null
+    onSaveRequest: ((TunnelProfile, ProfileSecrets?, Boolean) -> Unit)? = null,
+    isAdminMode: Boolean = AppBuildMode.isAdminMode
 ) {
     LaunchedEffect(Unit) { onLoadInstalledApps() }
 
@@ -147,7 +154,8 @@ fun ProfileEditorScreen(
     }
     var tlsSni by remember(profileKey) { mutableStateOf(existingProfile?.tlsServerName ?: "") }
     var verifyTls by remember(profileKey) { mutableStateOf(existingProfile?.verifyTlsCertificate ?: true) }
-    var rawHttpPayload by remember(profileKey) { mutableStateOf(existingProfile?.rawHttpPayload ?: "") }
+    var rawHttpPayload by remember(profileKey) { mutableStateOf(initialLoadedSecrets?.rawHttpPayload ?: "") }
+    var rawHttpPayloadDirty by remember(profileKey) { mutableStateOf(false) }
 
     var useCustomDns by remember(profileKey) { mutableStateOf(existingProfile?.useCustomDns ?: false) }
     var dnsMode by remember(profileKey) {
@@ -195,6 +203,9 @@ fun ProfileEditorScreen(
     var expiryDaysText by remember(profileKey) { mutableStateOf("") }
     var showAppPicker by remember { mutableStateOf(false) }
     var validationError by remember(profileKey) { mutableStateOf<String?>(null) }
+    var unifiedSshInput by remember(profileKey) { mutableStateOf("") }
+    var unifiedSshError by remember(profileKey) { mutableStateOf<String?>(null) }
+    var unifiedSshAppliedHint by remember(profileKey) { mutableStateOf(false) }
 
     var hydratedProfileId by remember(profileKey) { mutableStateOf(existingProfile?.id) }
     var lastHydratedSecrets by remember(profileKey) { mutableStateOf(initialLoadedSecrets) }
@@ -220,7 +231,6 @@ fun ProfileEditorScreen(
             tlsEnabled = existingProfile.tlsEnabled
             tlsSni = existingProfile.tlsServerName
             verifyTls = existingProfile.verifyTlsCertificate
-            rawHttpPayload = existingProfile.rawHttpPayload
             useCustomDns = existingProfile.useCustomDns
             if (existingProfile.useCustomDns) {
                 dnsMode = existingProfile.dnsMode
@@ -256,6 +266,7 @@ fun ProfileEditorScreen(
             if (!passphraseDirty) keyPassphrase = loaded.keyPassphrase
             if (!jumpPasswordDirty) jumpPassword = loaded.jumpPassword
             if (!jumpKeyDirty) jumpKeyPem = loaded.jumpPrivateKeyPem
+            if (!rawHttpPayloadDirty) rawHttpPayload = loaded.rawHttpPayload
             lastHydratedSecrets = loaded
         }
     }
@@ -376,7 +387,7 @@ fun ProfileEditorScreen(
                                 tlsEnabled = tlsEnabled || protocol == TunnelProtocol.HTTPS_PROXY,
                                 tlsServerName = tlsSni.trim(),
                                 verifyTlsCertificate = verifyTls,
-                                rawHttpPayload = rawHttpPayload,
+                                rawHttpPayload = "",
                                 dnsMode = effectiveProfileDnsMode,
                                 useCustomDns = isCustomDns,
                                 dnsServer = cleanDns1,
@@ -403,22 +414,25 @@ fun ProfileEditorScreen(
                                 healthStatus = resolvedHealthStatus,
                                 healthFailureReason = resolvedHealthReason
                             )
-                            val loadedSecrets = (secretsLoadState as SecretsLoadState.Loaded).secrets
+                            val loadedSecrets = secretsLoadState.secrets
                             val resolvedSecrets = ProfileSecrets(
                                 password = if (passwordDirty) password else loadedSecrets.password,
                                 privateKeyPem = if (privateKeyDirty) privateKeyPem else loadedSecrets.privateKeyPem,
                                 keyPassphrase = if (passphraseDirty) keyPassphrase else loadedSecrets.keyPassphrase,
                                 jumpPassword = if (jumpPasswordDirty) jumpPassword else loadedSecrets.jumpPassword,
-                                jumpPrivateKeyPem = if (jumpKeyDirty) jumpKeyPem else loadedSecrets.jumpPrivateKeyPem
+                                jumpPrivateKeyPem = if (jumpKeyDirty) jumpKeyPem else loadedSecrets.jumpPrivateKeyPem,
+                                rawHttpPayload = if (rawHttpPayloadDirty) rawHttpPayload else loadedSecrets.rawHttpPayload
                             )
                             val anySecretDirty = passwordDirty || privateKeyDirty || passphraseDirty ||
-                                jumpPasswordDirty || jumpKeyDirty
+                                jumpPasswordDirty || jumpKeyDirty || rawHttpPayloadDirty
                             val secretsToPersist: ProfileSecrets? = if (existingProfile != null && !anySecretDirty) {
                                 null
                             } else {
                                 resolvedSecrets
                             }
-                            val allowClearExisting = existingProfile != null && anySecretDirty && !resolvedSecrets.hasAnySecret()
+                            val allowClearExisting = existingProfile != null &&
+                                anySecretDirty &&
+                                !resolvedSecrets.hasAnyVaultMaterial()
 
                             validationError = null
                             if (onSaveRequest != null) {
@@ -745,6 +759,137 @@ fun ProfileEditorScreen(
                 GlassCard {
                     Text("Servidor y credenciales", style = MaterialTheme.typography.titleMedium, color = SpaceEmerald)
                     Spacer(Modifier.height(8.dp))
+                    if (isAdminMode) {
+                        val fallbackUnifiedError = stringResource(R.string.unified_ssh_invalid_fallback)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = SpaceCyan.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, SpaceCyan.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("unified_ssh_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Bolt,
+                                        contentDescription = null,
+                                        tint = SpaceCyan,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.unified_ssh_title),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = SpaceCyan
+                                    )
+                                }
+                                Text(
+                                    text = stringResource(R.string.unified_ssh_subtitle),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedTextField(
+                                    value = unifiedSshInput,
+                                    onValueChange = {
+                                        unifiedSshInput = it
+                                        unifiedSshError = null
+                                        unifiedSshAppliedHint = false
+                                    },
+                                    label = { Text(stringResource(R.string.unified_ssh_input_label)) },
+                                    placeholder = { Text(stringResource(R.string.unified_ssh_input_placeholder)) },
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    singleLine = true,
+                                    isError = unifiedSshError != null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("unified_ssh_input")
+                                )
+                                unifiedSshError?.let { errText ->
+                                    Text(
+                                        text = errText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.testTag("unified_ssh_error")
+                                    )
+                                }
+                                if (unifiedSshAppliedHint && unifiedSshError == null) {
+                                    Text(
+                                        text = stringResource(R.string.unified_ssh_applied_hint),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SpaceEmerald,
+                                        modifier = Modifier.testTag("unified_ssh_applied_hint")
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            UnifiedSshEndpointParser.parse(unifiedSshInput)
+                                                .onSuccess { parsed ->
+                                                    host = parsed.host
+                                                    hostDirty = true
+                                                    portStr = parsed.port.toString()
+                                                    portDirty = true
+                                                    username = parsed.username
+                                                    usernameDirty = true
+                                                    password = parsed.password
+                                                    passwordDirty = true
+                                                    if (parsed.password.isNotEmpty()) {
+                                                        authMethod = SshAuthMethod.PASSWORD
+                                                        authMethodDirty = true
+                                                    }
+                                                    unifiedSshError = null
+                                                    unifiedSshAppliedHint = true
+                                                }
+                                                .onFailure { err ->
+                                                    unifiedSshError = err.message ?: fallbackUnifiedError
+                                                    unifiedSshAppliedHint = false
+                                                }
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("apply_unified_ssh_button")
+                                    ) {
+                                        Text(stringResource(R.string.unified_ssh_apply_button))
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                val parsedPort = portStr.trim().toIntOrNull() ?: 0
+                                                UnifiedSshEndpointParser.format(
+                                                    host = host,
+                                                    port = parsedPort,
+                                                    username = username,
+                                                    password = password
+                                                )
+                                            }.onSuccess { formatted ->
+                                                unifiedSshInput = formatted
+                                                unifiedSshError = null
+                                                unifiedSshAppliedHint = false
+                                            }.onFailure { err ->
+                                                unifiedSshError = err.message ?: fallbackUnifiedError
+                                                unifiedSshAppliedHint = false
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("fill_unified_ssh_button")
+                                    ) {
+                                        Text(stringResource(R.string.unified_ssh_fill_button))
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = host,
@@ -980,7 +1125,10 @@ fun ProfileEditorScreen(
                         Spacer(Modifier.height(10.dp))
                         OutlinedTextField(
                             value = rawHttpPayload,
-                            onValueChange = { rawHttpPayload = it },
+                            onValueChange = {
+                                rawHttpPayload = it
+                                rawHttpPayloadDirty = true
+                            },
                             label = { Text("Payload HTTP / WebSocket (Crudo)") },
                             placeholder = {
                                 Text("Ej: GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf][split]")

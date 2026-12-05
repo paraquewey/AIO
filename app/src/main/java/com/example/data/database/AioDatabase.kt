@@ -6,10 +6,12 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.core.config.AppBuildMode
+import org.json.JSONArray
 
 @Database(
     entities = [TunnelProfileEntity::class],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class AioDatabase : RoomDatabase() {
@@ -127,6 +129,101 @@ abstract class AioDatabase : RoomDatabase() {
             }
         }
 
+        internal fun ensureRemoteIdTriggers(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS aio_trg_remote_id_unique_insert
+                BEFORE INSERT ON tunnel_profiles
+                WHEN NEW.remoteId IS NOT NULL
+                BEGIN
+                    SELECT CASE WHEN EXISTS (
+                        SELECT 1 FROM tunnel_profiles
+                        WHERE remoteId = NEW.remoteId AND id != NEW.id
+                    ) THEN RAISE(ABORT, 'UNIQUE constraint failed: tunnel_profiles.remoteId') END;
+                END
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                CREATE TRIGGER IF NOT EXISTS aio_trg_remote_id_unique_update
+                BEFORE UPDATE ON tunnel_profiles
+                WHEN NEW.remoteId IS NOT NULL
+                BEGIN
+                    SELECT CASE WHEN EXISTS (
+                        SELECT 1 FROM tunnel_profiles
+                        WHERE remoteId = NEW.remoteId AND id != NEW.id
+                    ) THEN RAISE(ABORT, 'UNIQUE constraint failed: tunnel_profiles.remoteId') END;
+                END
+                """.trimIndent()
+            )
+        }
+
+        internal fun createMigration7To8(isAdminMode: Boolean = AppBuildMode.isAdminMode): Migration =
+            object : Migration(7, 8) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN originName TEXT NOT NULL DEFAULT 'LOCAL'")
+                    db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN remoteId TEXT")
+                    db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN catalogVersion INTEGER NOT NULL DEFAULT 0")
+                    db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN secretRevision INTEGER NOT NULL DEFAULT 0")
+                    db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN isEditable INTEGER NOT NULL DEFAULT 1")
+                    db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN isExportable INTEGER NOT NULL DEFAULT 1")
+                    db.execSQL("ALTER TABLE tunnel_profiles ADD COLUMN pendingPrune INTEGER NOT NULL DEFAULT 0")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS index_tunnel_profiles_remoteId ON tunnel_profiles(remoteId)")
+                    ensureRemoteIdTriggers(db)
+
+                    if (!isAdminMode) {
+                        val idsToPromote = mutableListOf<Pair<String, String>>()
+                        db.query("SELECT id, tagsJson, remoteId FROM tunnel_profiles").use { cursor ->
+                            while (cursor.moveToNext()) {
+                                val id = cursor.getString(0)
+                                val tagsJson = cursor.getString(1) ?: "[]"
+                                val existingRemoteId = if (cursor.isNull(2)) null else cursor.getString(2)
+                                if (hasExactCloudCatalogTag(tagsJson)) {
+                                    idsToPromote += id to (existingRemoteId ?: id)
+                                }
+                            }
+                        }
+                        for ((id, resolvedRemoteId) in idsToPromote) {
+                            db.execSQL(
+                                """
+                                UPDATE tunnel_profiles
+                                SET originName = 'REMOTE',
+                                    remoteId = COALESCE(remoteId, ?),
+                                    isEditable = 0,
+                                    isExportable = 0
+                                WHERE id = ?
+                                """.trimIndent(),
+                                arrayOf(resolvedRemoteId, id)
+                            )
+                        }
+                    }
+                }
+            }
+
+        private fun hasExactCloudCatalogTag(tagsJson: String): Boolean {
+            return runCatching {
+                val arr = JSONArray(tagsJson)
+                for (i in 0 until arr.length()) {
+                    if (arr.optString(i) == "cloud-catalog") {
+                        return@runCatching true
+                    }
+                }
+                false
+            }.getOrDefault(false)
+        }
+
+        val MIGRATION_7_8 = createMigration7To8()
+
+        internal val TRIGGERS_CALLBACK = object : Callback() {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                ensureRemoteIdTriggers(db)
+            }
+
+            override fun onOpen(db: SupportSQLiteDatabase) {
+                ensureRemoteIdTriggers(db)
+            }
+        }
+
         @Volatile
         private var instance: AioDatabase? = null
 
@@ -154,11 +251,13 @@ abstract class AioDatabase : RoomDatabase() {
                         MIGRATION_3_4,
                         MIGRATION_4_5,
                         MIGRATION_5_6,
-                        MIGRATION_6_7
-                    ).build().also {
-                        instance = it
-                        instanceAppContext = java.lang.ref.WeakReference(appCtx)
-                    }
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    ).addCallback(TRIGGERS_CALLBACK)
+                        .build().also {
+                            instance = it
+                            instanceAppContext = java.lang.ref.WeakReference(appCtx)
+                        }
                 }
             }
         }

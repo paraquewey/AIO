@@ -14,6 +14,12 @@ import com.example.ui.theme.TextureSlot
 import com.example.ui.theme.ThemePackManager
 import com.example.core.config.AppBuildMode
 import com.example.core.logger.AppLogger
+import com.example.core.logger.ConsoleEnvironmentReader
+import com.example.core.logger.ConsoleFailureEvaluation
+import com.example.core.logger.ConsoleLogProjector
+import com.example.core.logger.ConsoleSessionHeader
+import com.example.core.logger.IncrementalLogProjectionCache
+import com.example.core.logger.ProjectedLogEntry
 import com.example.core.network.AdaptiveNetworkTuner
 import com.example.core.network.AdaptiveTuningResult
 import com.example.data.import_export.ConfigParserAndExporter
@@ -24,6 +30,7 @@ import com.example.data.security.CloudAdminConfig
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.AppSettings
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.DiagnosticCheckResult
 import com.example.domain.models.DiagnosticStatus
 import com.example.domain.models.DnsLeakReport
@@ -40,7 +47,7 @@ import com.example.domain.models.SshHostKeyChallenge
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
 import com.example.domain.models.TunnelStatistics
-import com.example.engines.http.HttpConnectProxyEngine
+import com.example.domain.repositories.SaveProfileOutcome
 import com.example.vpn.tun.DnsManager
 import com.example.vpn.tun.TunnelSocketBridge
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +58,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -112,6 +120,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val pendingHostKeyChallenge: StateFlow<SshHostKeyChallenge?> = connectionManager.pendingHostKeyChallenge
     val wifiProxyActivePort: StateFlow<Int?> = connectionManager.wifiProxyActivePort
     val logs: StateFlow<List<LogEntry>> = AppLogger.logs
+
+    private val logProjectionCache = IncrementalLogProjectionCache()
+
+    val projectedConsoleLogs: StateFlow<List<ProjectedLogEntry>> = combine(
+        AppLogger.logs,
+        settingsRepo.settings
+    ) { rawLogs, currentSettings ->
+        logProjectionCache.project(
+            rawLogs = rawLogs,
+            mode = currentSettings.consoleLogMode,
+            isAdminMode = AppBuildMode.isAdminMode
+        )
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val sessionHeaderRefreshTick = MutableStateFlow(0L)
+    @Volatile
+    private var sessionHeaderTimestampMillis: Long = System.currentTimeMillis()
+    @Volatile
+    private var sessionHeaderAttemptCount: Int = 0
+    @Volatile
+    private var lastHeaderWasInactive: Boolean = true
+
+    val consoleSessionHeader: StateFlow<ConsoleSessionHeader> = combine(
+        connectionState,
+        app.adaptiveNetworkTuner.state,
+        sessionHeaderRefreshTick
+    ) { connState, _, _ ->
+        when (connState) {
+            is ConnectionState.Preparing,
+            is ConnectionState.Connecting -> {
+                if (lastHeaderWasInactive) {
+                    sessionHeaderTimestampMillis = System.currentTimeMillis()
+                    sessionHeaderAttemptCount = 1
+                }
+                lastHeaderWasInactive = false
+            }
+            is ConnectionState.Reconnecting -> {
+                sessionHeaderAttemptCount = connState.attempt
+                lastHeaderWasInactive = false
+            }
+            is ConnectionState.Connected -> {
+                sessionHeaderAttemptCount = 0
+                lastHeaderWasInactive = false
+            }
+            is ConnectionState.Disconnected,
+            is ConnectionState.Error -> {
+                sessionHeaderAttemptCount = 0
+                lastHeaderWasInactive = true
+            }
+            is ConnectionState.Disconnecting -> Unit
+        }
+        val snapshot = ConsoleEnvironmentReader.readSnapshot(
+            context = app,
+            connectionState = connState,
+            isAdminMode = AppBuildMode.isAdminMode
+        )
+        ConsoleSessionHeader(
+            sessionTimestampMillis = sessionHeaderTimestampMillis,
+            appVersionLabel = snapshot.appVersionLabel,
+            deviceLabel = snapshot.deviceLabel,
+            networkTransportLabel = snapshot.networkTransportLabel,
+            carrierName = snapshot.carrierName,
+            physicalIpAddress = snapshot.physicalIpAddress,
+            tunIpAddress = snapshot.tunIpAddress,
+            connectionStateLabel = when (connState) {
+                is ConnectionState.Connected -> "CONECTADO"
+                is ConnectionState.Preparing,
+                is ConnectionState.Connecting,
+                is ConnectionState.Reconnecting -> "INTENTANDO"
+                is ConnectionState.Disconnecting,
+                is ConnectionState.Error,
+                ConnectionState.Disconnected -> "DESCONECTADO"
+            },
+            attemptCount = sessionHeaderAttemptCount,
+            hardwareLabel = snapshot.hardwareLabel,
+            androidOsLabel = snapshot.androidOsLabel
+        )
+    }.flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ConsoleSessionHeader())
+
+    private val _dismissedFailureSequenceKey = MutableStateFlow<String?>(null)
+
+    val consoleFailureEvaluation: StateFlow<ConsoleFailureEvaluation> = combine(
+        AppLogger.logs,
+        connectionState
+    ) { rawLogs, connState ->
+        ConsoleLogProjector.evaluateFailures(
+            rawLogs = rawLogs,
+            connectionState = connState,
+            readOnlyCoordinatorFailures = connectionManager.reconnectCoordinator.currentConsecutiveFailures
+        )
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, ConsoleFailureEvaluation())
+
+    val showSixFailureBanner: StateFlow<Boolean> = combine(
+        consoleFailureEvaluation,
+        _dismissedFailureSequenceKey
+    ) { eval, dismissedKey ->
+        val sameDismissedSequence = dismissedKey != null && (
+            eval.sequenceKey == dismissedKey ||
+                eval.sequenceKey == "session_default" ||
+                eval.sequenceKey.startsWith("reconn_")
+            )
+        eval.shouldSuggestReport && !sameDismissedSequence
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private val _diagnosticResults = MutableStateFlow(defaultDiagnosticChecks())
     val diagnosticResults: StateFlow<List<DiagnosticCheckResult>> = _diagnosticResults.asStateFlow()
@@ -195,11 +309,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _isSettingsHydrated.value = true
             }
         }
+        viewModelScope.launch {
+            connectionState.collect { connState ->
+                if (connState is ConnectionState.Connected) {
+                    _dismissedFailureSequenceKey.value = null
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             settingsRepo.ensureDnsDefaultsMigrated()
             _knownHostKeys.value = hostKeyStore.getAllRecords()
             _keystoreHardwareAvailable.value = app.cryptoManager.isKeystoreHardwareAvailable()
             _cloudAdminConfig.value = cloudAdminStore.load()
+            runCatching { app.startupInitJob.join() }
             profileRepo.backfillMissingServerNumbers()
             val localEmpty = profileRepo.getAllProfiles().isEmpty()
             if (!AppBuildMode.isAdminMode && localEmpty) {
@@ -288,40 +410,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         selectAfterSave: Boolean = true
     ): Result<Unit> {
         val result = withContext(Dispatchers.IO) {
-            profileRepo.saveProfileResult(
+            profileRepo.saveUserProfileResult(
                 profile = profile,
                 secrets = secrets,
                 allowClearExistingSecrets = allowClearExistingSecrets
             )
         }
-        result.onSuccess {
-            if (selectAfterSave) {
-                settingsRepo.selectProfile(profile.id)
+        result.onSuccess { outcome ->
+            when (outcome) {
+                is SaveProfileOutcome.Saved -> {
+                    if (selectAfterSave) {
+                        settingsRepo.selectProfile(outcome.profile.id)
+                    }
+                    AppLogger.info("Profiles", "Perfil '${outcome.profile.name}' (${outcome.profile.protocol.badgeCode}) guardado.")
+                    _userMessage.value = "Perfil '${outcome.profile.name}' guardado."
+                }
+                is SaveProfileOutcome.DetachedLocalCopy -> {
+                    if (selectAfterSave) {
+                        settingsRepo.selectProfile(outcome.copiedProfile.id)
+                    }
+                    AppLogger.info("Profiles", "Servidor remoto clonado localmente como '${outcome.copiedProfile.name}'.")
+                    _userMessage.value = "Servidor remoto clonado a copia local: '${outcome.copiedProfile.name}'."
+                }
             }
-            AppLogger.info("Profiles", "Perfil '${profile.name}' (${profile.protocol.badgeCode}) guardado.")
-            _userMessage.value = "Perfil '${profile.name}' guardado."
         }.onFailure { err ->
             val reason = err.message?.takeIf { it.isNotBlank() }
                 ?: "Error al guardar credenciales en el almacén seguro."
             AppLogger.warn("Profiles", "No se pudo guardar '${profile.name}': $reason")
             _userMessage.value = reason
         }
-        return result
+        return result.map { }
     }
-
-    suspend fun loadSecretsForEditorAsync(profileId: String): ProfileSecrets =
-        withContext(Dispatchers.IO) {
-            profileRepo.getSecrets(profileId)
-        }
 
     suspend fun loadSecretsStateForEditorAsync(profileId: String): SecretsLoadState =
         withContext(Dispatchers.IO) {
-            profileRepo.getSecretsState(profileId)
+            profileRepo.loadProfileSecretsForUi(profileId)
         }
 
     fun duplicateProfile(profileId: String) {
         viewModelScope.launch {
-            val copy = profileRepo.duplicateProfile(profileId)
+            val copy = runCatching { profileRepo.duplicateUserProfile(profileId) }.getOrNull()
             if (copy != null) {
                 _userMessage.value = "Perfil duplicado: '${copy.name}'."
             } else {
@@ -332,12 +460,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteProfile(profileId: String) {
         viewModelScope.launch {
-            profileRepo.deleteProfile(profileId)
-            if (settings.value.selectedProfileId == profileId) {
-                val remaining = profiles.value.firstOrNull { it.id != profileId }?.id
-                settingsRepo.selectProfile(remaining)
-            }
-            _userMessage.value = "Perfil eliminado de forma segura."
+            profileRepo.deleteUserProfile(profileId)
+                .onSuccess {
+                    if (settings.value.selectedProfileId == profileId) {
+                        val remaining = profiles.value.firstOrNull { it.id != profileId }?.id
+                        settingsRepo.selectProfile(remaining)
+                    }
+                    _userMessage.value = "Perfil eliminado de forma segura."
+                }
+                .onFailure { err ->
+                    _userMessage.value = err.message ?: "No se pudo eliminar el perfil."
+                }
         }
     }
 
@@ -349,6 +482,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { entries ->
                 val existingNames = profileRepo.getAllProfiles().map { it.name }.toMutableSet()
                 var lastId: String? = null
+                var importedCount = 0
+                var firstError: String? = null
                 for (entry in entries) {
                     var candidateName = entry.profile.name
                     if (existingNames.contains(candidateName)) {
@@ -356,14 +491,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     existingNames.add(candidateName)
                     val safeProfile = entry.profile.copy(name = candidateName)
-                    profileRepo.saveProfile(safeProfile, entry.secrets)
-                    lastId = safeProfile.id
+                    profileRepo.saveUserProfileResult(safeProfile, entry.secrets)
+                        .onSuccess { outcome ->
+                            importedCount++
+                            lastId = when (outcome) {
+                                is SaveProfileOutcome.Saved -> outcome.profile.id
+                                is SaveProfileOutcome.DetachedLocalCopy -> outcome.copiedProfile.id
+                            }
+                        }
+                        .onFailure { err ->
+                            if (firstError == null) firstError = err.message
+                        }
                 }
-                if (settings.value.selectedProfileId == null && lastId != null) {
-                    settingsRepo.selectProfile(lastId)
+                if (importedCount > 0) {
+                    if (settings.value.selectedProfileId == null && lastId != null) {
+                        settingsRepo.selectProfile(lastId)
+                    }
+                    AppLogger.info("Import", "Importados $importedCount perfil(es) tras validación estricta.")
+                    _userMessage.value = "Se importaron $importedCount perfil(es) correctamente."
+                } else {
+                    _userMessage.value = firstError ?: "No se pudieron importar los perfiles."
                 }
-                AppLogger.info("Import", "Importados ${entries.size} perfil(es) tras validación estricta.")
-                _userMessage.value = "Se importaron ${entries.size} perfil(es) correctamente."
             }.onFailure { err ->
                 AppLogger.warn("Import", "Importación rechazada: ${err.message}")
                 _userMessage.value = err.message ?: "Error al importar configuración."
@@ -373,9 +521,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun buildExportJson(profileIds: List<String>?, includeSecrets: Boolean): String {
         return withContext(Dispatchers.IO) {
-            val all = profileRepo.getAllProfiles()
-            val target = if (profileIds == null) all else all.filter { it.id in profileIds }
-            val pairs = target.map { p -> p to profileRepo.getSecrets(p.id) }
+            val pairs = if (includeSecrets) {
+                profileRepo.loadUserExportableProfilesWithSecrets(profileIds).getOrThrow()
+            } else {
+                profileRepo.loadSanitizedProfilesForExport(profileIds)
+            }
             ConfigParserAndExporter.exportProfilesToJson(pairs, includeSecrets = includeSecrets)
         }
     }
@@ -403,7 +553,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isPublishingCatalog.value = true
             try {
                 val allServers = withContext(Dispatchers.IO) {
-                    profileRepo.getAllProfiles().map { p -> p to profileRepo.getSecrets(p.id) }
+                    profileRepo.loadCatalogPublishEntries()
+                }.getOrElse { err ->
+                    _userMessage.value = err.message ?: "No se pudieron cargar los servidores para publicar."
+                    return@launch
                 }
                 val filteredServers = if (onlyWorkingServers) {
                     allServers.filter { it.first.effectiveHealthStatus() == ServerHealthStatus.WORKING }
@@ -425,7 +578,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _cloudAdminConfig.value = withContext(Dispatchers.IO) { cloudAdminStore.load() }
                     settingsRepo.update {
                         it.copy(
-                            lastCatalogVersion = pub.catalogVersion,
+                            lastCatalogVersion = pub.catalogVersion.toLong(),
                             lastCatalogAnnouncement = announcement.trim()
                         )
                     }
@@ -446,19 +599,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onReady: (Int, String) -> Unit
     ) {
         viewModelScope.launch {
-            val (version, jsonText) = withContext(Dispatchers.IO) {
-                val all = profileRepo.getAllProfiles().map { p -> p to profileRepo.getSecrets(p.id) }
-                val servers = if (onlyWorkingServers) {
-                    all.filter { it.first.effectiveHealthStatus() == ServerHealthStatus.WORKING }
-                } else {
-                    all
+            val outcome = withContext(Dispatchers.IO) {
+                profileRepo.loadCatalogPublishEntries().map { all ->
+                    val servers = if (onlyWorkingServers) {
+                        all.filter { it.first.effectiveHealthStatus() == ServerHealthStatus.WORKING }
+                    } else {
+                        all
+                    }
+                    gitHubPublisher.buildOfflineCatalogJson(
+                        servers = servers,
+                        request = PublishCatalogRequest(announcement = announcement, appUpdate = appUpdate)
+                    )
                 }
-                gitHubPublisher.buildOfflineCatalogJson(
-                    servers = servers,
-                    request = PublishCatalogRequest(announcement = announcement, appUpdate = appUpdate)
-                )
             }
-            onReady(version, jsonText)
+            outcome.onSuccess { (version, jsonText) ->
+                onReady(version, jsonText)
+            }.onFailure { err ->
+                _userMessage.value = err.message ?: "No se pudo generar el catálogo offline."
+            }
         }
     }
 
@@ -527,7 +685,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVpnConnection(profileId: String) {
-        connectionManager.startVpn(profileId)
+        _dismissedFailureSequenceKey.value = null
+        viewModelScope.launch {
+            connectionManager.prepareAndStartVpn(profileId).onFailure { err ->
+                _userMessage.value = err.message ?: "Error al iniciar túnel."
+            }
+        }
     }
 
     fun stopVpnConnection() {
@@ -1342,22 +1505,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val t0 = System.currentTimeMillis()
                     val useTls = activeProfile.protocol == TunnelProtocol.HTTPS_PROXY || activeProfile.tlsEnabled
                     if (activeProfile.protocol == TunnelProtocol.HTTP_PROXY || activeProfile.protocol == TunnelProtocol.HTTPS_PROXY) {
-                        val secrets = profileRepo.getSecrets(activeProfile.id)
-                        val probe = runCatching {
-                            HttpConnectProxyEngine.probeHttpEndpoint(activeProfile, secrets, timeoutMs = 3_500)
-                        }
+                        val probe = profileRepo.runHttpEndpointDiagnostic(activeProfile.id, timeoutMs = 3_500)
                         val dt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
                         probe.fold(
-                            onSuccess = { (latency, statusLine) ->
-                                profileRepo.updateLatency(activeProfile.id, latency)
+                            onSuccess = { outcome ->
                                 val modeTag = if (useTls) "TLS + HTTP" else "TCP + HTTP (sin TLS)"
-                                val payloadTag = if (activeProfile.rawHttpPayload.isBlank()) "directo" else "Payload crudo"
+                                val payloadTag = if (outcome.hasRawPayload) "Payload crudo" else "directo"
                                 DiagnosticCheckResult(
                                     id = "server_probe",
                                     title = "Endpoint ${activeProfile.host}:${activeProfile.port}",
                                     status = DiagnosticStatus.PASSED,
-                                    summary = "$modeTag ($payloadTag) -> $statusLine",
-                                    latencyMs = latency,
+                                    summary = "$modeTag ($payloadTag) -> ${outcome.statusLine}",
+                                    latencyMs = outcome.latencyMs,
                                     timestampMillis = System.currentTimeMillis()
                                 )
                             },
@@ -1691,6 +1850,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearLogs() {
         AppLogger.clear()
     }
+
+    fun setConsoleLogMode(mode: ConsoleLogMode) {
+        viewModelScope.launch {
+            settingsRepo.update { it.copy(consoleLogMode = mode) }
+        }
+    }
+
+    fun dismissSixFailureBanner() {
+        _dismissedFailureSequenceKey.value = consoleFailureEvaluation.value.sequenceKey
+    }
+
+    fun refreshConsoleSessionHeader() {
+        sessionHeaderRefreshTick.value = System.nanoTime()
+    }
+
+    fun formatConsoleForShare(): String = ConsoleLogProjector.formatConsoleOutput(
+        sessionHeader = consoleSessionHeader.value,
+        projectedEntries = projectedConsoleLogs.value,
+        mode = settings.value.consoleLogMode
+    )
 
     private fun defaultDiagnosticChecks(connected: Boolean = false): List<DiagnosticCheckResult> = listOf(
         DiagnosticCheckResult(

@@ -10,7 +10,7 @@ sealed interface SecretsLoadState {
 
     data class Loaded(
         val secrets: ProfileSecrets,
-        val hasStoredVaultEntry: Boolean = secrets.hasAnySecret()
+        val hasStoredVaultEntry: Boolean = secrets.hasAnyVaultMaterial()
     ) : SecretsLoadState
 
     data class Error(

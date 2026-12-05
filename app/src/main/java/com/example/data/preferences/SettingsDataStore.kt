@@ -14,6 +14,7 @@ import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.core.config.AppBuildMode
 import com.example.domain.models.AppLanguage
 import com.example.domain.models.AppSettings
+import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.DnsMode
 import com.example.domain.models.DnsSlotSource
 import com.example.domain.models.FontColorMode
@@ -72,6 +73,7 @@ class SettingsDataStore(
         val LANGUAGE = stringPreferencesKey("language")
         val STRICT_TLS = booleanPreferencesKey("strict_tls")
         val VERBOSE_LOGS = booleanPreferencesKey("verbose_logs")
+        val CONSOLE_LOG_MODE = stringPreferencesKey("console_log_mode")
         val WAKE_LOCK_ENABLED = booleanPreferencesKey("wake_lock_enabled")
         val BATTERY_OPT_PROMPT_SHOWN = booleanPreferencesKey("battery_opt_prompt_shown")
 
@@ -134,6 +136,8 @@ class SettingsDataStore(
         val CATALOG_ETAG = stringPreferencesKey("catalog_etag")
         val LAST_CATALOG_SYNC_MILLIS = longPreferencesKey("last_catalog_sync_millis")
         val LAST_CATALOG_VERSION = intPreferencesKey("last_catalog_version")
+        val LAST_CATALOG_VERSION_V2 = longPreferencesKey("last_catalog_version_v2")
+        val LAST_CATALOG_HASH = stringPreferencesKey("last_catalog_hash")
         val LAST_CATALOG_ANNOUNCEMENT = stringPreferencesKey("last_catalog_announcement")
         val DISMISSED_UPDATE_VERSION_CODE = intPreferencesKey("dismissed_update_version_code")
     }
@@ -170,6 +174,9 @@ class SettingsDataStore(
             } ?: AppLanguage.SPANISH,
             strictTlsVerification = prefs[Keys.STRICT_TLS] ?: true,
             verboseDebugLogs = prefs[Keys.VERBOSE_LOGS] ?: false,
+            consoleLogMode = prefs[Keys.CONSOLE_LOG_MODE]?.let {
+                runCatching { ConsoleLogMode.valueOf(it) }.getOrNull()
+            } ?: ConsoleLogMode.SIMPLE,
             wakeLockEnabled = prefs[Keys.WAKE_LOCK_ENABLED] ?: true,
             hasSeenBatteryOptimizationPrompt = prefs[Keys.BATTERY_OPT_PROMPT_SHOWN] ?: false,
         fontColorMode = prefs[Keys.FONT_COLOR_MODE]?.let {
@@ -231,7 +238,8 @@ class SettingsDataStore(
         catalogSyncUrl = prefs[Keys.CATALOG_SYNC_URL]?.takeIf { it.isNotBlank() } ?: AppBuildMode.DEFAULT_RAW_CATALOG_URL,
         catalogEtag = prefs[Keys.CATALOG_ETAG]?.takeIf { it.isNotBlank() },
         lastCatalogSyncMillis = prefs[Keys.LAST_CATALOG_SYNC_MILLIS] ?: 0L,
-        lastCatalogVersion = prefs[Keys.LAST_CATALOG_VERSION] ?: 0,
+        lastCatalogVersion = prefs[Keys.LAST_CATALOG_VERSION_V2] ?: (prefs[Keys.LAST_CATALOG_VERSION]?.toLong() ?: 0L),
+        lastCatalogHash = prefs[Keys.LAST_CATALOG_HASH] ?: "",
         lastCatalogAnnouncement = prefs[Keys.LAST_CATALOG_ANNOUNCEMENT] ?: "",
         dismissedUpdateVersionCode = prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
     )
@@ -255,7 +263,9 @@ class SettingsDataStore(
                 }
                 val savedModeRaw = prefs[Keys.DNS_MODE]
                 val savedMode = savedModeRaw?.let { runCatching { DnsMode.valueOf(it) }.getOrNull() }
-                val hasAnyOtherPrefs = prefs.asMap().keys.any { it != Keys.DNS_DEFAULTS_MIGRATED_V1 }
+                val hasAnyOtherPrefs = prefs.asMap().keys.any {
+                    it != Keys.DNS_DEFAULTS_MIGRATED_V1 && it != Keys.CONSOLE_LOG_MODE
+                }
 
                 when {
                     savedMode != null -> {
@@ -400,6 +410,7 @@ class SettingsDataStore(
             prefs[Keys.LANGUAGE] = updated.language.name
             prefs[Keys.STRICT_TLS] = updated.strictTlsVerification
             prefs[Keys.VERBOSE_LOGS] = updated.verboseDebugLogs
+            prefs[Keys.CONSOLE_LOG_MODE] = updated.consoleLogMode.name
             prefs[Keys.WAKE_LOCK_ENABLED] = updated.wakeLockEnabled
             prefs[Keys.BATTERY_OPT_PROMPT_SHOWN] = updated.hasSeenBatteryOptimizationPrompt
             prefs[Keys.FONT_COLOR_MODE] = updated.fontColorMode.name
@@ -460,7 +471,9 @@ class SettingsDataStore(
             prefs[Keys.CATALOG_SYNC_URL] = updated.catalogSyncUrl.ifBlank { AppBuildMode.DEFAULT_RAW_CATALOG_URL }
             setOptionalPath(prefs, Keys.CATALOG_ETAG, updated.catalogEtag)
             prefs[Keys.LAST_CATALOG_SYNC_MILLIS] = updated.lastCatalogSyncMillis
-            prefs[Keys.LAST_CATALOG_VERSION] = updated.lastCatalogVersion
+            prefs[Keys.LAST_CATALOG_VERSION_V2] = updated.lastCatalogVersion
+            prefs[Keys.LAST_CATALOG_VERSION] = updated.lastCatalogVersion.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            prefs[Keys.LAST_CATALOG_HASH] = updated.lastCatalogHash
             prefs[Keys.LAST_CATALOG_ANNOUNCEMENT] = updated.lastCatalogAnnouncement
             prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] = updated.dismissedUpdateVersionCode
         }

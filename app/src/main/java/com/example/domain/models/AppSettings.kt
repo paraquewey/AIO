@@ -57,6 +57,11 @@ enum class DnsSlotSource {
     LEGACY
 }
 
+enum class ConsoleLogMode(val label: String) {
+    SIMPLE("Sencillo"),
+    DEV("Dev")
+}
+
 data class EngineTuningConfig(
     val transferBufferKb: Int = 16,
     val immediateFlush: Boolean = true,
@@ -105,6 +110,7 @@ data class AppSettings(
     val language: AppLanguage = AppLanguage.SPANISH,
     val strictTlsVerification: Boolean = true,
     val verboseDebugLogs: Boolean = false,
+    val consoleLogMode: ConsoleLogMode = ConsoleLogMode.SIMPLE,
     val wakeLockEnabled: Boolean = true,
     val hasSeenBatteryOptimizationPrompt: Boolean = false,
     // UI Personalization - Phase 1 (Background & Colors)
@@ -161,7 +167,8 @@ data class AppSettings(
     val catalogSyncUrl: String = AppBuildMode.DEFAULT_RAW_CATALOG_URL,
     val catalogEtag: String? = null,
     val lastCatalogSyncMillis: Long = 0L,
-    val lastCatalogVersion: Int = 0,
+    val lastCatalogVersion: Long = 0L,
+    val lastCatalogHash: String = "",
     val lastCatalogAnnouncement: String = "",
     val dismissedUpdateVersionCode: Int = 0
 ) {

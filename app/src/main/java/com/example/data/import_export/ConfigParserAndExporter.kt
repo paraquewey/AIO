@@ -3,6 +3,7 @@ package com.example.data.import_export
 import android.util.Base64
 import com.example.core.config.AppBuildMode
 import com.example.domain.models.DnsMode
+import com.example.domain.models.ProfileOrigin
 import com.example.domain.models.ProfileSecrets
 import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.SplitTunnelMode
@@ -46,7 +47,8 @@ data class ExportedSecrets(
     val privateKeyPem: String = "",
     val keyPassphrase: String = "",
     val jumpPassword: String = "",
-    val jumpPrivateKeyPem: String = ""
+    val jumpPrivateKeyPem: String = "",
+    val rawHttpPayload: String = ""
 )
 
 data class ImportedProfileEntry(
@@ -68,20 +70,31 @@ object ConfigParserAndExporter {
         includeSecrets: Boolean = false
     ): String {
         val entries = profiles.map { (profile, secrets) ->
+            val effectivePayload = secrets.rawHttpPayload.ifEmpty { profile.rawHttpPayload }
+            val mergedSecrets = secrets.copy(rawHttpPayload = effectivePayload)
             val cleanProfile = profile.copy(
                 passwordSecretId = null,
                 privateKeySecretId = null,
                 passphraseSecretId = null,
                 jumpPasswordSecretId = null,
-                jumpPrivateKeySecretId = null
+                jumpPrivateKeySecretId = null,
+                rawHttpPayload = "",
+                origin = ProfileOrigin.LOCAL,
+                remoteId = null,
+                catalogVersion = 0L,
+                secretRevision = 0L,
+                isEditable = true,
+                isExportable = true,
+                pendingPrune = false
             )
-            val exportedSecrets = if (includeSecrets && secrets.hasAnySecret()) {
+            val exportedSecrets = if (includeSecrets && mergedSecrets.hasAnyVaultMaterial()) {
                 ExportedSecrets(
-                    password = secrets.password,
-                    privateKeyPem = secrets.privateKeyPem,
-                    keyPassphrase = secrets.keyPassphrase,
-                    jumpPassword = secrets.jumpPassword,
-                    jumpPrivateKeyPem = secrets.jumpPrivateKeyPem
+                    password = mergedSecrets.password,
+                    privateKeyPem = mergedSecrets.privateKeyPem,
+                    keyPassphrase = mergedSecrets.keyPassphrase,
+                    jumpPassword = mergedSecrets.jumpPassword,
+                    jumpPrivateKeyPem = mergedSecrets.jumpPrivateKeyPem,
+                    rawHttpPayload = mergedSecrets.rawHttpPayload
                 )
             } else null
             AioExportedProfile(profile = cleanProfile, secrets = exportedSecrets)
@@ -180,14 +193,23 @@ object ConfigParserAndExporter {
                             privateKeyPem = it.privateKeyPem,
                             keyPassphrase = it.keyPassphrase,
                             jumpPassword = it.jumpPassword,
-                            jumpPrivateKeyPem = it.jumpPrivateKeyPem
+                            jumpPrivateKeyPem = it.jumpPrivateKeyPem,
+                            rawHttpPayload = it.rawHttpPayload.ifEmpty { item.profile.rawHttpPayload }
                         )
-                    } ?: ProfileSecrets()
+                    } ?: ProfileSecrets(rawHttpPayload = item.profile.rawHttpPayload)
                     val now = System.currentTimeMillis()
                     ImportedProfileEntry(
                         profile = item.profile.copy(
                             id = freshId,
                             serverNumber = 0,
+                            rawHttpPayload = "",
+                            origin = ProfileOrigin.LOCAL,
+                            remoteId = null,
+                            catalogVersion = 0L,
+                            secretRevision = 0L,
+                            isEditable = true,
+                            isExportable = true,
+                            pendingPrune = false,
                             createdAtMillis = now,
                             updatedAtMillis = now,
                             editCount = 0,
@@ -222,6 +244,14 @@ object ConfigParserAndExporter {
                 profile = single.copy(
                     id = UUID.randomUUID().toString(),
                     serverNumber = 0,
+                    rawHttpPayload = "",
+                    origin = ProfileOrigin.LOCAL,
+                    remoteId = null,
+                    catalogVersion = 0L,
+                    secretRevision = 0L,
+                    isEditable = true,
+                    isExportable = true,
+                    pendingPrune = false,
                     createdAtMillis = now,
                     updatedAtMillis = now,
                     editCount = 0,
@@ -229,7 +259,7 @@ object ConfigParserAndExporter {
                     healthFailureReason = null,
                     lastLatencyMs = null
                 ),
-                secrets = ProfileSecrets()
+                secrets = ProfileSecrets(rawHttpPayload = single.rawHttpPayload)
             )
             return validateImportedEntries(listOf(entry), isAdminMode)
         }

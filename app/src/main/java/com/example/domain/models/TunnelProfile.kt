@@ -13,6 +13,13 @@ enum class ServerHealthStatus(val label: String) {
     FAILED("No sirve")
 }
 
+@Serializable
+enum class ProfileOrigin {
+    LOCAL,
+    REMOTE,
+    DETACHED_LOCAL_COPY
+}
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class TunnelProfile(
@@ -80,7 +87,15 @@ data class TunnelProfile(
     val healthStatus: ServerHealthStatus = ServerHealthStatus.UNTESTED,
     val healthFailureReason: String? = null,
     // Optional raw config for imported Phase C native-core profiles
-    val rawNativeConfigJson: String? = null
+    val rawNativeConfigJson: String? = null,
+    // Bloque 2B: provenance, immutable vault revision, policy flags, and deferred prune
+    val origin: ProfileOrigin = ProfileOrigin.LOCAL,
+    val remoteId: String? = null,
+    val catalogVersion: Long = 0L,
+    val secretRevision: Long = 0L,
+    val isEditable: Boolean = true,
+    val isExportable: Boolean = true,
+    val pendingPrune: Boolean = false
 ) {
     val createdAt: Long get() = createdAtMillis
     val updatedAt: Long get() = updatedAtMillis
@@ -97,6 +112,11 @@ data class TunnelProfile(
 
     fun formattedServerNumber(): String =
         if (serverNumber > 0) "#%02d".format(serverNumber) else "#--"
+
+    fun deepCopyForSnapshot(): TunnelProfile = copy(
+        splitTunnelPackages = splitTunnelPackages.toList(),
+        tags = tags.toList()
+    )
 }
 
 data class ProfileSecrets(
@@ -104,9 +124,15 @@ data class ProfileSecrets(
     val privateKeyPem: String = "",
     val keyPassphrase: String = "",
     val jumpPassword: String = "",
-    val jumpPrivateKeyPem: String = ""
+    val jumpPrivateKeyPem: String = "",
+    val rawHttpPayload: String = ""
 ) {
-    fun hasAnySecret(): Boolean =
+    fun hasAnyCredential(): Boolean =
         password.isNotEmpty() || privateKeyPem.isNotEmpty() || keyPassphrase.isNotEmpty() ||
             jumpPassword.isNotEmpty() || jumpPrivateKeyPem.isNotEmpty()
+
+    fun hasAnySecret(): Boolean = hasAnyCredential()
+
+    fun hasAnyVaultMaterial(): Boolean =
+        hasAnyCredential() || rawHttpPayload.isNotEmpty()
 }

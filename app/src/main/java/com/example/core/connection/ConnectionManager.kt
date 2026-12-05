@@ -7,6 +7,7 @@ import android.os.Build
 import com.example.core.logger.AppLogger
 import com.example.domain.models.ConnectionState
 import com.example.domain.models.SshHostKeyChallenge
+import com.example.domain.repositories.ProfileRepository
 import com.example.domain.repositories.SettingsRepository
 import com.example.engines.adapter.TransportHealthState
 import com.example.engines.adapter.TunnelEngine
@@ -21,10 +22,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class ConnectionManager(
     private val appContext: Context,
-    private val settingsRepository: SettingsRepository? = null
+    private val settingsRepository: SettingsRepository? = null,
+    private val profileRepository: ProfileRepository? = null,
+    val vpnSessionCoordinator: VpnSessionCoordinator = VpnSessionCoordinator()
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -148,17 +152,51 @@ class ConnectionManager(
 
     fun prepareVpnIntent(): Intent? = VpnService.prepare(appContext)
 
-    fun startVpn(profileId: String) {
+    suspend fun prepareAndStartVpn(profileId: String): Result<Unit> {
+        val repo = profileRepository
+        val requestId = if (repo != null) {
+            val prep = repo.prepareProfileForVpnLocked(profileId)
+            if (prep.isFailure) {
+                val err = prep.exceptionOrNull()
+                    ?: IllegalStateException("No se pudo preparar la sesión VPN para $profileId.")
+                reportError(err.message ?: "No se pudo preparar la sesión VPN.")
+                return Result.failure(err)
+            }
+            prep.getOrThrow()
+        } else {
+            vpnSessionCoordinator.registerPreparing(profileId, null)
+        }
         val newEpoch = reconnectCoordinator.onExplicitConnect(profileId, "Túnel")
         AppLogger.info(TAG, "Solicitando inicio de AioVpnService para perfil $profileId (epoch=$newEpoch)")
-        launchVpnServiceConnect(profileId, newEpoch)
+        launchVpnServiceConnect(profileId, newEpoch, requestId)
+        return Result.success(Unit)
     }
 
-    private fun launchVpnServiceConnect(profileId: String, expectedEpoch: Long) {
+    fun startVpn(profileId: String) {
+        if (profileRepository == null) {
+            val requestId = vpnSessionCoordinator.registerPreparing(profileId, null)
+            val newEpoch = reconnectCoordinator.onExplicitConnect(profileId, "Túnel")
+            AppLogger.info(TAG, "Solicitando inicio de AioVpnService para perfil $profileId (epoch=$newEpoch)")
+            launchVpnServiceConnect(profileId, newEpoch, requestId)
+        } else {
+            scope.launch(Dispatchers.IO) {
+                prepareAndStartVpn(profileId)
+            }
+        }
+    }
+
+    private fun launchVpnServiceConnect(
+        profileId: String,
+        expectedEpoch: Long,
+        sessionRequestId: String? = null
+    ) {
         val intent = Intent(appContext, AioVpnService::class.java).apply {
             action = AioVpnService.ACTION_CONNECT
             putExtra(AioVpnService.EXTRA_PROFILE_ID, profileId)
             putExtra(AioVpnService.EXTRA_EXPECTED_EPOCH, expectedEpoch)
+            if (sessionRequestId != null) {
+                putExtra(AioVpnService.EXTRA_SESSION_REQUEST_ID, sessionRequestId)
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             appContext.startForegroundService(intent)
@@ -186,10 +224,22 @@ class ConnectionManager(
         reason: String,
         expectedEpoch: Long? = null,
         initialFailure: Boolean = true,
-        reconnectReason: ReconnectReason = ReconnectReason.CONNECTION_FAILED
+        reconnectReason: ReconnectReason = ReconnectReason.CONNECTION_FAILED,
+        recoverable: Boolean = true
     ) {
         if (reconnectCoordinator.isUserStopped) {
             _connectionState.value = ConnectionState.Disconnected
+            return
+        }
+        val isAuthFailure = !recoverable || ReconnectCoordinator.isAuthenticationFailureMessage(reason)
+        if (isAuthFailure) {
+            val finalReason = if (ReconnectCoordinator.isAuthenticationFailureMessage(reason)) {
+                ReconnectCoordinator.SERVER_EXPIRED_MESSAGE
+            } else {
+                reason
+            }
+            reconnectCoordinator.onNonRecoverableFailure(finalReason)
+            _connectionState.value = ConnectionState.Error(finalReason, recoverable = false)
             return
         }
         val keepTrying = runCatching {

@@ -8,6 +8,8 @@ import com.example.data.security.KeystoreCryptoManager
 import com.example.data.security.SecretKeyProvider
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.ProfileSecrets
+import com.example.domain.models.SecretsLoadState
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -64,7 +66,7 @@ class CryptoAndSecurityTest {
     }
 
     @Test
-    fun `profile secrets saved encrypted on disk and securely wiped on delete`() {
+    fun `profile secrets saved encrypted on disk and securely wiped on delete`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val crypto = KeystoreCryptoManager(context, TestAesKeyProvider())
         val profileId = "test-vault-profile"
@@ -74,17 +76,18 @@ class CryptoAndSecurityTest {
             jumpPassword = "JumpSecret!99"
         )
 
-        crypto.saveProfileSecrets(profileId, secrets)
-        val vaultFile = File(context.filesDir, "aio_vault/$profileId.enc")
+        val rev = crypto.saveProfileSecretsVersioned(profileId, 0L, secrets).getOrThrow()
+        assertEquals(1L, rev)
+        val vaultFile = File(context.filesDir, "aio_vault/$profileId.r1.enc")
         assertTrue(vaultFile.exists())
         val rawDisk = vaultFile.readText()
         assertFalse(rawDisk.contains("VaultPassword!42"))
         assertFalse(rawDisk.contains("JumpSecret!99"))
 
-        val loaded = crypto.loadProfileSecrets(profileId)
-        assertEquals(secrets, loaded)
+        val loaded = crypto.loadProfileSecretsStateVersioned(profileId, rev) as SecretsLoadState.Loaded
+        assertEquals(secrets, loaded.secrets)
 
-        crypto.deleteProfileSecrets(profileId)
+        crypto.deleteProfileSecretsVersioned(profileId)
         assertFalse(vaultFile.exists())
     }
 
