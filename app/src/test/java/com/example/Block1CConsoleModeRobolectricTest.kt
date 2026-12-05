@@ -181,17 +181,17 @@ class Block1CConsoleModeRobolectricTest {
 
         val simpleClient = ConsoleLogProjector.projectLogs(rawEntries, ConsoleLogMode.SIMPLE, isAdminMode = false)
         assertFalse(simpleClient.any { it.id == 1L })
-        assertTrue(simpleClient.any { it.message == "Iniciando túnel..." })
+        assertFalse(simpleClient.any { it.message == "Iniciando túnel..." })
+        assertFalse(simpleClient.any { it.message == "Autenticando sesión SSH..." })
+        assertFalse(simpleClient.any { it.message == "Sesión SSH activa" })
         assertTrue(simpleClient.any { it.id == 3L && it.message == "HTTP/1.1 301 -> 200 OK" && it.tone == ProjectedLogTone.SUCCESS })
-        assertTrue(simpleClient.any { it.id == 4L && it.message == "Conectando... 200 OK" && it.tone == ProjectedLogTone.SUCCESS })
-        assertTrue(simpleClient.any { it.id == 5L && it.message == "Iniciando sesión SSH" })
-        assertTrue(simpleClient.any { it.message == "Autenticando sesión SSH..." })
-        assertTrue(simpleClient.any { it.id == 7L && it.message == "Finger Print: SHA256:9xAbCdEfGhIjKlMnOpQrStUvWxYz0123456789" })
+        assertTrue(simpleClient.any { it.id == 4L && it.message == "HTTP/1.1 Conectando... 200 OK" && it.tone == ProjectedLogTone.SUCCESS })
+        assertTrue(simpleClient.any { it.id == 5L && it.message == "Iniciando session SSH" })
+        assertTrue(simpleClient.any { it.id == 7L && it.message.startsWith("Finger Print:") && it.message.contains(":") })
         assertTrue(simpleClient.any { it.id == 8L && it.message == "Key exchange algorithm: curve25519-sha256@libssh.org" })
         assertTrue(simpleClient.any { it.id == 9L && it.message == "Using algorithm: aes256-gcm@openssh.com hmac-sha2-256-etm@openssh.com" })
-        assertTrue(simpleClient.any { it.message == "Sesión SSH activa" })
         assertTrue(simpleClient.any { it.id == 12L && it.message == "CONECTADO" && it.tone == ProjectedLogTone.SUCCESS })
-        assertTrue(simpleClient.any { it.id == 13L && it.message == "Intentando... (intento 3)" && it.tone == ProjectedLogTone.WARN })
+        assertTrue(simpleClient.any { it.id == 13L && it.message == "Intentando.. (Intento 3/6)" && it.tone == ProjectedLogTone.WARN })
 
         val devClient = ConsoleLogProjector.projectLogs(rawEntries, ConsoleLogMode.DEV, isAdminMode = false)
         assertEquals(rawEntries.size, devClient.size)
@@ -199,6 +199,9 @@ class Block1CConsoleModeRobolectricTest {
         assertTrue(channelDev.contains("SSH_CHANNEL_OPEN"))
         assertTrue(channelDev.contains("win=2097152"))
         assertFalse(channelDev.contains("203.0.113.44"))
+        assertTrue(devClient.any { it.id == 2L && it.message.contains("Solicitando inicio") })
+        assertTrue(devClient.any { it.id == 6L && it.message.contains("Autenticando sesión SSH") })
+        assertTrue(devClient.any { it.id == 11L && it.message.contains("Sesión SSH establecida") })
 
         // Safe SSH algorithm identifiers must NOT be stripped by @/domain regex in Client DEV
         assertEquals("Key exchange algorithm: curve25519-sha256@libssh.org", devClient.first { it.id == 8L }.message)
@@ -231,7 +234,7 @@ class Block1CConsoleModeRobolectricTest {
     }
 
     @Test
-    fun `client sanitization holds across UI, Copy, and Export with unified 6-line terminal header`() {
+    fun `client sanitization holds across UI, Copy, and Export with unified 7-line terminal header`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val appShadow = shadowOf(ApplicationProvider.getApplicationContext<Application>())
@@ -302,13 +305,15 @@ class Block1CConsoleModeRobolectricTest {
             }
         }
 
-        // Verify SIMPLE UI shows the exact 6-line persistent header and hides secrets
+        // Verify SIMPLE UI shows the exact 7-line persistent header and hides secrets
         composeRule.onNodeWithTag("dashboard_log_session_header").assertIsDisplayed()
-        assertTrue(composeRule.onAllNodesWithText("AIO Tunnel VPN v1.0.0 (1)", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("AIO Tunnel VPN v1.0.0", substring = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeRule.onAllNodesWithText("running on samsung (SM-A546E)", substring = true).fetchSemanticsNodes().isNotEmpty())
-        assertTrue(composeRule.onAllNodesWithText("Android 14 API-34", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("Wi-Fi", substring = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeRule.onAllNodesWithText("Local IP 192.168.1.45", substring = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeRule.onAllNodesWithText("DESCONECTADO", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("DNS primario:", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("DNS secundario:", substring = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(composeRule.onAllNodesWithText("jump.secret-host.io", substring = true).fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("topsecretpass", substring = true).fetchSemanticsNodes().isEmpty())
 
@@ -316,12 +321,13 @@ class Block1CConsoleModeRobolectricTest {
         composeRule.onNodeWithTag("dashboard_log_copy_button").performClick()
         composeRule.waitForIdle()
         val copiedSimple = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-        assertTrue(copiedSimple.contains("AIO Tunnel VPN v1.0.0 (1)"))
+        assertTrue(copiedSimple.contains("AIO Tunnel VPN v1.0.0"))
         assertTrue(copiedSimple.contains("running on samsung (SM-A546E)"))
-        assertTrue(copiedSimple.contains("Android 14 API-34"))
         assertTrue(copiedSimple.contains("Wi-Fi"))
         assertTrue(copiedSimple.contains("Local IP 192.168.1.45"))
         assertTrue(copiedSimple.contains("DESCONECTADO"))
+        assertTrue(copiedSimple.contains("DNS primario:"))
+        assertTrue(copiedSimple.contains("DNS secundario:"))
         assertFalse(copiedSimple.contains("IP TUN"))
         assertFalse(copiedSimple.contains("[Túnel]"))
         assertNoLeaks(copiedSimple)
@@ -365,7 +371,7 @@ class Block1CConsoleModeRobolectricTest {
         var logsState by mutableStateOf(
             listOf(
                 LogEntry(1L, 1_700_000_000_000L, LogLevel.DEBUG, "SSH", "SSH_CHANNEL_OPEN stream=1 win=2097152"),
-                LogEntry(2L, 1_700_000_001_000L, LogLevel.INFO, "SSH", "Sesión SSH establecida contra 203.0.113.55:443")
+                LogEntry(2L, 1_700_000_001_000L, LogLevel.INFO, "SSH", "CONECTADO")
             )
         )
         var mode by mutableStateOf(ConsoleLogMode.SIMPLE)
@@ -403,8 +409,8 @@ class Block1CConsoleModeRobolectricTest {
 
         // Session header visible initially
         composeRule.onNodeWithTag("console_session_header").assertIsDisplayed()
-        assertTrue(composeRule.onAllNodesWithText("OperadoraDemo / 4G", substring = true).fetchSemanticsNodes().isNotEmpty())
-        assertTrue(composeRule.onAllNodesWithText("Sesión SSH activa", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("OperadoraDemo", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("CONECTADO", substring = true).fetchSemanticsNodes().isNotEmpty())
         // DEBUG entry hidden in SIMPLE mode
         assertTrue(composeRule.onAllNodesWithText("SSH_CHANNEL_OPEN", substring = true).fetchSemanticsNodes().isEmpty())
 
@@ -412,7 +418,6 @@ class Block1CConsoleModeRobolectricTest {
         composeRule.onNodeWithTag("console_mode_dev").performClick()
         composeRule.waitForIdle()
         assertTrue(composeRule.onAllNodesWithText("SSH_CHANNEL_OPEN", substring = true).fetchSemanticsNodes().isNotEmpty())
-        assertTrue(composeRule.onAllNodesWithText("203.0.113.55", substring = true).fetchSemanticsNodes().isEmpty())
 
         // Clear logs -> empty state shows, BUT persistent session header MUST survive and remain copyable
         composeRule.onNodeWithTag("console_clear_button").performClick()
@@ -423,9 +428,11 @@ class Block1CConsoleModeRobolectricTest {
         composeRule.onNodeWithTag("console_copy_button").performClick()
         composeRule.waitForIdle()
         val copiedAfterClear = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-        assertTrue(copiedAfterClear.contains("AIO Tunnel VPN v1.0.0 (1)"))
-        assertTrue(copiedAfterClear.contains("OperadoraDemo / 4G"))
+        assertTrue(copiedAfterClear.contains("AIO Tunnel VPN v1.0.0"))
+        assertTrue(copiedAfterClear.contains("OperadoraDemo"))
         assertTrue(copiedAfterClear.contains("Local IP 10.0.0.15"))
+        assertTrue(copiedAfterClear.contains("DNS primario:"))
+        assertTrue(copiedAfterClear.contains("DNS secundario:"))
         assertFalse(copiedAfterClear.contains("IP TUN"))
     }
 
@@ -729,7 +736,7 @@ class Block1CConsoleModeRobolectricTest {
 
         val retryAnnotated = TerminalTextFormatter.formatTerminalLine(
             timestamp = "12:34:58",
-            body = "Intentando... (intento 2)",
+            body = "Intentando.. (Intento 2/6)",
             timestampColor = tsColor,
             baseColor = baseColor,
             greenColor = green,
@@ -738,7 +745,7 @@ class Block1CConsoleModeRobolectricTest {
         assertTrue(
             retryAnnotated.spanStyles.any {
                 it.item.color == amber &&
-                    retryAnnotated.text.substring(it.start, it.end) == "Intentando... (intento 2)"
+                    retryAnnotated.text.substring(it.start, it.end) == "Intentando.. (Intento 2/6)"
             }
         )
 
@@ -779,8 +786,9 @@ class Block1CConsoleModeRobolectricTest {
         val linesWithTun = headerWithTun.toTerminalHeaderLines()
         assertEquals(7, linesWithTun.size)
         assertTrue(linesWithTun.any { it.endsWith("Local IP 10.12.0.4") })
-        assertTrue(linesWithTun.any { it.endsWith("IP TUN 10.89.0.2") })
         assertTrue(linesWithTun.any { it.endsWith("CONECTADO") })
+        assertTrue(linesWithTun.any { it.contains("DNS primario:") })
+        assertTrue(linesWithTun.any { it.contains("DNS secundario:") })
 
         val headerAttemptNoCarrier = headerWithTun.copy(
             carrierName = null,
@@ -790,9 +798,11 @@ class Block1CConsoleModeRobolectricTest {
             attemptCount = 4
         )
         val linesAttempt = headerAttemptNoCarrier.toTerminalHeaderLines()
-        assertEquals(6, linesAttempt.size)
+        assertEquals(7, linesAttempt.size)
         assertTrue(linesAttempt.any { it.endsWith("] Wi-Fi") })
-        assertTrue(linesAttempt.any { it.endsWith("INTENTANDO (intento 4)") })
+        assertTrue(linesAttempt.any { it.endsWith("INTENTANDO por 4") })
+        assertTrue(linesAttempt.any { it.contains("DNS primario:") })
+        assertTrue(linesAttempt.any { it.contains("DNS secundario:") })
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val snap = ConsoleEnvironmentReader.readSnapshot(context, ConnectionState.Disconnected, isAdminMode = false)

@@ -256,7 +256,7 @@ class ConnectionManager(
             expectedEpoch = expectedEpoch,
             profileId = profileId,
             profileName = profileName,
-            initialFailure = initialFailure
+            initialFailure = false
         )
     }
 

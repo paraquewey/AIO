@@ -43,13 +43,19 @@ object ClientLogSanitizer {
     private val kexMilestoneRegex = Regex("""^Key exchange algorithm:\s*[A-Za-z0-9._@+-]{3,128}$""")
     private val usingAlgoMilestoneRegex = Regex("""^Using algorithm:\s*[A-Za-z0-9._@+-]+(?:\s+[A-Za-z0-9._@+-]+){0,3}$""")
 
+    private val httpConnectingMilestoneRegex = Regex("""^HTTP/1\.[01]\s+Conectando\.\.\.\s+200 OK$""", RegexOption.IGNORE_CASE)
+    private val retryAttemptMilestoneRegex = Regex("""^Intentando\.\.\s*\(Intento\s+\d+/6\)$""", RegexOption.IGNORE_CASE)
+
     internal fun isSafeProtocolMilestone(trimmed: String): Boolean {
         if (trimmed.isEmpty()) return false
         if (ipv4PortRegex.containsMatchIn(trimmed) || urlRegex.containsMatchIn(trimmed)) return false
         return trimmed.equals("Conectando... 200 OK", ignoreCase = true) ||
             trimmed.equals("Iniciando sesión SSH", ignoreCase = true) ||
+            trimmed.equals("Iniciando session SSH", ignoreCase = true) ||
             trimmed.equals("CONECTADO", ignoreCase = true) ||
             trimmed.equals("Servidor vencido...", ignoreCase = true) ||
+            httpConnectingMilestoneRegex.matches(trimmed) ||
+            retryAttemptMilestoneRegex.matches(trimmed) ||
             httpTransitionMilestoneRegex.matches(trimmed) ||
             httpAutoReplaceMilestoneRegex.matches(trimmed) ||
             fingerPrintMilestoneRegex.matches(trimmed) ||

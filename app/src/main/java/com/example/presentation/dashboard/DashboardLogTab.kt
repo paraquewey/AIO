@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -135,6 +136,7 @@ internal fun DashboardLogTabContent(
     val effectiveHeader = remember(consoleSessionHeader, context, connectionState, isAdminMode) {
         consoleSessionHeader ?: run {
             val snap = ConsoleEnvironmentReader.readSnapshot(context, connectionState, isAdminMode)
+            val (d1, d2) = ConsoleEnvironmentReader.readPhysicalDnsServers(context)
             ConsoleSessionHeader(
                 appVersionLabel = snap.appVersionLabel,
                 deviceLabel = snap.deviceLabel,
@@ -154,7 +156,9 @@ internal fun DashboardLogTabContent(
                 attemptCount = (connectionState as? ConnectionState.Reconnecting)?.attempt
                     ?: if (connectionState is ConnectionState.Preparing || connectionState is ConnectionState.Connecting) 1 else 0,
                 hardwareLabel = snap.hardwareLabel,
-                androidOsLabel = snap.androidOsLabel
+                androidOsLabel = snap.androidOsLabel,
+                primaryDns = snap.primaryDns.ifBlank { d1.ifBlank { "8.8.8.8" } },
+                secondaryDns = snap.secondaryDns.ifBlank { d2.ifBlank { "8.8.4.4" } }
             )
         }
     }
@@ -483,6 +487,7 @@ private fun DashboardServerMessageBannerCard(
         contentPadding = 6.dp,
         modifier = modifier
             .fillMaxWidth()
+            .wrapContentHeight()
             .testTag("dashboard_log_server_message")
     ) {
         Row(
@@ -496,7 +501,7 @@ private fun DashboardServerMessageBannerCard(
                     .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
             )
             Text(
-                text = "MENSAJE DEL SERVIDOR",
+                text = "DETALLES DE SU USUARIO",
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
@@ -512,6 +517,7 @@ private fun DashboardServerMessageBannerCard(
             htmlContent = serverBannerHtml,
             modifier = Modifier
                 .fillMaxWidth()
+                .wrapContentHeight()
                 .testTag("dashboard_server_message_webview")
         )
     }
@@ -587,48 +593,36 @@ private fun DashboardPersistentSessionHeaderBlock(
     val amberColor = TerminalTextFormatter.amberHighlight(isDarkTerminal = uiStyle.isLightForeground)
     val dividerColor = uiStyle.cardBorderSubtleColor.copy(alpha = 0.50f)
 
-    val annotated = remember(lines, timestampColor, baseColor, greenColor, amberColor) {
-        TerminalTextFormatter.formatRawPrefixedLinesBlock(
-            lines = lines,
-            timestampColor = timestampColor,
-            baseColor = baseColor,
-            greenColor = greenColor,
-            amberColor = amberColor
-        )
-    }
-    var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("dashboard_log_session_header")
+            .testTag("dashboard_log_session_header"),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Text(
-            text = annotated,
-            style = TextStyle(
-                fontFamily = uiStyle.terminalFontFamily,
-                fontSize = 8.5.sp,
-                lineHeight = 10.sp,
-                platformStyle = PlatformTextStyle(includeFontPadding = false)
-            ),
-            onTextLayout = { textLayout = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 2.dp)
-                .drawBehind {
-                    val layout = textLayout ?: return@drawBehind
-                    val strokePx = 0.5.dp.toPx()
-                    for (lineIdx in 0 until (layout.lineCount - 1)) {
-                        val y = layout.getLineBottom(lineIdx)
-                        drawLine(
-                            color = dividerColor,
-                            start = Offset(0f, y),
-                            end = Offset(size.width, y),
-                            strokeWidth = strokePx
-                        )
-                    }
-                }
-        )
+        lines.forEach { fullLine ->
+            val formatted = remember(fullLine, timestampColor, baseColor, greenColor, amberColor) {
+                TerminalTextFormatter.formatRawPrefixedLine(
+                    fullLine = fullLine,
+                    timestampColor = timestampColor,
+                    baseColor = baseColor,
+                    greenColor = greenColor,
+                    amberColor = amberColor
+                )
+            }
+            Text(
+                text = formatted,
+                style = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp)
+            )
+        }
+        Spacer(Modifier.height(2.dp))
         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
     }
 }
@@ -721,17 +715,14 @@ private fun DashboardLogEntryRow(
         )
     }
 
-    val scaledSize = (11.5f * uiStyle.terminalFontScale.coerceIn(0.80f, 1.35f)).coerceIn(9f, 16f)
-    val scaledLineHeight = scaledSize * 1.40f
-
     Text(
         text = lineText,
-        fontFamily = uiStyle.terminalFontFamily,
-        fontSize = scaledSize.sp,
-        lineHeight = scaledLineHeight.sp,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .padding(horizontal = 10.dp, vertical = 2.dp)
     )
 }
 

@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performScrollTo
 import com.example.core.logger.ClientLogSanitizer
 import com.example.data.security.SshHostKeyStore
 import com.example.domain.models.ConnectionState
+import com.example.domain.models.ConsoleLogMode
 import com.example.domain.models.DiagnosticCheckResult
 import com.example.domain.models.DiagnosticStatus
 import com.example.domain.models.DnsLeakReport
@@ -122,17 +123,18 @@ class ClientFlavorHardeningRobolectricTest {
                     onClearLogs = {},
                     onRemoveKnownHost = { _, _ -> },
                     onNotify = {},
-                    isAdminMode = false
+                    isAdminMode = false,
+                    consoleLogMode = ConsoleLogMode.DEV
                 )
             }
         }
 
         assertTrue(composeRule.onAllNodesWithText("hidden-bug.example.com", substring = true).fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("203.0.113.55", substring = true).fetchSemanticsNodes().isEmpty())
-        composeRule.onAllNodesWithText("Iniciando túnel...", substring = true).fetchSemanticsNodes().let {
+        composeRule.onAllNodesWithText("Solicitando inicio", substring = true).fetchSemanticsNodes().let {
             assertTrue(it.isNotEmpty())
         }
-        composeRule.onAllNodesWithText("Sesión SSH activa", substring = true).fetchSemanticsNodes().let {
+        composeRule.onAllNodesWithText("Sesión SSH establecida", substring = true).fetchSemanticsNodes().let {
             assertTrue(it.isNotEmpty())
         }
         composeRule.onAllNodesWithText(ClientLogSanitizer.REDACTED_MARKER, substring = true).fetchSemanticsNodes().let {

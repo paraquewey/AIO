@@ -177,6 +177,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             connectionState = connState,
             isAdminMode = AppBuildMode.isAdminMode
         )
+        val dnsConfig = connectionManager.activeDnsConfig ?: run {
+            val selected = profiles.value.firstOrNull { it.id == settings.value.selectedProfileId }
+            val physList = listOfNotNull(snapshot.primaryDns.takeIf { it.isNotBlank() }, snapshot.secondaryDns.takeIf { it.isNotBlank() })
+            DnsManager.resolveActiveDnsConfig(selected, settings.value, physList)
+        }
         ConsoleSessionHeader(
             sessionTimestampMillis = sessionHeaderTimestampMillis,
             appVersionLabel = snapshot.appVersionLabel,
@@ -196,7 +201,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             },
             attemptCount = sessionHeaderAttemptCount,
             hardwareLabel = snapshot.hardwareLabel,
-            androidOsLabel = snapshot.androidOsLabel
+            androidOsLabel = snapshot.androidOsLabel,
+            primaryDns = dnsConfig.primaryDns,
+            secondaryDns = dnsConfig.secondaryDns
         )
     }.flowOn(Dispatchers.IO)
         .stateIn(viewModelScope, SharingStarted.Eagerly, ConsoleSessionHeader())

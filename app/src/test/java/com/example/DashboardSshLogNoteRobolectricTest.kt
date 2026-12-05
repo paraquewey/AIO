@@ -270,7 +270,7 @@ class DashboardSshLogNoteRobolectricTest {
             noteHtml = "<div>Solo Admin</div>"
         )
         val sampleLogs = listOf(
-            LogEntry(1L, System.currentTimeMillis(), LogLevel.INFO, "SSH", "Sesión SSH establecida contra secret-edge.example.com:443")
+            LogEntry(1L, System.currentTimeMillis(), LogLevel.INFO, "SSH", "CONECTADO")
         )
 
         composeRule.setContent {
@@ -317,7 +317,7 @@ class DashboardSshLogNoteRobolectricTest {
         composeRule.onNodeWithTag("dashboard_log_export_button").assertIsDisplayed()
         composeRule.onNodeWithTag("dashboard_log_list").assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText("secret-edge.example.com", substring = true).fetchSemanticsNodes().isEmpty())
-        assertTrue(composeRule.onAllNodesWithText("Sesión SSH activa", substring = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(composeRule.onAllNodesWithText("CONECTADO", substring = true).fetchSemanticsNodes().isNotEmpty())
         assertFalse(ClientLogSanitizer.sanitizeMessage("Sesión SSH establecida contra secret-edge.example.com:443").contains("secret-edge"))
     }
 

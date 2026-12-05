@@ -170,6 +170,7 @@ fun DiagnosticsScreen(
     val effectiveHeader = remember(consoleSessionHeader, context, connectionState, isAdminMode) {
         consoleSessionHeader ?: run {
             val snap = ConsoleEnvironmentReader.readSnapshot(context, connectionState, isAdminMode)
+            val (d1, d2) = ConsoleEnvironmentReader.readPhysicalDnsServers(context)
             ConsoleSessionHeader(
                 appVersionLabel = snap.appVersionLabel,
                 deviceLabel = snap.deviceLabel,
@@ -189,7 +190,9 @@ fun DiagnosticsScreen(
                 attemptCount = (connectionState as? ConnectionState.Reconnecting)?.attempt
                     ?: if (connectionState is ConnectionState.Preparing || connectionState is ConnectionState.Connecting) 1 else 0,
                 hardwareLabel = snap.hardwareLabel,
-                androidOsLabel = snap.androidOsLabel
+                androidOsLabel = snap.androidOsLabel,
+                primaryDns = snap.primaryDns.ifBlank { d1.ifBlank { "8.8.8.8" } },
+                secondaryDns = snap.secondaryDns.ifBlank { d2.ifBlank { "8.8.4.4" } }
             )
         }
     }
@@ -691,57 +694,42 @@ private fun TerminalModeSegmentedSelector(
 private fun TerminalSessionHeaderBar(
     header: ConsoleSessionHeader
 ) {
-    val uiStyle = LocalAioUiStyle.current
     val lines = remember(header) { header.toTerminalHeaderLines() }
     val greenColor = TerminalTextFormatter.greenHighlight(isDarkTerminal = true)
     val amberColor = TerminalTextFormatter.amberHighlight(isDarkTerminal = true)
     val dividerColor = TerminalDivider.copy(alpha = 0.55f)
 
-    val annotated = remember(lines, greenColor, amberColor) {
-        TerminalTextFormatter.formatRawPrefixedLinesBlock(
-            lines = lines,
-            timestampColor = TerminalTimestamp,
-            baseColor = TerminalTextInfo,
-            greenColor = greenColor,
-            amberColor = amberColor
-        )
-    }
-    var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    val headerFontSize = (9.5f * uiStyle.terminalFontScale.coerceIn(0.80f, 1.35f)).coerceIn(8f, 13f).sp
-    val headerLineHeight = (12.5f * uiStyle.terminalFontScale.coerceIn(0.80f, 1.35f)).coerceIn(10.5f, 17f).sp
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(TerminalBg)
-            .testTag("console_session_header")
+            .testTag("console_session_header"),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Text(
-            text = annotated,
-            style = TextStyle(
-                fontFamily = uiStyle.terminalFontFamily,
-                fontSize = headerFontSize,
-                lineHeight = headerLineHeight,
-                platformStyle = PlatformTextStyle(includeFontPadding = false)
-            ),
-            onTextLayout = { textLayout = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-                .drawBehind {
-                    val layout = textLayout ?: return@drawBehind
-                    val strokePx = 0.5.dp.toPx()
-                    for (lineIdx in 0 until (layout.lineCount - 1)) {
-                        val y = layout.getLineBottom(lineIdx)
-                        drawLine(
-                            color = dividerColor,
-                            start = Offset(0f, y),
-                            end = Offset(size.width, y),
-                            strokeWidth = strokePx
-                        )
-                    }
-                }
-        )
+        lines.forEach { fullLine ->
+            val formatted = remember(fullLine, greenColor, amberColor) {
+                TerminalTextFormatter.formatRawPrefixedLine(
+                    fullLine = fullLine,
+                    timestampColor = TerminalTimestamp,
+                    baseColor = TerminalTextInfo,
+                    greenColor = greenColor,
+                    amberColor = amberColor
+                )
+            }
+            Text(
+                text = formatted,
+                style = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp)
+            )
+        }
+        Spacer(Modifier.height(2.dp))
         HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
     }
 }
@@ -752,7 +740,6 @@ private fun TerminalLogRow(
     mode: ConsoleLogMode,
     formattedTime: String
 ) {
-    val uiStyle = LocalAioUiStyle.current
     val msgColor = remember(entry.tone) {
         toneToTerminalColor(entry.tone)
     }
@@ -777,17 +764,14 @@ private fun TerminalLogRow(
         )
     }
 
-    val scaledSize = (11.5f * uiStyle.terminalFontScale.coerceIn(0.80f, 1.35f)).coerceIn(9f, 16f)
-    val scaledLineHeight = (scaledSize * 1.40f)
-
     Text(
         text = lineText,
-        fontFamily = uiStyle.terminalFontFamily,
-        fontSize = scaledSize.sp,
-        lineHeight = scaledLineHeight.sp,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = 10.dp, vertical = 2.dp)
     )
 }
 

@@ -10,6 +10,7 @@ import com.example.core.connection.StallDetectorState
 import com.example.core.connection.StallProbeOutcome
 import com.example.core.connection.TrafficStallWatchdog
 import com.example.core.stats.StatisticsManager
+import com.example.domain.models.ConnectionState
 import com.example.domain.models.DnsMode
 import com.example.domain.models.EngineFamily
 import com.example.domain.models.ProfileSecrets
@@ -153,7 +154,8 @@ class PhaseCDWatchdogAndReconnectTest {
                 delayFn = { ms -> recordedDelays.add(ms) },
                 jitterProvider = { base -> (base / 10L).coerceIn(50L, 200L) },
                 hasValidConnectivity = { true },
-                shouldAutoReconnect = { true }
+                shouldAutoReconnect = { true },
+                maxRetryAttempts = Int.MAX_VALUE
             )
             assertEquals(0L, coordinator.computeBackoffDelayMs(0, hasNetwork = true))
             assertEquals(550L, coordinator.computeBackoffDelayMs(1, hasNetwork = true))
@@ -185,6 +187,47 @@ class PhaseCDWatchdogAndReconnectTest {
 
             assertTrue(coordinator.reportStableDataPlaneProgress(currentEp, 30_000L))
             assertEquals(0, coordinator.currentConsecutiveFailures)
+        } finally {
+            testScope.cancel()
+        }
+    }
+
+    @Test
+    fun `coordinator stops automatically after 6 consecutive failed attempts with default maxRetryAttempts`() = runBlocking {
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            var executorInvocations = 0
+            var finalState: ConnectionState? = null
+            var watchdogStopped = false
+            val coordinator = ReconnectCoordinator(
+                scope = testScope,
+                delayFn = { /* fast test */ },
+                jitterProvider = { 0L },
+                hasValidConnectivity = { true },
+                shouldAutoReconnect = { true },
+                onStateUpdate = { finalState = it },
+                onStopWatchdog = { watchdogStopped = true }
+            )
+            coordinator.registerExecutor { _, _, _, _, _ ->
+                executorInvocations++
+                ReconnectOutcome.Failed("conn error $executorInvocations", recoverable = true)
+            }
+
+            val ep = coordinator.onExplicitConnect("p1", "Profile1")
+            assertTrue(coordinator.requestReconnect(ReconnectReason.TRANSPORT_DEAD, expectedEpoch = ep))
+
+            kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                while (coordinator.isReconnecting) {
+                    delay(20)
+                }
+            }
+
+            assertEquals(6, executorInvocations)
+            assertEquals(6, coordinator.currentConsecutiveFailures)
+            assertFalse(coordinator.isReconnecting)
+            assertTrue(watchdogStopped)
+            assertTrue(finalState is ConnectionState.Error)
+            assertTrue((finalState as ConnectionState.Error).message.contains("6 intentos"))
         } finally {
             testScope.cancel()
         }

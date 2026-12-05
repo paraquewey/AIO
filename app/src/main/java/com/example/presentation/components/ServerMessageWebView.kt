@@ -36,7 +36,7 @@ fun ServerMessageWebView(
     val wrappedHtml = remember(htmlContent, defaultTextHex) {
         wrapServerMessageHtml(htmlContent, defaultTextHex)
     }
-    var contentHeightDp by remember(wrappedHtml) { mutableStateOf(64.dp) }
+    var contentHeightDp by remember(wrappedHtml) { mutableStateOf(24.dp) }
     var lastLoadedHtml by remember { mutableStateOf<String?>(null) }
 
     AndroidView(
@@ -89,19 +89,23 @@ fun ServerMessageWebView(
                         val wv = view ?: return
                         val measureHeight = Runnable {
                             wv.evaluateJavascript(
-                                "(function(){var b=document.body,d=document.documentElement;" +
-                                    "return Math.max(b?b.scrollHeight:0,d?d.scrollHeight:0);})()"
+                                "(function(){" +
+                                    "var r=document.getElementById('aio-msg-root');" +
+                                    "if(r){return r.getBoundingClientRect().height;}" +
+                                    "var b=document.body;" +
+                                    "return b?(b.getBoundingClientRect().height||b.scrollHeight):0;" +
+                                    "})()"
                             ) { raw ->
                                 val pxOrCss = raw?.trim()?.trim('"')?.toFloatOrNull()
                                 if (pxOrCss != null && pxOrCss > 0f) {
-                                    contentHeightDp = (pxOrCss + 8f).coerceIn(32f, 420f).dp
+                                    contentHeightDp = pxOrCss.coerceIn(16f, 400f).dp
                                 } else if (wv.contentHeight > 0) {
-                                    contentHeightDp = (wv.contentHeight.toFloat() + 8f).coerceIn(32f, 420f).dp
+                                    contentHeightDp = wv.contentHeight.toFloat().coerceIn(16f, 400f).dp
                                 }
                             }
                         }
                         wv.post(measureHeight)
-                        wv.postDelayed(measureHeight, 120L)
+                        wv.postDelayed(measureHeight, 100L)
                     }
                 }
             }
@@ -125,12 +129,28 @@ fun ServerMessageWebView(
 
 internal fun wrapServerMessageHtml(rawHtml: String, defaultTextHex: String = "#EBDBB2"): String {
     val trimmed = rawHtml.trim()
+    val baseResetCss = """
+        html, body {
+            margin: 0 !important;
+            padding: 2px !important;
+            background: transparent !important;
+            height: auto !important;
+            min-height: 0 !important;
+        }
+        * {
+            box-sizing: border-box;
+            max-width: 100%;
+        }
+        body > *:first-child { margin-top: 0 !important; }
+        body > *:last-child { margin-bottom: 0 !important; }
+    """.trimIndent()
+
     if (trimmed.contains("<html", ignoreCase = true)) {
-        val transparentInject = "<style>html,body{background:transparent!important;}</style>"
+        val styleTag = "<style>$baseResetCss</style>"
         return if (trimmed.contains("</head>", ignoreCase = true)) {
-            trimmed.replace("</head>", "$transparentInject</head>", ignoreCase = true)
+            trimmed.replace("</head>", "$styleTag</head>", ignoreCase = true)
         } else {
-            transparentInject + trimmed
+            styleTag + trimmed
         }
     }
     return """
@@ -140,21 +160,18 @@ internal fun wrapServerMessageHtml(rawHtml: String, defaultTextHex: String = "#E
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <style>
-          * { box-sizing: border-box; }
-          html, body {
-            margin: 0;
-            padding: 4px 2px;
-            background: transparent !important;
+          $baseResetCss
+          body {
             color: $defaultTextHex;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             font-size: 13px;
-            line-height: 1.45;
+            line-height: 1.4;
             overflow-x: hidden;
             word-wrap: break-word;
           }
         </style>
         </head>
-        <body>$trimmed</body>
+        <body><div id="aio-msg-root">$trimmed</div></body>
         </html>
     """.trimIndent()
 }
@@ -168,5 +185,5 @@ internal fun formatServerBannerAsHtml(banner: String): String {
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("\n", "<br/>")
-    return """<div style="font-family:monospace;font-size:12px;opacity:0.95;">$escaped</div>"""
+    return """<div id="aio-msg-root" style="font-family:monospace;font-size:12px;opacity:0.95;margin:0;padding:2px;">$escaped</div>"""
 }

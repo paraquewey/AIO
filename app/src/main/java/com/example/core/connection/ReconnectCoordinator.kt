@@ -47,7 +47,8 @@ class ReconnectCoordinator(
     private val hasValidConnectivity: () -> Boolean = { true },
     private val shouldAutoReconnect: suspend () -> Boolean = { true },
     private val onStateUpdate: (ConnectionState) -> Unit = {},
-    private val onStopWatchdog: () -> Unit = {}
+    private val onStopWatchdog: () -> Unit = {},
+    val maxRetryAttempts: Int = MAX_RETRY_ATTEMPTS
 ) {
     private val coordinatorLock = Any()
     private val epochCounter = AtomicLong(0L)
@@ -360,6 +361,13 @@ class ReconnectCoordinator(
             }
 
             val failuresSnapshot = synchronized(coordinatorLock) { consecutiveFailures }
+            if (failuresSnapshot >= maxRetryAttempts) {
+                AppLogger.warn(TAG, "RECONNECT_MAX_ATTEMPTS_REACHED consecutiveFailures=$failuresSnapshot max=$maxRetryAttempts")
+                onStopWatchdog()
+                onStateUpdate(ConnectionState.Error("No se pudo conectar tras $maxRetryAttempts intentos", recoverable = true))
+                break
+            }
+
             val delayMs = if (firstCycle && forceImmediateFirst) {
                 0L
             } else {
@@ -372,7 +380,7 @@ class ReconnectCoordinator(
                 ConnectionState.Reconnecting(
                     profileName = profileName,
                     attempt = attemptNumber,
-                    reason = formatReasonLabel(initialReason, delayMs)
+                    reason = formatReasonLabel(initialReason, delayMs, attemptNumber)
                 )
             )
 
@@ -451,25 +459,29 @@ class ReconnectCoordinator(
                         consecutiveFailures++
                     }
                     AppLogger.warn(TAG, "RECONNECT_ATTEMPT_FAILED attempt=$attemptNumber reason=${outcome.reason}")
+                    if (attemptNumber >= maxRetryAttempts) {
+                        AppLogger.warn(TAG, "RECONNECT_MAX_ATTEMPTS_REACHED attempt=$attemptNumber max=$maxRetryAttempts")
+                        onStopWatchdog()
+                        onStateUpdate(
+                            ConnectionState.Error(
+                                "No se pudo conectar tras $maxRetryAttempts intentos (${outcome.reason})",
+                                recoverable = true
+                            )
+                        )
+                        break
+                    }
                 }
             }
         }
     }
 
-    private fun formatReasonLabel(reason: ReconnectReason, delayMs: Long): String {
-        val base = when (reason) {
-            ReconnectReason.TRANSPORT_DEAD -> "Transporte SSH cerrado"
-            ReconnectReason.NETWORK_LOST -> "Red perdida"
-            ReconnectReason.NETWORK_CHANGED -> "Cambio de red"
-            ReconnectReason.TRAFFIC_STALL_TIMEOUT -> "Túnel bloqueado (stall)"
-            ReconnectReason.CONNECTION_FAILED -> "Fallo de conexión"
-            ReconnectReason.MANUAL_RETRY -> "Reintento"
-        }
-        return if (delayMs > 0L) "$base · reintento en ${delayMs} ms" else base
+    private fun formatReasonLabel(reason: ReconnectReason, delayMs: Long, attemptNumber: Int): String {
+        return "Intentando.. (Intento $attemptNumber/6)"
     }
 
     companion object {
         private const val TAG = "ReconnectCoordinator"
+        const val MAX_RETRY_ATTEMPTS = 6
         const val SERVER_EXPIRED_MESSAGE = "Servidor vencido..."
         internal const val BASE_BACKOFF_MS = 500L
         internal const val MAX_BACKOFF_MS = 15_000L

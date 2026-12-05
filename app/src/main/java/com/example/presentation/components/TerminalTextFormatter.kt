@@ -19,8 +19,12 @@ object TerminalTextFormatter {
     private val validIpv4PortRegex = Regex(
         """\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?\b"""
     )
+    private val localIpPrefixRegex = Regex("""^Local IP\s+([^\s]+)""")
     private val positiveKeywordRegex = Regex("""\b(?:200 OK|CONECTADO)\b""")
-    private val retryKeywordRegex = Regex("""\b(?:Intentando\.\.\.|INTENTANDO)(?:\s*\(intento\s+\d+\))?""")
+    private val retryKeywordRegex = Regex(
+        """\b(?:Intentando\.\.?\.|INTENTANDO)(?:\s*(?:\(intento\s+\d+(?:/6)?\)|\(Intento\s+\d+/6\)|por\s+\d+))?""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun greenHighlight(isDarkTerminal: Boolean): Color =
         if (isDarkTerminal) DarkGreenHighlight else LightGreenHighlight
@@ -133,6 +137,24 @@ object TerminalTextFormatter {
                     )
                 )
             )
+        }
+
+        localIpPrefixRegex.find(body)?.let { m ->
+            val group = m.groups[1]
+            if (group != null && !group.value.equals("No disponible", ignoreCase = true)) {
+                if (spans.none { it.range == group.range }) {
+                    spans.add(
+                        StyledSpan(
+                            range = group.range,
+                            style = SpanStyle(
+                                color = greenColor,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            )
+                        )
+                    )
+                }
+            }
         }
 
         positiveKeywordRegex.findAll(body).forEach { m ->
