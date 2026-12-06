@@ -11,5 +11,6 @@ data class TunnelStatistics(
     val totalPacketsForwarded: Long = 0L,
     val packetsPerSec: Long = 0L,
     val dnsQueriesResolved: Long = 0L,
-    val sessionDurationSeconds: Long = 0L
+    val sessionDurationSeconds: Long = 0L,
+    val ipv6PacketsDropped: Long = 0L
 )

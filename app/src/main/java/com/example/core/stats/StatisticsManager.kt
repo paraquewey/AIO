@@ -22,6 +22,7 @@ class StatisticsManager {
     private val txBytes = AtomicLong(0L)
     private val totalPackets = AtomicLong(0L)
     private val dnsQueries = AtomicLong(0L)
+    private val ipv6PacketsDropped = AtomicLong(0L)
     private val activeConnections = AtomicInteger(0)
 
     private var sessionStartMillis: Long = 0L
@@ -57,6 +58,7 @@ class StatisticsManager {
         txBytes.set(0L)
         totalPackets.set(0L)
         dnsQueries.set(0L)
+        ipv6PacketsDropped.set(0L)
         activeConnections.set(0)
         prevRx = 0L
         prevTx = 0L
@@ -81,6 +83,10 @@ class StatisticsManager {
 
     fun recordDnsQuery() {
         dnsQueries.incrementAndGet()
+    }
+
+    fun recordIpv6PacketDropped() {
+        ipv6PacketsDropped.incrementAndGet()
     }
 
     fun setActiveTcpConnections(count: Int) {
@@ -116,7 +122,8 @@ class StatisticsManager {
             totalPacketsForwarded = currentPackets,
             packetsPerSec = pktRate,
             dnsQueriesResolved = dnsQueries.get(),
-            sessionDurationSeconds = elapsedSec
+            sessionDurationSeconds = elapsedSec,
+            ipv6PacketsDropped = ipv6PacketsDropped.get()
         )
     }
 }

@@ -25,6 +25,11 @@ object IpPacketParser {
         val dstIp: String
     )
 
+    data class Ipv6HeaderInfo(
+        val payloadLength: Int,
+        val nextHeader: Int
+    )
+
     data class TcpSegment(
         val srcPort: Int,
         val dstPort: Int,
@@ -43,6 +48,22 @@ object IpPacketParser {
         val payloadOffset: Int,
         val payloadLength: Int
     )
+
+    fun extractIpVersion(buffer: ByteArray, length: Int): Int {
+        if (length < 1 || length > buffer.size || buffer.isEmpty()) return -1
+        return (buffer[0].toInt() ushr 4) and 0x0F
+    }
+
+    fun parseIpv6Header(buffer: ByteArray, length: Int): Ipv6HeaderInfo? {
+        if (length < 40 || length > buffer.size) return null
+        if (extractIpVersion(buffer, length) != 6) return null
+        val payloadLength = ((buffer[4].toInt() and 0xFF) shl 8) or (buffer[5].toInt() and 0xFF)
+        val nextHeader = buffer[6].toInt() and 0xFF
+        return Ipv6HeaderInfo(
+            payloadLength = payloadLength,
+            nextHeader = nextHeader
+        )
+    }
 
     fun parseIpv4(buffer: ByteArray, length: Int): Ipv4Packet? {
         if (length < 20) return null

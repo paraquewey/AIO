@@ -291,6 +291,34 @@ class HttpAutoReplaceAndWifiProxyTest {
     }
 
     @Test
+    fun `statistics manager tracks ipv6PacketsDropped independently and resets cleanly`() {
+        val statsMgr = StatisticsManager()
+        val publish = StatisticsManager::class.java.getDeclaredMethod("publishSnapshot", Boolean::class.javaPrimitiveType)
+        publish.isAccessible = true
+
+        statsMgr.recordIpv6PacketDropped()
+        statsMgr.recordIpv6PacketDropped()
+        statsMgr.recordIpv6PacketDropped()
+        publish.invoke(statsMgr, false)
+
+        val snapshot = statsMgr.stats.value
+        assertEquals(3L, snapshot.ipv6PacketsDropped)
+        assertEquals(0L, snapshot.totalPacketsForwarded)
+        assertEquals(0L, snapshot.bytesReceived)
+        assertEquals(0L, snapshot.bytesSent)
+        assertEquals(0L, snapshot.packetsPerSec)
+        assertEquals(0L, snapshot.dnsQueriesResolved)
+        assertEquals(0, snapshot.activeTcpConnections)
+
+        statsMgr.resetCounters()
+        assertEquals(0L, statsMgr.stats.value.ipv6PacketsDropped)
+
+        // Ensure subsequent snapshot after reset stays at 0L
+        publish.invoke(statsMgr, false)
+        assertEquals(0L, statsMgr.stats.value.ipv6PacketsDropped)
+    }
+
+    @Test
     fun `vpn route helper excludes LAN, CGNAT, loopback, multicast, and masks all CIDR host bits`() {
         val allowed = VpnRouteHelper.computeAllowedPublicIpv4Routes()
         assertTrue(allowed.isNotEmpty())
