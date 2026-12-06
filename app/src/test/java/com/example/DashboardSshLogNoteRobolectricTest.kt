@@ -6,11 +6,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -259,6 +261,7 @@ class DashboardSshLogNoteRobolectricTest {
     }
 
     @Test
+    @Config(qualifiers = "w412dp-h915dp-port-420dpi")
     fun `dashboard separates SSH and LOG tabs and renders ServerMessage exclusively in LOG`() {
         val sampleProfile = TunnelProfile(
             id = "p-log-1",
@@ -311,6 +314,8 @@ class DashboardSshLogNoteRobolectricTest {
         composeRule.waitForIdle()
 
         // ServerMessage and sanitized logs are shown in LOG tab
+        composeRule.onNodeWithTag("dashboard_log_list").performScrollToNode(hasTestTag("dashboard_log_server_message"))
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("dashboard_log_server_message").assertIsDisplayed()
         composeRule.onNodeWithTag("dashboard_log_copy_button").assertIsDisplayed()
         composeRule.onNodeWithTag("dashboard_log_clear_button").assertIsDisplayed()

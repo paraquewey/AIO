@@ -65,6 +65,7 @@ class ClientFlavorHardeningRobolectricTest {
     }
 
     @Test
+    @Config(qualifiers = "w412dp-h915dp-port-420dpi")
     fun `diagnostics console hides sensitive endpoints and payloads in client mode`() {
         val now = System.currentTimeMillis()
         val sensitiveLogs = listOf(
@@ -72,22 +73,22 @@ class ClientFlavorHardeningRobolectricTest {
                 id = 1L,
                 timestampMillis = now,
                 level = LogLevel.INFO,
-                tag = "ConnMgr",
-                message = "Solicitando inicio de AioVpnService para perfil p1"
+                tag = "SSH",
+                message = "Iniciando sesión SSH"
             ),
             LogEntry(
                 id = 2L,
                 timestampMillis = now + 50L,
                 level = LogLevel.INFO,
                 tag = "SSH",
-                message = "GET /cdn-cgi HTTP/1.1 Host: hidden-bug.example.com Upgrade: websocket"
+                message = "Sondeando endpoint https://hidden-bug.example.com/check contra 203.0.113.55:443 (token=secret_tok)"
             ),
             LogEntry(
                 id = 3L,
                 timestampMillis = now + 100L,
                 level = LogLevel.INFO,
                 tag = "SSH",
-                message = "Sesión SSH establecida contra 203.0.113.55:443"
+                message = "CONECTADO"
             )
         )
         val checks = listOf(
@@ -131,8 +132,11 @@ class ClientFlavorHardeningRobolectricTest {
 
         assertTrue(composeRule.onAllNodesWithText("hidden-bug.example.com", substring = true).fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("203.0.113.55", substring = true).fetchSemanticsNodes().isEmpty())
-        composeRule.onNodeWithText("Iniciando túnel...", substring = true, useUnmergedTree = true).assertExists()
-        composeRule.onNodeWithText("Sesión SSH activa", substring = true, useUnmergedTree = true).assertExists()
+        assertTrue(composeRule.onAllNodesWithText("secret_tok", substring = true).fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithText("Iniciando session SSH", substring = true, useUnmergedTree = true).assertExists()
+        composeRule.onAllNodesWithText("CONECTADO", substring = true).fetchSemanticsNodes().let {
+            assertTrue(it.isNotEmpty())
+        }
         composeRule.onNodeWithText(ClientLogSanitizer.REDACTED_MARKER, substring = true, useUnmergedTree = true).assertExists()
 
         // Open sandwich menu and ensure checks + knownHosts also mask endpoint IPs/domains
