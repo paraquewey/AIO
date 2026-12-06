@@ -207,6 +207,10 @@ fun AioTunnelAppRoot(viewModel: MainViewModel = viewModel()) {
                         "Sincroniza el catálogo de servidores antes de conectar."
                     }
                 )
+            } else if (!target.protocol.isSupportedSsh) {
+                viewModel.postMessage(
+                    "El perfil '${target.name}' (${target.effectiveProtocolLabel()}) usa un protocolo legado retirado. Edítalo y guárdalo como SSH válido."
+                )
             } else {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val granted = ContextCompat.checkSelfPermission(

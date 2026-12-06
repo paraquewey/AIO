@@ -95,11 +95,19 @@ data class TunnelProfile(
     val secretRevision: Long = 0L,
     val isEditable: Boolean = true,
     val isExportable: Boolean = true,
-    val pendingPrune: Boolean = false
+    val pendingPrune: Boolean = false,
+    val legacyProtocolName: String? = null
 ) {
     val createdAt: Long get() = createdAtMillis
     val updatedAt: Long get() = updatedAtMillis
     val expiresAt: Long? get() = expiresAtMillis
+
+    fun effectiveProtocolLabel(): String =
+        if (protocol.isSupportedSsh) {
+            protocol.badgeCode
+        } else {
+            legacyProtocolName?.takeIf { it.isNotBlank() } ?: protocol.badgeCode
+        }
 
     fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
         expiresAtMillis != null && nowMillis > expiresAtMillis

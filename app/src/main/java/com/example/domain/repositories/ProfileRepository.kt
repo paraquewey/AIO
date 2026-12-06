@@ -3,6 +3,7 @@ package com.example.domain.repositories
 import com.example.core.config.AppBuildMode
 import com.example.core.connection.VpnSessionCoordinator
 import com.example.core.logger.AppLogger
+import com.example.core.network.HttpEndpointProber
 import com.example.data.database.TunnelProfileDao
 import com.example.data.database.TunnelProfileEntity
 import com.example.data.database.toDomain
@@ -14,7 +15,7 @@ import com.example.domain.models.ProfileSecrets
 import com.example.domain.models.SecretsLoadState
 import com.example.domain.models.ServerHealthStatus
 import com.example.domain.models.TunnelProfile
-import com.example.engines.http.HttpConnectProxyEngine
+import com.example.domain.models.TunnelProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -160,6 +161,14 @@ class ProfileRepository(
                 if (entity.pendingPrune) {
                     return@withLock Result.failure(IllegalStateException("El servidor ya no está disponible en el catálogo."))
                 }
+                val resolvedProtocol = TunnelProtocol.fromStoredName(entity.protocolName)
+                if (!resolvedProtocol.isSupportedSsh) {
+                    return@withLock Result.failure(
+                        UnsupportedOperationException(
+                            "El perfil '${entity.name}' (${entity.protocolName}) usa un protocolo legado o desconocido y no puede iniciar un túnel. Edítalo y guárdalo como SSH."
+                        )
+                    )
+                }
                 val (migratedEntity, secrets) = ensureMigratedMaterialAlreadyLocked(entity)
                 val hydratedProfile = migratedEntity.toDomain()
                     .copy(rawHttpPayload = secrets.rawHttpPayload)
@@ -184,7 +193,7 @@ class ProfileRepository(
         val sessionMat = loadSessionMaterialForVpn(profileId).getOrElse { return Result.failure(it) }
         val (hydratedProfile, secrets) = sessionMat
         return runCatching {
-            val (latency, statusLine) = HttpConnectProxyEngine.probeHttpEndpoint(
+            val (latency, statusLine) = HttpEndpointProber.probeHttpEndpoint(
                 profile = hydratedProfile,
                 secrets = secrets,
                 timeoutMs = timeoutMs
@@ -598,6 +607,14 @@ class ProfileRepository(
                     ?: return@withLock Result.failure(NoSuchElementException("El perfil seleccionado ya no existe."))
                 if (entity.pendingPrune) {
                     return@withLock Result.failure(IllegalStateException("El servidor fue retirado del catálogo."))
+                }
+                val resolvedProtocol = TunnelProtocol.fromStoredName(entity.protocolName)
+                if (!resolvedProtocol.isSupportedSsh) {
+                    return@withLock Result.failure(
+                        UnsupportedOperationException(
+                            "El perfil '${entity.name}' (${entity.protocolName}) usa un protocolo legado o desconocido. Edítalo y guárdalo como SSH antes de conectar."
+                        )
+                    )
                 }
                 ensureMigratedMaterialAlreadyLocked(entity)
                 val requestId = vpnSessionCoordinator.registerPreparing(entity.id, entity.remoteId)

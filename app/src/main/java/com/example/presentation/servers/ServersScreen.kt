@@ -181,6 +181,7 @@ fun ServersScreen(
             val matchesQuery = query.isBlank() ||
                 p.name.contains(query, ignoreCase = true) ||
                 normalizedCat.contains(query, ignoreCase = true) ||
+                p.effectiveProtocolLabel().contains(query, ignoreCase = true) ||
                 p.protocol.badgeCode.contains(query, ignoreCase = true) ||
                 p.formattedServerNumber().contains(query, ignoreCase = true) ||
                 (isAdminMode && p.host.contains(query, ignoreCase = true))
@@ -906,7 +907,10 @@ private fun ServerItemCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ProtocolBadge(profile.protocol)
+                    ProtocolBadge(
+                        protocol = profile.protocol,
+                        customLabel = profile.effectiveProtocolLabel()
+                    )
 
                     Surface(
                         shape = RoundedCornerShape(10.dp),

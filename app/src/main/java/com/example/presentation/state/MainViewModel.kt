@@ -1181,7 +1181,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val now = System.currentTimeMillis()
             val bestWorking = all
                 .filter {
-                    it.protocol.isBuiltInEngine &&
+                    it.protocol.isSupportedSsh &&
                         it.effectiveHealthStatus(now) == ServerHealthStatus.WORKING &&
                         it.lastLatencyMs != null
                 }
@@ -1241,7 +1241,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (autoSelectBest) {
                     val best = workingList
-                        .filter { it.first.protocol.isBuiltInEngine && it.second.latencyMs != null }
+                        .filter { it.first.protocol.isSupportedSsh && it.second.latencyMs != null }
                         .minByOrNull { it.second.latencyMs ?: Long.MAX_VALUE }
                     if (best != null) {
                         settingsRepo.selectProfile(best.first.id)
@@ -1267,6 +1267,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private fun probeSingleServerHealth(profile: TunnelProfile, nowMillis: Long): HealthProbeOutcome {
+        if (!profile.protocol.isSupportedSsh) {
+            return HealthProbeOutcome(
+                ServerHealthStatus.FAILED,
+                null,
+                "Protocolo legado (${profile.effectiveProtocolLabel()})"
+            )
+        }
         if (profile.isExpired(nowMillis)) {
             return HealthProbeOutcome(ServerHealthStatus.FAILED, null, "Vencido")
         }
@@ -1275,7 +1282,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Socket().use { socket ->
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(profile.host, profile.port), 4_000)
-                if (profile.protocol == TunnelProtocol.HTTPS_PROXY || profile.tlsEnabled) {
+                if (profile.tlsEnabled) {
                     val sni = profile.tlsServerName.ifBlank { profile.host }
                     val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                         .createSocket(socket, sni, profile.port, true) as SSLSocket
@@ -1307,7 +1314,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         Socket().use { socket ->
             socket.tcpNoDelay = true
             socket.connect(InetSocketAddress(profile.host, profile.port), 4_000)
-            if (profile.protocol == TunnelProtocol.HTTPS_PROXY || profile.tlsEnabled) {
+            if (profile.tlsEnabled) {
                 val sni = profile.tlsServerName.ifBlank { profile.host }
                 val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory)
                     .createSocket(socket, sni, profile.port, true) as SSLSocket
@@ -1508,26 +1515,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     }
+                } else if (!activeProfile.protocol.isSupportedSsh) {
+                    DiagnosticCheckResult(
+                        id = "server_probe",
+                        title = "Endpoint ${activeProfile.host}:${activeProfile.port}",
+                        status = DiagnosticStatus.FAILED,
+                        summary = "El perfil '${activeProfile.name}' (${activeProfile.effectiveProtocolLabel()}) usa un protocolo legado retirado. Edítalo y guárdalo como SSH válido.",
+                        timestampMillis = System.currentTimeMillis()
+                    )
                 } else {
                     val t0 = System.currentTimeMillis()
-                    val useTls = activeProfile.protocol == TunnelProtocol.HTTPS_PROXY || activeProfile.tlsEnabled
-                    if (activeProfile.protocol == TunnelProtocol.HTTP_PROXY || activeProfile.protocol == TunnelProtocol.HTTPS_PROXY) {
-                        val probe = profileRepo.runHttpEndpointDiagnostic(activeProfile.id, timeoutMs = 3_500)
-                        val dt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                        probe.fold(
-                            onSuccess = { outcome ->
-                                val modeTag = if (useTls) "TLS + HTTP" else "TCP + HTTP (sin TLS)"
-                                val payloadTag = if (outcome.hasRawPayload) "Payload crudo" else "directo"
+                    val useTls = activeProfile.tlsEnabled
+                    val probe = profileRepo.runHttpEndpointDiagnostic(activeProfile.id, timeoutMs = 3_500)
+                    val dt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                    probe.fold(
+                        onSuccess = { outcome ->
+                            val modeTag = if (useTls) "TLS + SSH" else "TCP + SSH"
+                            val payloadTag = if (outcome.hasRawPayload) "Payload crudo" else "directo"
+                            DiagnosticCheckResult(
+                                id = "server_probe",
+                                title = "Endpoint ${activeProfile.host}:${activeProfile.port}",
+                                status = DiagnosticStatus.PASSED,
+                                summary = "$modeTag ($payloadTag) -> ${outcome.statusLine}",
+                                latencyMs = outcome.latencyMs,
+                                timestampMillis = System.currentTimeMillis()
+                            )
+                        },
+                        onFailure = { err ->
+                            val fallbackLatency = probeTcpHandshakeMs(activeProfile)
+                            if (fallbackLatency != null) {
+                                profileRepo.updateLatency(activeProfile.id, fallbackLatency)
+                                val modeTag = if (useTls) "TCP + TLS" else "TCP directo"
                                 DiagnosticCheckResult(
                                     id = "server_probe",
                                     title = "Endpoint ${activeProfile.host}:${activeProfile.port}",
                                     status = DiagnosticStatus.PASSED,
-                                    summary = "$modeTag ($payloadTag) -> ${outcome.statusLine}",
-                                    latencyMs = outcome.latencyMs,
+                                    summary = "Handshake $modeTag exitoso (${activeProfile.protocol.badgeCode})",
+                                    latencyMs = fallbackLatency,
                                     timestampMillis = System.currentTimeMillis()
                                 )
-                            },
-                            onFailure = { err ->
+                            } else {
                                 DiagnosticCheckResult(
                                     id = "server_probe",
                                     title = "Endpoint ${activeProfile.host}:${activeProfile.port}",
@@ -1536,35 +1563,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     timestampMillis = System.currentTimeMillis()
                                 )
                             }
-                        )
-                    } else {
-                        val latency = probeTcpHandshakeMs(activeProfile)
-                        val dt = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                        if (latency != null) {
-                            profileRepo.updateLatency(activeProfile.id, latency)
-                            val modeTag = if (useTls) "TCP + TLS" else "TCP directo"
-                            DiagnosticCheckResult(
-                                id = "server_probe",
-                                title = "Endpoint ${activeProfile.host}:${activeProfile.port}",
-                                status = DiagnosticStatus.PASSED,
-                                summary = "Handshake $modeTag exitoso (${activeProfile.protocol.badgeCode})",
-                                latencyMs = latency,
-                                timestampMillis = System.currentTimeMillis()
-                            )
-                        } else {
-                            DiagnosticCheckResult(
-                                id = "server_probe",
-                                title = "Endpoint ${activeProfile.host}:${activeProfile.port}",
-                                status = DiagnosticStatus.FAILED,
-                                summary = if (useTls) {
-                                    "Timeout o certificado TLS rechazado (${dt} ms)"
-                                } else {
-                                    "Sin respuesta TCP en ${activeProfile.host}:${activeProfile.port} (${dt} ms)"
-                                },
-                                timestampMillis = System.currentTimeMillis()
-                            )
                         }
-                    }
+                    )
                 }
             }
             updateDiagnosticItem(serverResult)

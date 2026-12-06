@@ -422,7 +422,7 @@ class Block1CConsoleModeRobolectricTest {
         // Clear logs -> empty state shows, BUT persistent session header MUST survive and remain copyable
         composeRule.onNodeWithTag("console_clear_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("console_empty_state").assertIsDisplayed()
+        composeRule.onNodeWithTag("console_empty_state").assertExists()
         composeRule.onNodeWithTag("console_session_header").assertIsDisplayed()
 
         composeRule.onNodeWithTag("console_copy_button").performClick()

@@ -90,6 +90,32 @@ import com.example.ui.theme.SpaceEmerald
 import com.example.ui.theme.computeContrastingOnAccent
 import java.util.UUID
 
+internal val VERIFIED_PAYLOAD_MACROS: List<Pair<String, String>> = listOf(
+    "crlf" to "[crlf]",
+    "lf" to "[lf]",
+    "cr" to "[cr]",
+    "lfcr" to "[lfcr]",
+    "raw" to "[raw]",
+    "real_raw" to "[real_raw]",
+    "netData" to "[netData]",
+    "method" to "[method]",
+    "protocol" to "[protocol]",
+    "host" to "[host]",
+    "port" to "[port]",
+    "host_port" to "[host_port]",
+    "ip" to "[ip]",
+    "ssh" to "[ssh]",
+    "auth" to "[auth]",
+    "ua" to "[ua]",
+    "split" to "[split]",
+    "instant_split" to "[instant_split]",
+    "splitNoDelay" to "[splitNoDelay]",
+    "delay_split" to "[delay_split]",
+    "split_delay" to "[split_delay=100]",
+    "rotate" to "[rotate=a;b]",
+    "random" to "[random=a;b]"
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ProfileEditorScreen(
@@ -119,11 +145,16 @@ fun ProfileEditorScreen(
     var category by remember(profileKey) { mutableStateOf(existingProfile?.category ?: "General") }
     var tagsRaw by remember(profileKey) { mutableStateOf(existingProfile?.tags?.joinToString(", ") ?: "") }
     var colorTagHex by remember(profileKey) { mutableLongStateOf(existingProfile?.colorTagHex ?: 0xFF7B61FFL) }
-    var protocol by remember(profileKey) { mutableStateOf(existingProfile?.protocol ?: TunnelProtocol.HTTPS_PROXY) }
+    val isLegacyOrUnknownExisting = existingProfile != null && !existingProfile.protocol.isSupportedSsh
+    var protocol by remember(profileKey) {
+        mutableStateOf(
+            existingProfile?.protocol?.takeIf { it.isSupportedSsh } ?: TunnelProtocol.SSH
+        )
+    }
     var protocolDirty by remember(profileKey) { mutableStateOf(false) }
     var host by remember(profileKey) { mutableStateOf(existingProfile?.host ?: "") }
     var hostDirty by remember(profileKey) { mutableStateOf(false) }
-    var portStr by remember(profileKey) { mutableStateOf((existingProfile?.port ?: TunnelProtocol.HTTPS_PROXY.defaultPort).toString()) }
+    var portStr by remember(profileKey) { mutableStateOf((existingProfile?.port ?: TunnelProtocol.SSH.defaultPort).toString()) }
     var portDirty by remember(profileKey) { mutableStateOf(false) }
     var username by remember(profileKey) { mutableStateOf(existingProfile?.username ?: "") }
     var usernameDirty by remember(profileKey) { mutableStateOf(false) }
@@ -150,7 +181,7 @@ fun ProfileEditorScreen(
 
     var transport by remember(profileKey) { mutableStateOf(existingProfile?.transport ?: TransportType.TCP) }
     var tlsEnabled by remember(profileKey) {
-        mutableStateOf(existingProfile?.tlsEnabled ?: (protocol == TunnelProtocol.HTTPS_PROXY))
+        mutableStateOf(existingProfile?.tlsEnabled ?: false)
     }
     var tlsSni by remember(profileKey) { mutableStateOf(existingProfile?.tlsServerName ?: "") }
     var verifyTls by remember(profileKey) { mutableStateOf(existingProfile?.verifyTlsCertificate ?: true) }
@@ -216,7 +247,9 @@ fun ProfileEditorScreen(
             category = existingProfile.category
             tagsRaw = existingProfile.tags.joinToString(", ")
             colorTagHex = existingProfile.colorTagHex
-            if (!protocolDirty) protocol = existingProfile.protocol
+            if (!protocolDirty) {
+                protocol = existingProfile.protocol.takeIf { it.isSupportedSsh } ?: TunnelProtocol.SSH
+            }
             if (!hostDirty) host = existingProfile.host
             if (!portDirty) portStr = existingProfile.port.toString()
             if (!usernameDirty) username = existingProfile.username
@@ -384,7 +417,7 @@ fun ProfileEditorScreen(
                                 jumpAuthMethod = jumpAuthMethod,
                                 udpgwPort = parsedUdpgwPort,
                                 transport = if (hasWebSocketUpgrade) TransportType.WEBSOCKET else transport,
-                                tlsEnabled = tlsEnabled || protocol == TunnelProtocol.HTTPS_PROXY,
+                                tlsEnabled = tlsEnabled,
                                 tlsServerName = tlsSni.trim(),
                                 verifyTlsCertificate = verifyTls,
                                 rawHttpPayload = "",
@@ -412,7 +445,8 @@ fun ProfileEditorScreen(
                                 editCount = nextEditCount,
                                 expiresAtMillis = resolvedExpiry,
                                 healthStatus = resolvedHealthStatus,
-                                healthFailureReason = resolvedHealthReason
+                                healthFailureReason = resolvedHealthReason,
+                                legacyProtocolName = null
                             )
                             val loadedSecrets = secretsLoadState.secrets
                             val resolvedSecrets = ProfileSecrets(
@@ -704,12 +738,12 @@ fun ProfileEditorScreen(
                     }
                 }
 
-                // Protocol Selection (Phase A built-in vs Phase C adapter)
+                // Protocol Selection (SSH / SSH Jump Host + Raw Payload)
                 GlassCard {
                     Text("Protocolo de túnel", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Motores integrados listos: HTTP, HTTPS, SOCKS5, SSH y SSH Jump Host.",
+                        text = "Motor SSH integrado (ShieldSSH + Payload HTTP/WS crudo + UDPGW 7300).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -718,7 +752,7 @@ fun ProfileEditorScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        TunnelProtocol.entries.forEach { item ->
+                        TunnelProtocol.selectableProtocols.forEach { item ->
                             FilterChip(
                                 selected = protocol == item,
                                 onClick = {
@@ -728,25 +762,28 @@ fun ProfileEditorScreen(
                                     if (portStr == oldDefault || portStr.isBlank()) {
                                         portStr = item.defaultPort.toString()
                                     }
-                                    if (item == TunnelProtocol.HTTPS_PROXY) tlsEnabled = true
                                     if (item == TunnelProtocol.SSH_JUMP) jumpEnabled = true
                                 },
-                                label = { Text(item.badgeCode) }
+                                label = { Text(item.badgeCode) },
+                                modifier = Modifier.testTag("editor_protocol_chip_${item.name}")
                             )
                         }
                     }
-                    if (!protocol.isBuiltInEngine && protocol.requirementNote != null) {
+                    if (isLegacyOrUnknownExisting) {
                         Spacer(Modifier.height(8.dp))
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = SpaceAmber.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, SpaceAmber.copy(alpha = 0.5f))
+                            border = BorderStroke(1.dp, SpaceAmber.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("editor_legacy_protocol_banner")
                         ) {
                             Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Default.Warning, contentDescription = null, tint = SpaceAmber, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = protocol.requirementNote!!,
+                                    text = "Este perfil tenía el protocolo retirado '${existingProfile.effectiveProtocolLabel()}'. Al guardar, se convertirá explícitamente a ${protocol.displayName}.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = SpaceAmber
                                 )
@@ -924,38 +961,36 @@ fun ProfileEditorScreen(
                             username = it
                             usernameDirty = true
                         },
-                        label = { Text("Usuario (opcional en proxy abierto)") },
+                        label = { Text("Usuario SSH") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("editor_username_input")
                     )
 
-                    if (protocol == TunnelProtocol.SSH || protocol == TunnelProtocol.SSH_JUMP) {
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = authMethod == SshAuthMethod.PASSWORD,
-                                onClick = {
-                                    authMethod = SshAuthMethod.PASSWORD
-                                    authMethodDirty = true
-                                },
-                                label = { Text("Contraseña") },
-                                modifier = Modifier.testTag("editor_auth_method_password")
-                            )
-                            FilterChip(
-                                selected = authMethod == SshAuthMethod.PRIVATE_KEY,
-                                onClick = {
-                                    authMethod = SshAuthMethod.PRIVATE_KEY
-                                    authMethodDirty = true
-                                },
-                                label = { Text("Clave privada PEM") },
-                                modifier = Modifier.testTag("editor_auth_method_private_key")
-                            )
-                        }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = authMethod == SshAuthMethod.PASSWORD,
+                            onClick = {
+                                authMethod = SshAuthMethod.PASSWORD
+                                authMethodDirty = true
+                            },
+                            label = { Text("Contraseña") },
+                            modifier = Modifier.testTag("editor_auth_method_password")
+                        )
+                        FilterChip(
+                            selected = authMethod == SshAuthMethod.PRIVATE_KEY,
+                            onClick = {
+                                authMethod = SshAuthMethod.PRIVATE_KEY
+                                authMethodDirty = true
+                            },
+                            label = { Text("Clave privada PEM") },
+                            modifier = Modifier.testTag("editor_auth_method_private_key")
+                        )
                     }
 
-                    if (authMethod == SshAuthMethod.PASSWORD || (protocol != TunnelProtocol.SSH && protocol != TunnelProtocol.SSH_JUMP)) {
+                    if (authMethod == SshAuthMethod.PASSWORD) {
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = password,
@@ -1010,24 +1045,21 @@ fun ProfileEditorScreen(
                                 .testTag("editor_key_passphrase_input")
                         )
                     }
-                    if (protocol == TunnelProtocol.SSH || protocol == TunnelProtocol.SSH_JUMP) {
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = udpgwPortStr,
-                            onValueChange = { udpgwPortStr = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("Puerto UDPGW (BadVPN, por defecto 7300; 0 = desactivar)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("editor_udpgw_port_input")
-                        )
-                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = udpgwPortStr,
+                        onValueChange = { udpgwPortStr = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Puerto UDPGW (BadVPN, por defecto 7300; 0 = desactivar)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_udpgw_port_input")
+                    )
                 }
 
                 // Jump Host (SSH Multi-hop)
-                if (protocol == TunnelProtocol.SSH || protocol == TunnelProtocol.SSH_JUMP) {
-                    GlassCard {
+                GlassCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1084,70 +1116,67 @@ fun ProfileEditorScreen(
                                     .fillMaxWidth()
                                     .testTag("editor_jump_password_input")
                             )
-                        }
                     }
                 }
 
-                // TLS, Transport & Raw HTTP / WebSocket Payload
+                // Raw HTTP / WebSocket Payload (ShieldSSH)
                 GlassCard {
-                    Text("TLS, transporte y Payload", style = MaterialTheme.typography.titleMedium, color = SpaceCyan)
+                    Text("Payload HTTP / WebSocket (Crudo)", style = MaterialTheme.typography.titleMedium, color = SpaceCyan)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Toca una macro verificada para añadirla al payload o edítalo manualmente:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text("Capa TLS / HTTPS")
-                        Switch(checked = tlsEnabled, onCheckedChange = { tlsEnabled = it })
-                    }
-                    if (tlsEnabled || protocol == TunnelProtocol.HTTPS_PROXY) {
-                        OutlinedTextField(
-                            value = tlsSni,
-                            onValueChange = { tlsSni = it },
-                            label = { Text("SNI / Dominio de certificado (opcional)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = verifyTls, onCheckedChange = { verifyTls = it })
-                            Text(
-                                text = "Verificar certificado, dominio y vigencia TLS (recomendado)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (verifyTls) MaterialTheme.colorScheme.onSurface else SpaceCoral
+                        VERIFIED_PAYLOAD_MACROS.forEach { (key, token) ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    rawHttpPayload += token
+                                    rawHttpPayloadDirty = true
+                                },
+                                label = {
+                                    Text(
+                                        text = token,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+                                    )
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("payload_macro_chip_$key")
                             )
                         }
                     }
-                    if (protocol == TunnelProtocol.HTTP_PROXY ||
-                        protocol == TunnelProtocol.HTTPS_PROXY ||
-                        protocol == TunnelProtocol.SSH ||
-                        protocol == TunnelProtocol.SSH_JUMP
-                    ) {
-                        Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = rawHttpPayload,
-                            onValueChange = {
-                                rawHttpPayload = it
-                                rawHttpPayloadDirty = true
-                            },
-                            label = { Text("Payload HTTP / WebSocket (Crudo)") },
-                            placeholder = {
-                                Text("Ej: GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf][split]")
-                            },
-                            supportingText = {
-                                Text(
-                                    "Acepta peticiones múltiples y macros: [crlf] [lf] [cr] [lfcr] [host] [port] [host_port] [ip] [ssh] [raw] [real_raw] [netData] [auth] [ua] [rotate=a;b] [random=a;b] [split] [instant_split] [splitNoDelay] [delay_split] [split_delay=X]",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            singleLine = false,
-                            minLines = 6,
-                            maxLines = 14,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("editor_raw_payload_input")
-                        )
-                    }
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = rawHttpPayload,
+                        onValueChange = {
+                            rawHttpPayload = it
+                            rawHttpPayloadDirty = true
+                        },
+                        label = { Text("Payload HTTP / WebSocket (Crudo)") },
+                        placeholder = {
+                            Text("Ej: GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf][split]")
+                        },
+                        supportingText = {
+                            Text(
+                                "Acepta peticiones múltiples y macros verificadas: [crlf] [lf] [cr] [lfcr] [raw] [real_raw] [netData] [method] [protocol] [host_port] [host] [port] [ip] [ssh] [auth] [ua] [rotate=a;b] [random=a;b] [split] [instant_split] [splitNoDelay] [delay_split] [split_delay=N]",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        singleLine = false,
+                        minLines = 6,
+                        maxLines = 14,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_raw_payload_input")
+                    )
                 }
 
                 // DNS & TUN Routing & Split Tunneling

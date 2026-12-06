@@ -20,11 +20,10 @@ import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.LocalSocks5UpstreamEndpoint
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
+import com.example.engines.adapter.EngineFactory
 import com.example.engines.adapter.UdpPacketResult
 import com.example.engines.adapter.UdpRelayInboundPacket
 import com.example.engines.adapter.UdpRelaySession
-import com.example.engines.http.HttpConnectProxyEngine
-import com.example.engines.socks.Socks5TunnelEngine
 import com.example.engines.ssh.LocalSocks5Server
 import com.example.engines.ssh.SocksUdpDnsBridge
 import com.example.engines.ssh.SshTunnelEngine
@@ -111,15 +110,22 @@ class DualTunBackendAndSocksUdpTest {
     }
 
     @Test
-    fun `only ssh engine declares local socks5 upstream capability`() {
+    fun `only ssh engine declares local socks5 upstream capability and unsupported protocols fail closed`() {
         val ctx = RuntimeEnvironment.getApplication()
-        val sshEngine = SshTunnelEngine(SshHostKeyStore(ctx))
-        val httpEngine = HttpConnectProxyEngine()
-        val socksEngine = Socks5TunnelEngine()
-
+        val keyStore = SshHostKeyStore(ctx)
+        val factory = EngineFactory(keyStore)
+        val sshEngine = factory.createForProtocol(TunnelProtocol.SSH)
+        assertTrue(sshEngine is SshTunnelEngine)
         assertTrue(sshEngine.supportsLocalSocks5Upstream)
-        assertFalse(httpEngine.supportsLocalSocks5Upstream)
-        assertFalse(socksEngine.supportsLocalSocks5Upstream)
+
+        assertTrue(
+            runCatching { factory.createForProtocol(TunnelProtocol.LEGACY_UNSUPPORTED) }
+                .exceptionOrNull() is UnsupportedOperationException
+        )
+        assertTrue(
+            runCatching { factory.createForProtocol(TunnelProtocol.UNKNOWN) }
+                .exceptionOrNull() is UnsupportedOperationException
+        )
     }
 
     @Test

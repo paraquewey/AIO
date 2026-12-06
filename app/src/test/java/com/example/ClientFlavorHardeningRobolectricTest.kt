@@ -124,22 +124,16 @@ class ClientFlavorHardeningRobolectricTest {
                     onRemoveKnownHost = { _, _ -> },
                     onNotify = {},
                     isAdminMode = false,
-                    consoleLogMode = ConsoleLogMode.DEV
+                    consoleLogMode = ConsoleLogMode.SIMPLE
                 )
             }
         }
 
         assertTrue(composeRule.onAllNodesWithText("hidden-bug.example.com", substring = true).fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("203.0.113.55", substring = true).fetchSemanticsNodes().isEmpty())
-        composeRule.onAllNodesWithText("Solicitando inicio", substring = true).fetchSemanticsNodes().let {
-            assertTrue(it.isNotEmpty())
-        }
-        composeRule.onAllNodesWithText("Sesión SSH establecida", substring = true).fetchSemanticsNodes().let {
-            assertTrue(it.isNotEmpty())
-        }
-        composeRule.onAllNodesWithText(ClientLogSanitizer.REDACTED_MARKER, substring = true).fetchSemanticsNodes().let {
-            assertTrue(it.isNotEmpty())
-        }
+        composeRule.onNodeWithText("Iniciando túnel...", substring = true, useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("Sesión SSH activa", substring = true, useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText(ClientLogSanitizer.REDACTED_MARKER, substring = true, useUnmergedTree = true).assertExists()
 
         // Open sandwich menu and ensure checks + knownHosts also mask endpoint IPs/domains
         composeRule.onNodeWithTag("console_menu_button").performClick()

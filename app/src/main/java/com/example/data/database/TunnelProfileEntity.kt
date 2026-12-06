@@ -77,12 +77,14 @@ data class TunnelProfileEntity(
 
 private val dbJson = Json { ignoreUnknownKeys = true }
 
-fun TunnelProfileEntity.toDomain(): TunnelProfile = TunnelProfile(
-    id = id,
-    serverNumber = serverNumber,
-    name = name,
-    protocol = runCatching { TunnelProtocol.valueOf(protocolName) }.getOrDefault(TunnelProtocol.HTTPS_PROXY),
-    host = host,
+fun TunnelProfileEntity.toDomain(): TunnelProfile {
+    val parsedProtocol = TunnelProtocol.fromStoredName(protocolName)
+    return TunnelProfile(
+        id = id,
+        serverNumber = serverNumber,
+        name = name,
+        protocol = parsedProtocol,
+        host = host,
     port = port,
     username = username,
     passwordSecretId = id,
@@ -137,14 +139,16 @@ fun TunnelProfileEntity.toDomain(): TunnelProfile = TunnelProfile(
     secretRevision = secretRevision,
     isEditable = isEditable,
     isExportable = isExportable,
-    pendingPrune = pendingPrune
-)
+    pendingPrune = pendingPrune,
+    legacyProtocolName = if (parsedProtocol.isSupportedSsh) null else protocolName
+    )
+}
 
 fun TunnelProfile.toEntity(): TunnelProfileEntity = TunnelProfileEntity(
     id = id,
     serverNumber = serverNumber,
     name = name,
-    protocolName = protocol.name,
+    protocolName = if (protocol.isSupportedSsh) protocol.name else legacyProtocolName ?: protocol.name,
     host = host,
     port = port,
     username = username,

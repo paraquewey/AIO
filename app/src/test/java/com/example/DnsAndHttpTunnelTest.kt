@@ -13,7 +13,7 @@ import com.example.engines.adapter.EngineContext
 import com.example.engines.adapter.EngineStatus
 import com.example.engines.adapter.TunnelEngine
 import com.example.engines.adapter.TunnelStream
-import com.example.engines.http.HttpConnectProxyEngine
+import com.example.core.network.HttpEndpointProber
 import com.example.vpn.tun.DnsManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,9 +46,9 @@ class DnsAndHttpTunnelTest {
         )
         val defaultProfile = TunnelProfile(
             name = "Inherit",
-            protocol = TunnelProtocol.HTTP_PROXY,
-            host = "proxy.example.com",
-            port = 8080
+            protocol = TunnelProtocol.SSH,
+            host = "ssh.example.com",
+            port = 22
         )
         val inherited = DnsManager.resolveActiveDnsConfig(defaultProfile, globalSettings)
         assertEquals("94.140.14.15", inherited.primaryDns)
@@ -86,7 +86,7 @@ class DnsAndHttpTunnelTest {
         val attemptedTargets = mutableListOf<String>()
 
         val fakeEngine = object : TunnelEngine {
-            override val engineFamily = EngineFamily.HTTP_CONNECT
+            override val engineFamily = EngineFamily.SSH
             override val engineName = "FakeTunnel"
             override val status: StateFlow<EngineStatus> = MutableStateFlow(EngineStatus.RUNNING)
             override suspend fun validateConfiguration(profile: TunnelProfile, secrets: ProfileSecrets) = Result.success(Unit)
@@ -216,14 +216,14 @@ class DnsAndHttpTunnelTest {
 
         val profile = TunnelProfile(
             name = "WS Chained Payload",
-            protocol = TunnelProtocol.HTTP_PROXY,
+            protocol = TunnelProtocol.SSH,
             host = "127.0.0.1",
             port = server.localPort,
             tlsEnabled = false,
             rawHttpPayload = examplePayload
         )
 
-        val (latencyMs, statusLine) = HttpConnectProxyEngine.probeHttpEndpoint(profile, ProfileSecrets())
+        val (latencyMs, statusLine) = HttpEndpointProber.probeHttpEndpoint(profile, ProfileSecrets())
         serverThread.join(3_000)
 
         assertTrue(latencyMs >= 1L)
@@ -252,14 +252,14 @@ class DnsAndHttpTunnelTest {
 
         val profile = TunnelProfile(
             name = "Direct No Payload",
-            protocol = TunnelProtocol.HTTP_PROXY,
+            protocol = TunnelProtocol.SSH,
             host = "127.0.0.1",
             port = server.localPort,
             tlsEnabled = false,
             rawHttpPayload = ""
         )
 
-        val (latencyMs, statusLine) = HttpConnectProxyEngine.probeHttpEndpoint(profile, ProfileSecrets())
+        val (latencyMs, statusLine) = HttpEndpointProber.probeHttpEndpoint(profile, ProfileSecrets())
         serverThread.join(2_000)
 
         assertTrue(latencyMs >= 1L)
@@ -268,22 +268,32 @@ class DnsAndHttpTunnelTest {
     }
 
     @Test
-    fun `config import preserves backward compatibility for older json without rawHttpPayload`() {
-        val legacyProfileJson = """
+    fun `config import preserves backward compatibility for older ssh json without rawHttpPayload and rejects legacy proxy json`() {
+        val olderSshJson = """
             {
-              "name": "Legacy",
-              "protocol": "HTTP_PROXY",
-              "host": "proxy.legacy.net",
-              "port": 8080,
+              "name": "Legacy SSH",
+              "protocol": "SSH",
+              "host": "ssh.legacy.net",
+              "port": 22,
               "dnsServer": "8.8.8.8",
               "httpRequestMethod": "CONNECT"
             }
         """.trimIndent()
-        val imported = ConfigParserAndExporter.importFromText(legacyProfileJson)
+        val imported = ConfigParserAndExporter.importFromText(olderSshJson)
         assertTrue(imported.isSuccess)
         val profile = imported.getOrThrow().first().profile
         assertEquals("8.8.8.8", profile.dnsServer)
         assertEquals("1.0.0.1", profile.dnsServerSecondary)
         assertEquals("", profile.rawHttpPayload)
+
+        val retiredProxyJson = """
+            {
+              "name": "Retired Proxy",
+              "protocol": "HTTP_PROXY",
+              "host": "proxy.legacy.net",
+              "port": 8080
+            }
+        """.trimIndent()
+        assertTrue(ConfigParserAndExporter.importFromText(retiredProxyJson).isFailure)
     }
 }

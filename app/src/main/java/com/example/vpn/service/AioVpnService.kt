@@ -465,6 +465,12 @@ class AioVpnService : VpnService() {
             sessionRequestId?.let { app.vpnSessionCoordinator.cancelPreparing(it) }
             return ReconnectOutcome.Aborted
         }
+        if (!profile.protocol.isSupportedSsh) {
+            val errMsg = "El perfil '${profile.name}' (${profile.effectiveProtocolLabel()}) usa un protocolo legado no soportado. Edítalo como SSH para conectar."
+            AppLogger.error(TAG, errMsg)
+            sessionRequestId?.let { app.vpnSessionCoordinator.cancelPreparing(it) }
+            return ReconnectOutcome.Failed(reason = errMsg, recoverable = false)
+        }
 
         val timeoutMs = appSettings.connectionTimeoutSeconds.coerceIn(1, 999) * 1_000
         disconnectLocked(

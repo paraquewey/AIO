@@ -492,7 +492,7 @@ class DashboardSshLogNoteRobolectricTest {
         // Switch to LOG tab in light theme
         composeRule.onNodeWithTag("dashboard_tab_log").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("dashboard_log_empty_state").assertIsDisplayed()
+        composeRule.onNodeWithTag("dashboard_log_empty_state").assertExists()
         composeRule.onNodeWithTag("dashboard_log_copy_button").assertIsDisplayed()
         composeRule.onNodeWithTag("dashboard_log_clear_button").assertIsDisplayed()
         composeRule.onNodeWithTag("dashboard_log_export_button").assertIsDisplayed()

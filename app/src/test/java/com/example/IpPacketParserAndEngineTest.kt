@@ -1,13 +1,9 @@
 package com.example
 
 import com.example.domain.models.EngineFamily
-import com.example.domain.models.ProfileSecrets
-import com.example.domain.models.SshAuthMethod
 import com.example.domain.models.TunnelProfile
 import com.example.domain.models.TunnelProtocol
-import com.example.engines.http.HttpConnectProxyEngine
-import com.example.engines.nativecore.NativeCoreAdapterEngine
-import com.example.engines.socks.Socks5TunnelEngine
+import com.example.engines.http.RawTcpPayloadExecutor
 import com.example.vpn.tun.IpPacketParser
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
@@ -80,48 +76,32 @@ class IpPacketParserAndEngineTest {
     }
 
     @Test
-    fun `http raw engine accepts raw crlf payloads without header validation errors and rejects invalid ports`() = runTest {
-        val engine = HttpConnectProxyEngine()
-        val rawPayloadProfile = TunnelProfile(
-            name = "Raw Payload",
-            protocol = TunnelProtocol.HTTPS_PROXY,
-            host = "proxy.example.com",
+    fun `raw tcp executor checks explicit tlsEnabled or legacy https flag cleanly`() = runTest {
+        val sshProfile = TunnelProfile(
+            name = "Raw SSH Payload",
+            protocol = TunnelProtocol.SSH,
+            host = "vpn.example.com",
             port = 443,
             rawHttpPayload = "HEAD / HTTP/1.1[crlf]Host: [host][crlf][crlf][split]GET- / HTTP/1.1[crlf]X-Test: a\r\nb[crlf][crlf]"
         )
-        assertTrue(engine.validateConfiguration(rawPayloadProfile, ProfileSecrets()).isSuccess)
-
-        val badPortProfile = rawPayloadProfile.copy(port = 0)
-        assertTrue(engine.validateConfiguration(badPortProfile, ProfileSecrets()).isFailure)
+        assertEquals(false, RawTcpPayloadExecutor.usesTls(sshProfile))
+        assertEquals(true, RawTcpPayloadExecutor.usesTls(sshProfile.copy(tlsEnabled = true)))
     }
 
     @Test
-    fun `socks5 engine validates rfc1929 credential byte lengths`() = runTest {
-        val engine = Socks5TunnelEngine()
-        val longUser = "a".repeat(256)
-        val profile = TunnelProfile(
-            name = "TooLongUser",
-            protocol = TunnelProtocol.SOCKS5,
-            host = "127.0.0.1",
-            port = 1080,
-            username = longUser
-        )
-        assertTrue(engine.validateConfiguration(profile, ProfileSecrets()).isFailure)
+    fun `protocol parser maps legacy and unknown strings fail-closed without coercing to ssh`() {
+        assertEquals(TunnelProtocol.SSH, TunnelProtocol.fromStoredName("SSH"))
+        assertEquals(TunnelProtocol.SSH_JUMP, TunnelProtocol.fromStoredName("ssh_jump"))
+        assertEquals(TunnelProtocol.LEGACY_UNSUPPORTED, TunnelProtocol.fromStoredName("HTTP_PROXY"))
+        assertEquals(TunnelProtocol.LEGACY_UNSUPPORTED, TunnelProtocol.fromStoredName("SOCKS5"))
+        assertEquals(TunnelProtocol.LEGACY_UNSUPPORTED, TunnelProtocol.fromStoredName("VLESS"))
+        assertEquals(TunnelProtocol.UNKNOWN, TunnelProtocol.fromStoredName("EXOTIC_PROTO_99"))
+        assertEquals(TunnelProtocol.UNKNOWN, TunnelProtocol.fromStoredName(""))
     }
 
     @Test
-    fun `native core adapter refuses fake simulation when library is absent`() = runTest {
-        val engine = NativeCoreAdapterEngine()
-        assertEquals(EngineFamily.NATIVE_CORE, engine.engineFamily)
-        val vlessProfile = TunnelProfile(
-            name = "VLESS Test",
-            protocol = TunnelProtocol.VLESS,
-            host = "vless.example.com",
-            port = 443,
-            authMethod = SshAuthMethod.PASSWORD
-        )
-        val result = engine.start(vlessProfile, ProfileSecrets())
-        assertTrue(result.isFailure)
-        assertTrue(result.exceptionOrNull() is UnsupportedOperationException)
+    fun `engine family and selectable protocols expose only SSH`() {
+        assertEquals(setOf(EngineFamily.SSH), EngineFamily.entries.toSet())
+        assertEquals(listOf(TunnelProtocol.SSH, TunnelProtocol.SSH_JUMP), TunnelProtocol.selectableProtocols)
     }
 }

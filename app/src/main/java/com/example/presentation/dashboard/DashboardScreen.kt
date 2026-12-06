@@ -333,7 +333,7 @@ fun DashboardScreen(
                     logCount = projectedLogs?.size ?: logs.size,
                     onSelectTab = { targetPage ->
                         coroutineScope.launch {
-                            pagerState.animateScrollToPage(targetPage)
+                            pagerState.scrollToPage(targetPage)
                         }
                     }
                 )
@@ -624,6 +624,33 @@ private fun DashboardSshTabContent(
             }
         }
 
+        // LEGACY / UNKNOWN PROTOCOL WARNING BANNER
+        if (selectedProfile != null && !selectedProfile.protocol.isSupportedSsh) {
+            val warnColor = if (uiStyle.isLightForeground) SpaceAmber else Color(0xFFB45309)
+            EmeraldGlassCard(
+                borderColor = warnColor.copy(alpha = 0.72f),
+                contentPadding = 12.dp,
+                modifier = Modifier.testTag("dashboard_legacy_protocol_banner")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = "Protocolo legado no soportado",
+                        tint = warnColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Perfil '${selectedProfile.name}' (${selectedProfile.effectiveProtocolLabel()}) usa un protocolo retirado. Edítalo y guárdalo como SSH válido antes de conectar.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+
         // QUICK PROFILES CAROUSEL OR SYNC/EMPTY STATE
         if (profiles.isNotEmpty()) {
             Column(
@@ -755,7 +782,10 @@ private fun DashboardSshTabContent(
                                         modifier = Modifier.widthIn(max = 140.dp)
                                     )
 
-                                    ProtocolBadge(profile.protocol)
+                                    ProtocolBadge(
+                                        protocol = profile.protocol,
+                                        customLabel = profile.effectiveProtocolLabel()
+                                    )
                                 }
                             }
                         }
@@ -837,7 +867,7 @@ private fun DashboardSshTabContent(
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = when {
-                            isAdminMode -> "Añade un servidor SSH, HTTP, HTTPS o SOCKS5 real o importa una URI/JSON."
+                            isAdminMode -> "Añade un servidor SSH (ShieldSSH + Payload crudo) o importa una URI ssh:// o JSON AIO."
                             catalogSyncError != null -> catalogSyncError
                             else -> "Sincroniza el catálogo remoto en la pestaña Servidores para descargar nodos activos."
                         },

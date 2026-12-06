@@ -1116,9 +1116,9 @@ class SpaceGlassV2NetworkTest {
         val remoteSrv = TunnelProfile(
             id = "retry-node-1",
             name = "Retry OK",
-            protocol = TunnelProtocol.HTTP_PROXY,
-            host = "http.example.net",
-            port = 80
+            protocol = TunnelProtocol.SSH,
+            host = "ssh.example.net",
+            port = 22
         )
         val docJson = CatalogCryptoEngine.encodeDocumentToJson(
             CatalogCryptoEngine.buildCatalogDocument(

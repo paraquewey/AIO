@@ -191,7 +191,7 @@ class Block2BUnifiedVaultAndSessionTest {
     private fun testProfile(
         id: String = "prof-1",
         name: String = "Node 1",
-        protocol: TunnelProtocol = TunnelProtocol.HTTP_PROXY,
+        protocol: TunnelProtocol = TunnelProtocol.SSH,
         origin: ProfileOrigin = ProfileOrigin.LOCAL,
         remoteId: String? = null
     ) = TunnelProfile(
@@ -199,7 +199,7 @@ class Block2BUnifiedVaultAndSessionTest {
         name = name,
         protocol = protocol,
         host = "node.example.com",
-        port = 8080,
+        port = 22,
         username = "alice",
         origin = origin,
         remoteId = remoteId

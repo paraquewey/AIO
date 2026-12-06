@@ -9,6 +9,6 @@
     <string name="unified_ssh_input_placeholder">vpn.ejemplo.com:443@usuario:contraseña</string>
     <string name="unified_ssh_apply_button">Aplicar formato</string>
     <string name="unified_ssh_fill_button">Rellenar desde campos</string>
-    <string name="unified_ssh_applied_hint">Host, puerto, usuario y contraseña actualizados sin alterar Payload, TLS ni UDPGW.</string>
+    <string name="unified_ssh_applied_hint">Host, puerto, usuario y contraseña actualizados sin alterar Payload ni UDPGW.</string>
     <string name="unified_ssh_invalid_fallback">Formato inválido. Usa HOST:PUERTO@USUARIO:CONTRASEÑA.</string>
 </resources>

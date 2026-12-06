@@ -113,9 +113,6 @@ object ConfigParserAndExporter {
         } else ""
         val nameFragment = if (profile.name.isNotBlank()) "#${urlEncode(profile.name)}" else ""
         return when (profile.protocol) {
-            TunnelProtocol.HTTP_PROXY -> "http://$userPart${profile.host}:${profile.port}$nameFragment"
-            TunnelProtocol.HTTPS_PROXY -> "https://$userPart${profile.host}:${profile.port}$nameFragment"
-            TunnelProtocol.SOCKS5 -> "socks5://$userPart${profile.host}:${profile.port}$nameFragment"
             TunnelProtocol.SSH, TunnelProtocol.SSH_JUMP -> {
                 val queryParams = mutableListOf<String>()
                 if (profile.jumpHostEnabled && profile.jumpHost.isNotBlank()) {
@@ -149,27 +146,30 @@ object ConfigParserAndExporter {
             return parseJsonImport(trimmed, isAdminMode)
         }
 
-        // 2. Try Clash YAML-subset if "proxies:" is present
+        // 2. Try Clash YAML-subset if "proxies:" is present (only supported SSH entries)
         if (trimmed.contains("proxies:")) {
             val clashEntries = parseClashProxies(trimmed)
             if (clashEntries.isNotEmpty()) {
                 return validateImportedEntries(clashEntries, isAdminMode)
             }
+            return Result.failure(
+                IllegalArgumentException("No se encontraron nodos SSH compatibles en la configuración Clash.")
+            )
         }
 
-        // 3. Try line-by-line URIs (ssh://, socks5://, http://, https://, vless://, vmess://, trojan://, ss://)
+        // 3. Try line-by-line ssh:// URIs
         val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
         val entries = mutableListOf<ImportedProfileEntry>()
         for (line in lines) {
             val parsed = parseUriLine(line)
                 ?: return Result.failure(
-                    IllegalArgumentException("Formato no reconocido o inválido en línea: ${line.take(48)}")
+                    IllegalArgumentException("Formato no reconocido o protocolo no soportado (solo ssh:// o JSON AIO): ${line.take(48)}")
                 )
             entries.add(parsed)
         }
 
         return if (entries.isEmpty()) {
-            Result.failure(IllegalArgumentException("No se encontraron configuraciones válidas para importar."))
+            Result.failure(IllegalArgumentException("No se encontraron configuraciones SSH válidas para importar."))
         } else {
             validateImportedEntries(entries, isAdminMode)
         }
@@ -229,10 +229,13 @@ object ConfigParserAndExporter {
             val obj = json.parseToJsonElement(rawJson).jsonObject
             val outbounds = obj["outbounds"] as? JsonArray
             if (outbounds != null) {
-                val parsed = parseSingBoxOutbounds(outbounds, rawJson)
+                val parsed = parseSingBoxOutbounds(outbounds)
                 if (parsed.isNotEmpty()) {
                     return validateImportedEntries(parsed, isAdminMode)
                 }
+                return Result.failure(
+                    IllegalArgumentException("La configuración sing-box no contiene nodos SSH compatibles.")
+                )
             }
         }
 
@@ -267,44 +270,29 @@ object ConfigParserAndExporter {
         return Result.failure(IllegalArgumentException("JSON inválido o estructura de perfil no reconocida."))
     }
 
-    private fun parseSingBoxOutbounds(outbounds: JsonArray, rawJson: String): List<ImportedProfileEntry> {
+    private fun parseSingBoxOutbounds(outbounds: JsonArray): List<ImportedProfileEntry> {
         val result = mutableListOf<ImportedProfileEntry>()
         for (el in outbounds) {
             val ob = el as? JsonObject ?: continue
             val type = ob["type"]?.jsonPrimitive?.content?.lowercase() ?: continue
-            if (type in listOf("direct", "block", "dns", "selector", "urltest")) continue
+            if (type != "ssh") continue
             val server = ob["server"]?.jsonPrimitive?.content ?: continue
             val port = ob["server_port"]?.jsonPrimitive?.intOrNull ?: continue
-            val tag = ob["tag"]?.jsonPrimitive?.content ?: "$type-$server"
-            val protocol = when (type) {
-                "socks" -> TunnelProtocol.SOCKS5
-                "http" -> TunnelProtocol.HTTPS_PROXY
-                "ssh" -> TunnelProtocol.SSH
-                "vless" -> TunnelProtocol.VLESS
-                "vmess" -> TunnelProtocol.VMESS
-                "trojan" -> TunnelProtocol.TROJAN
-                "shadowsocks" -> TunnelProtocol.SHADOWSOCKS
-                "wireguard" -> TunnelProtocol.WIREGUARD
-                "hysteria2" -> TunnelProtocol.HYSTERIA2
-                "tuic" -> TunnelProtocol.TUIC
-                "naive" -> TunnelProtocol.NAIVE_PROXY
-                "anytls" -> TunnelProtocol.ANYTLS
-                else -> continue
-            }
-            val username = ob["username"]?.jsonPrimitive?.content ?: ""
+            val tag = ob["tag"]?.jsonPrimitive?.content ?: "SSH $server"
+            val username = ob["user"]?.jsonPrimitive?.content
+                ?: ob["username"]?.jsonPrimitive?.content
+                ?: ""
             val password = ob["password"]?.jsonPrimitive?.content ?: ""
             result.add(
                 ImportedProfileEntry(
                     profile = TunnelProfile(
                         name = tag,
-                        protocol = protocol,
+                        protocol = TunnelProtocol.SSH,
                         host = server,
                         port = port,
                         username = username,
-                        tlsEnabled = ob["tls"] != null || protocol == TunnelProtocol.HTTPS_PROXY,
-                        category = "sing-box",
-                        tags = listOf("sing-box", protocol.badgeCode),
-                        rawNativeConfigJson = if (!protocol.isBuiltInEngine) rawJson else null
+                        category = "SSH",
+                        tags = listOf("sing-box", "SSH")
                     ),
                     secrets = ProfileSecrets(password = password)
                 )
@@ -320,33 +308,20 @@ object ConfigParserAndExporter {
 
         fun flushCurrent() {
             val type = current["type"]?.lowercase() ?: return
+            if (type != "ssh") return
             val server = current["server"] ?: return
             val port = current["port"]?.toIntOrNull() ?: return
-            val name = current["name"] ?: "$type-$server"
-            val protocol = when (type) {
-                "socks5" -> TunnelProtocol.SOCKS5
-                "http" -> if (current["tls"] == "true") TunnelProtocol.HTTPS_PROXY else TunnelProtocol.HTTP_PROXY
-                "ss" -> TunnelProtocol.SHADOWSOCKS
-                "vmess" -> TunnelProtocol.VMESS
-                "vless" -> TunnelProtocol.VLESS
-                "trojan" -> TunnelProtocol.TROJAN
-                "hysteria2" -> TunnelProtocol.HYSTERIA2
-                "tuic" -> TunnelProtocol.TUIC
-                "wireguard" -> TunnelProtocol.WIREGUARD
-                else -> return
-            }
+            val name = current["name"] ?: "SSH $server"
             result.add(
                 ImportedProfileEntry(
                     profile = TunnelProfile(
                         name = name,
-                        protocol = protocol,
+                        protocol = TunnelProtocol.SSH,
                         host = server,
                         port = port,
                         username = current["username"].orEmpty(),
-                        tlsEnabled = current["tls"] == "true" || protocol == TunnelProtocol.TROJAN,
-                        tlsServerName = current["sni"].orEmpty(),
-                        category = "Clash",
-                        tags = listOf("Clash", protocol.badgeCode)
+                        category = "SSH",
+                        tags = listOf("Clash", "SSH")
                     ),
                     secrets = ProfileSecrets(password = current["password"].orEmpty())
                 )
@@ -378,7 +353,7 @@ object ConfigParserAndExporter {
     }
 
     private fun parseClashKeyValue(segment: String, target: MutableMap<String, String>) {
-        // Supports inline `{ name: x, type: ss, server: a, port: 443 }` or `key: value`
+        // Supports inline `{ name: x, type: ssh, server: a, port: 22 }` or `key: value`
         val cleaned = segment.removePrefix("{").removeSuffix("}")
         val parts = if (cleaned.contains(",") && segment.contains("{")) cleaned.split(",") else listOf(cleaned)
         for (part in parts) {
@@ -394,16 +369,7 @@ object ConfigParserAndExporter {
         val scheme = line.substringBefore("://", "").lowercase()
         if (scheme.isEmpty()) return null
         return when (scheme) {
-            "http", "https" -> parseStandardProxyUri(
-                line,
-                if (scheme == "https") TunnelProtocol.HTTPS_PROXY else TunnelProtocol.HTTP_PROXY
-            )
-            "socks5", "socks" -> parseStandardProxyUri(line, TunnelProtocol.SOCKS5)
             "ssh" -> parseSshUri(line)
-            "vless" -> parseNativeUri(line, TunnelProtocol.VLESS)
-            "trojan" -> parseNativeUri(line, TunnelProtocol.TROJAN)
-            "ss" -> parseShadowsocksUri(line)
-            "vmess" -> parseVmessUri(line)
             else -> null
         }
     }
@@ -422,30 +388,6 @@ object ConfigParserAndExporter {
             return if (parsed in 1..65535) parsed else null
         }
         return defaultPort
-    }
-
-    private fun parseStandardProxyUri(raw: String, protocol: TunnelProtocol): ImportedProfileEntry? {
-        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
-        val host = uri.host ?: return null
-        val port = extractValidatedPort(uri, protocol.defaultPort) ?: return null
-        val userInfo = uri.rawUserInfo ?: ""
-        val (user, pass) = splitUserPass(userInfo)
-        val label = uri.fragment?.let { urlDecode(it) }?.takeIf { it.isNotBlank() }
-            ?: "${protocol.badgeCode} $host"
-        return ImportedProfileEntry(
-            profile = TunnelProfile(
-                name = label,
-                protocol = protocol,
-                host = host,
-                port = port,
-                username = user,
-                tlsEnabled = protocol == TunnelProtocol.HTTPS_PROXY,
-                verifyTlsCertificate = true,
-                category = "Importado",
-                tags = listOf(protocol.badgeCode)
-            ),
-            secrets = ProfileSecrets(password = pass)
-        )
     }
 
     private fun parseSshUri(raw: String): ImportedProfileEntry? {
@@ -496,85 +438,6 @@ object ConfigParserAndExporter {
         )
     }
 
-    private fun parseNativeUri(raw: String, protocol: TunnelProtocol): ImportedProfileEntry? {
-        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
-        val host = uri.host ?: return null
-        val port = extractValidatedPort(uri, protocol.defaultPort) ?: return null
-        val query = parseQueryParams(uri.rawQuery)
-        val label = uri.fragment?.let { urlDecode(it) }?.takeIf { it.isNotBlank() }
-            ?: "${protocol.badgeCode} $host"
-        val finalProtocol = if (protocol == TunnelProtocol.VLESS && query["security"] == "reality") {
-            TunnelProtocol.REALITY
-        } else protocol
-        return ImportedProfileEntry(
-            profile = TunnelProfile(
-                name = label,
-                protocol = finalProtocol,
-                host = host,
-                port = port,
-                username = uri.userInfo.orEmpty(),
-                tlsEnabled = query["security"] in listOf("tls", "reality"),
-                tlsServerName = query["sni"].orEmpty(),
-                transport = when (query["type"]?.lowercase()) {
-                    "ws" -> TransportType.WEBSOCKET
-                    "grpc" -> TransportType.GRPC
-                    "quic" -> TransportType.QUIC
-                    else -> TransportType.TCP
-                },
-                category = "Núcleo Nativo",
-                tags = listOf(finalProtocol.badgeCode, "V2Ray-URI"),
-                rawNativeConfigJson = raw
-            ),
-            secrets = ProfileSecrets()
-        )
-    }
-
-    private fun parseShadowsocksUri(raw: String): ImportedProfileEntry? {
-        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
-        val host = uri.host ?: return null
-        val port = if (uri.port in 1..65535) uri.port else 8388
-        val label = uri.fragment?.let { urlDecode(it) }?.takeIf { it.isNotBlank() } ?: "SS $host"
-        return ImportedProfileEntry(
-            profile = TunnelProfile(
-                name = label,
-                protocol = TunnelProtocol.SHADOWSOCKS,
-                host = host,
-                port = port,
-                category = "Núcleo Nativo",
-                tags = listOf("SS"),
-                rawNativeConfigJson = raw
-            ),
-            secrets = ProfileSecrets()
-        )
-    }
-
-    private fun parseVmessUri(raw: String): ImportedProfileEntry? {
-        val encoded = raw.removePrefix("vmess://").trim()
-        val decoded = runCatching {
-            String(Base64.decode(encoded, Base64.DEFAULT), StandardCharsets.UTF_8)
-        }.getOrNull() ?: return null
-        val obj = runCatching { json.parseToJsonElement(decoded).jsonObject }.getOrNull() ?: return null
-        val host = obj["add"]?.jsonPrimitive?.content ?: return null
-        val port = obj["port"]?.jsonPrimitive?.intOrNull
-            ?: obj["port"]?.jsonPrimitive?.content?.toIntOrNull()
-            ?: return null
-        val label = obj["ps"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: "VMess $host"
-        return ImportedProfileEntry(
-            profile = TunnelProfile(
-                name = label,
-                protocol = TunnelProtocol.VMESS,
-                host = host,
-                port = port,
-                tlsEnabled = obj["tls"]?.jsonPrimitive?.content == "tls",
-                tlsServerName = obj["sni"]?.jsonPrimitive?.content.orEmpty(),
-                category = "Núcleo Nativo",
-                tags = listOf("VMESS"),
-                rawNativeConfigJson = decoded
-            ),
-            secrets = ProfileSecrets()
-        )
-    }
-
     private fun validateImportedEntries(
         entries: List<ImportedProfileEntry>,
         isAdminMode: Boolean
@@ -582,6 +445,13 @@ object ConfigParserAndExporter {
         val normalized = ArrayList<ImportedProfileEntry>(entries.size)
         for (entry in entries) {
             val p = entry.profile
+            if (!p.protocol.isSupportedSsh) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "El perfil '${p.name}' usa un protocolo retirado (${p.effectiveProtocolLabel()}). Solo se admite SSH con Payload."
+                    )
+                )
+            }
             if (p.host.isBlank() || p.host.any { it.isWhitespace() }) {
                 return Result.failure(IllegalArgumentException("Host inválido en perfil '${p.name}'."))
             }

@@ -49,7 +49,6 @@ import com.example.domain.models.TunnelProtocol
 import com.example.ui.theme.LocalAioUiStyle
 import com.example.ui.theme.SpaceAmber
 import com.example.ui.theme.SpaceCoral
-import com.example.ui.theme.SpaceCyan
 import com.example.ui.theme.SpaceEmerald
 import com.example.ui.theme.TextureOverlayLayer
 import com.example.ui.theme.TextureSlot
@@ -137,13 +136,16 @@ fun TexturedNavContainer(
 }
 
 @Composable
-fun ProtocolBadge(protocol: TunnelProtocol, modifier: Modifier = Modifier) {
+fun ProtocolBadge(
+    protocol: TunnelProtocol,
+    modifier: Modifier = Modifier,
+    customLabel: String? = null
+) {
     val uiStyle = LocalAioUiStyle.current
     val accent = when {
-        !protocol.isBuiltInEngine -> SpaceAmber
-        protocol == TunnelProtocol.SSH || protocol == TunnelProtocol.SSH_JUMP -> SpaceEmerald
-        protocol == TunnelProtocol.SOCKS5 -> SpaceCyan
-        else -> MaterialTheme.colorScheme.primary
+        protocol == TunnelProtocol.UNKNOWN -> SpaceCoral
+        !protocol.isSupportedSsh -> SpaceAmber
+        else -> SpaceEmerald
     }
     Surface(
         modifier = modifier,
@@ -153,7 +155,7 @@ fun ProtocolBadge(protocol: TunnelProtocol, modifier: Modifier = Modifier) {
         border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
     ) {
         Text(
-            text = protocol.badgeCode,
+            text = customLabel?.takeIf { it.isNotBlank() } ?: protocol.badgeCode,
             style = MaterialTheme.typography.labelMedium.copy(
                 fontFamily = uiStyle.terminalFontFamily
             ),

@@ -199,7 +199,10 @@ internal fun DashboardServerAuditCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            ProtocolBadge(profile.protocol)
+            ProtocolBadge(
+                protocol = profile.protocol,
+                customLabel = profile.effectiveProtocolLabel()
+            )
 
             Text(
                 text = endpointDisplay,
@@ -348,10 +351,11 @@ internal fun DashboardExitIpCard(
         }
     } else {
         selectedProfile?.let {
+            val protoLabel = it.effectiveProtocolLabel()
             if (isAdminMode) {
-                "${it.protocol.badgeCode} • Puerto ${it.port}"
+                "$protoLabel • Puerto ${it.port}"
             } else {
-                "${it.protocol.badgeCode} • ${it.name}"
+                "$protoLabel • ${it.name}"
             }
         }
     }

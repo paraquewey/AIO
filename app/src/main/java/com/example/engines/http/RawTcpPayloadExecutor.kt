@@ -325,7 +325,7 @@ object RawTcpPayloadExecutor {
     }
 
     fun usesTls(profile: TunnelProfile): Boolean =
-        profile.protocol == TunnelProtocol.HTTPS_PROXY || profile.tlsEnabled
+        profile.tlsEnabled || profile.legacyProtocolName.equals("HTTPS_PROXY", ignoreCase = true)
 
     private const val MAX_DRAIN_BODY_BYTES = 65_536L
     private const val SOCKET_BUFFER_BYTES = 256 * 1024

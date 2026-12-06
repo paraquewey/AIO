@@ -251,7 +251,7 @@ fun ConfigsScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Crea una configuración manual o importa JSON AIO, ssh://, socks5://, http(s)://, V2Ray URI, sing-box o Clash.",
+                            text = "Crea una configuración SSH manual o importa JSON AIO / URIs ssh://.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -288,7 +288,7 @@ fun ConfigsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Pega un JSON AIO v1, configuración sing-box/Clash o URIs (ssh://, socks5://, http://, https://, vless://, vmess://, trojan://, ss://).",
+                        text = "Pega un JSON AIO v1, outbound ssh de sing-box/Clash o URIs ssh://.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
@@ -436,7 +436,10 @@ private fun ConfigItemCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                ProtocolBadge(profile.protocol)
+                ProtocolBadge(
+                    protocol = profile.protocol,
+                    customLabel = profile.effectiveProtocolLabel()
+                )
             }
             if (profile.tags.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))

@@ -1,37 +1,34 @@
 package com.example.domain.models
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
-@Serializable
+object TunnelProtocolSerializer : KSerializer<TunnelProtocol> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("com.example.domain.models.TunnelProtocol", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: TunnelProtocol) {
+        encoder.encodeString(value.name)
+    }
+
+    override fun deserialize(decoder: Decoder): TunnelProtocol =
+        TunnelProtocol.fromStoredName(decoder.decodeString())
+}
+
+@Serializable(with = TunnelProtocolSerializer::class)
 enum class TunnelProtocol(
     val displayName: String,
     val badgeCode: String,
     val defaultPort: Int,
     val isBuiltInEngine: Boolean,
-    val engineFamily: EngineFamily,
+    val engineFamily: EngineFamily?,
     val requirementNote: String? = null
 ) {
-    HTTP_PROXY(
-        displayName = "HTTP Proxy (CONNECT)",
-        badgeCode = "HTTP",
-        defaultPort = 8080,
-        isBuiltInEngine = true,
-        engineFamily = EngineFamily.HTTP_CONNECT
-    ),
-    HTTPS_PROXY(
-        displayName = "HTTPS Proxy (TLS CONNECT)",
-        badgeCode = "HTTPS",
-        defaultPort = 443,
-        isBuiltInEngine = true,
-        engineFamily = EngineFamily.HTTP_CONNECT
-    ),
-    SOCKS5(
-        displayName = "SOCKS5",
-        badgeCode = "SOCKS5",
-        defaultPort = 1080,
-        isBuiltInEngine = true,
-        engineFamily = EngineFamily.SOCKS5
-    ),
     SSH(
         displayName = "SSH Tunnel",
         badgeCode = "SSH",
@@ -46,110 +43,68 @@ enum class TunnelProtocol(
         isBuiltInEngine = true,
         engineFamily = EngineFamily.SSH
     ),
-    VLESS(
-        displayName = "VLESS (Xray/sing-box)",
-        badgeCode = "VLESS",
-        defaultPort = 443,
+    LEGACY_UNSUPPORTED(
+        displayName = "Legado (No soportado)",
+        badgeCode = "LEGADO",
+        defaultPort = 22,
         isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere librería nativa libXray.aar / libbox.aar compilada con Go mobile."
+        engineFamily = null,
+        requirementNote = "Este perfil usa un protocolo legado retirado. Edítalo y guárdalo como SSH válido para volver a conectarte."
     ),
-    VMESS(
-        displayName = "VMess (Xray/sing-box)",
-        badgeCode = "VMESS",
-        defaultPort = 443,
+    UNKNOWN(
+        displayName = "Desconocido (No soportado)",
+        badgeCode = "DESCONOCIDO",
+        defaultPort = 22,
         isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere librería nativa libXray.aar / libbox.aar compilada con Go mobile."
-    ),
-    TROJAN(
-        displayName = "Trojan (TLS)",
-        badgeCode = "TROJAN",
-        defaultPort = 443,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere núcleo nativo sing-box / Xray-core."
-    ),
-    SHADOWSOCKS(
-        displayName = "Shadowsocks",
-        badgeCode = "SS",
-        defaultPort = 8388,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere núcleo nativo sing-box / Xray-core."
-    ),
-    WIREGUARD(
-        displayName = "WireGuard",
-        badgeCode = "WG",
-        defaultPort = 51820,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere módulo Go WireGuard o núcleo libbox.aar."
-    ),
-    HYSTERIA2(
-        displayName = "Hysteria2 (QUIC)",
-        badgeCode = "HY2",
-        defaultPort = 443,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere núcleo nativo sing-box con soporte QUIC."
-    ),
-    TUIC(
-        displayName = "TUIC v5",
-        badgeCode = "TUIC",
-        defaultPort = 443,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere núcleo nativo sing-box."
-    ),
-    NAIVE_PROXY(
-        displayName = "NaiveProxy",
-        badgeCode = "NAIVE",
-        defaultPort = 443,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere binario nativo Chromium net stack."
-    ),
-    ANYTLS(
-        displayName = "AnyTLS",
-        badgeCode = "ANYTLS",
-        defaultPort = 443,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere núcleo nativo sing-box 1.12+."
-    ),
-    REALITY(
-        displayName = "VLESS + REALITY",
-        badgeCode = "REALITY",
-        defaultPort = 443,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere núcleo nativo Xray-core / sing-box."
-    ),
-    DNSTT(
-        displayName = "DNSTT (DNS Tunnel)",
-        badgeCode = "DNSTT",
-        defaultPort = 53,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere binario nativo dnstt-client y servidor autoritativo remoto."
-    ),
-    SLIPSTREAM(
-        displayName = "Slipstream",
-        badgeCode = "SLIP",
-        defaultPort = 53,
-        isBuiltInEngine = false,
-        engineFamily = EngineFamily.NATIVE_CORE,
-        requirementNote = "Requiere motor nativo Slipstream (QUIC sobre DNS) y servidor dedicado."
-    )
+        engineFamily = null,
+        requirementNote = "Protocolo desconocido en almacenamiento. Edítalo y guárdalo como SSH válido antes de conectar."
+    );
+
+    val isSupportedSsh: Boolean
+        get() = this == SSH || this == SSH_JUMP
+
+    companion object {
+        val selectableProtocols: List<TunnelProtocol> = listOf(SSH, SSH_JUMP)
+
+        val KNOWN_LEGACY_PROTOCOL_NAMES: Set<String> = setOf(
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "SOCKS5",
+            "SOCKS",
+            "VLESS",
+            "VMESS",
+            "TROJAN",
+            "SHADOWSOCKS",
+            "SS",
+            "WIREGUARD",
+            "WG",
+            "HYSTERIA2",
+            "HY2",
+            "TUIC",
+            "NAIVE_PROXY",
+            "NAIVE",
+            "ANYTLS",
+            "REALITY",
+            "DNSTT",
+            "SLIPSTREAM",
+            "SLIP"
+        )
+
+        fun fromStoredName(rawName: String?): TunnelProtocol {
+            val clean = rawName?.trim()?.uppercase().orEmpty()
+            return when {
+                clean == SSH.name -> SSH
+                clean == SSH_JUMP.name -> SSH_JUMP
+                clean == LEGACY_UNSUPPORTED.name || clean in KNOWN_LEGACY_PROTOCOL_NAMES -> LEGACY_UNSUPPORTED
+                else -> UNKNOWN
+            }
+        }
+    }
 }
 
 @Serializable
 enum class EngineFamily {
-    HTTP_CONNECT,
-    SOCKS5,
-    SSH,
-    NATIVE_CORE
+    SSH
 }
 
 @Serializable
