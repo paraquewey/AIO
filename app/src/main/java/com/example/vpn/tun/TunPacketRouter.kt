@@ -513,11 +513,26 @@ class TunPacketRouter(
                     break
                 }
                 if (bytesRead <= 0) continue
-                statisticsManager.recordPacketForwarded()
-                val ip = IpPacketParser.parseIpv4(buffer, bytesRead) ?: continue
-                when (ip.protocol) {
-                    IpPacketParser.PROTO_UDP -> handleUdpPacket(buffer, ip)
-                    IpPacketParser.PROTO_TCP -> handleTcpPacket(buffer, ip)
+                val ipVersion = IpPacketParser.extractIpVersion(buffer, bytesRead)
+                when (ipVersion) {
+                    6 -> {
+                        statisticsManager.recordIpv6PacketDropped()
+                        AppLogger.warnRateLimited(
+                            TAG,
+                            "ipv6_packet_dropped",
+                            "Paquete IPv6 descartado en router TUN (política fail-closed, Etapa A)"
+                        )
+                        continue
+                    }
+                    4 -> {
+                        statisticsManager.recordPacketForwarded()
+                        val ip = IpPacketParser.parseIpv4(buffer, bytesRead) ?: continue
+                        when (ip.protocol) {
+                            IpPacketParser.PROTO_UDP -> handleUdpPacket(buffer, ip)
+                            IpPacketParser.PROTO_TCP -> handleTcpPacket(buffer, ip)
+                        }
+                    }
+                    else -> continue
                 }
             }
         }

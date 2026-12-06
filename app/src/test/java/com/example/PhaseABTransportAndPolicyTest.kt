@@ -52,6 +52,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -64,6 +65,8 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -75,9 +78,11 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -640,5 +645,370 @@ class PhaseABTransportAndPolicyTest {
         val preQStatus = AioVpnService.readSystemVpnLockdownStatus(service, sdkInt = Build.VERSION_CODES.P)
         assertEquals(AioVpnService.SystemVpnCapabilityState.UNKNOWN, preQStatus.alwaysOn)
         assertEquals(AioVpnService.SystemVpnCapabilityState.UNKNOWN, preQStatus.lockdownEnabled)
+    }
+
+    // Etapa A (3B-1A.3): Descarte determinista de IPv6 en TunPacketRouter sin alterar IPv4 ni emitir respuestas al TUN
+    @Test
+    fun `router drops valid and truncated ipv6 and unknown ip versions without touching ipv4 stats upstream or tun output`() = runBlocking {
+        val ctx = RuntimeEnvironment.getApplication()
+        val tempFile = File.createTempFile("tun_ipv6_stage_a_", ".tmp", ctx.cacheDir)
+        val routerFd = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_WRITE)
+        val streamBackingFd = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_WRITE)
+
+        // Canal bidireccional compatible con Robolectric 4.16.1 (ShadowParcelFileDescriptor no implementa createSocketPair)
+        // y con semántica de datagrama TUN (1 escritura = 1 paquete leído, sin coalescencia ni cierres prematuros de pipe):
+        //  - Entrada TUN -> Router: feedTunPacket(...) -> tunInboundQueue -> tunInStream (subclase FileInputStream)
+        //  - Salida Router -> TUN: tunOutStream (subclase FileOutputStream) -> tunOutboundQueue -> tunReaderThread
+        val tunInboundQueue = LinkedBlockingQueue<ByteArray>()
+        val tunOutboundQueue = LinkedBlockingQueue<ByteArray>()
+        val inboundSentinel = ByteArray(0)
+        val outboundSentinel = ByteArray(0)
+        val inClosed = AtomicBoolean(false)
+        val outClosed = AtomicBoolean(false)
+
+        fun feedTunPacket(packet: ByteArray) {
+            check(!inClosed.get()) { "Test TUN inbound ya estaba cerrado" }
+            tunInboundQueue.put(packet.copyOf())
+        }
+
+        val tunInStream = object : FileInputStream(streamBackingFd.fileDescriptor) {
+            override fun read(): Int {
+                val single = ByteArray(1)
+                val n = read(single, 0, 1)
+                return if (n <= 0) -1 else (single[0].toInt() and 0xFF)
+            }
+
+            override fun read(b: ByteArray): Int = read(b, 0, b.size)
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (inClosed.get()) throw IOException("Test TUN input closed")
+                val packet = try {
+                    tunInboundQueue.take()
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Test TUN input interrupted", ie)
+                }
+                if (inClosed.get() || packet.isEmpty()) {
+                    throw IOException("Test TUN input closed")
+                }
+                val copyLen = minOf(len, packet.size)
+                System.arraycopy(packet, 0, b, off, copyLen)
+                return copyLen
+            }
+
+            override fun available(): Int = tunInboundQueue.peek()?.size ?: 0
+
+            override fun close() {
+                if (inClosed.compareAndSet(false, true)) {
+                    tunInboundQueue.offer(inboundSentinel)
+                }
+            }
+        }
+        val tunOutStream = object : FileOutputStream(streamBackingFd.fileDescriptor) {
+            override fun write(b: Int) {
+                write(byteArrayOf(b.toByte()), 0, 1)
+            }
+
+            override fun write(b: ByteArray) {
+                write(b, 0, b.size)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (outClosed.get()) throw IOException("Test TUN output closed")
+                tunOutboundQueue.put(b.copyOfRange(off, off + len))
+            }
+
+            override fun flush() = Unit
+
+            override fun close() {
+                if (outClosed.compareAndSet(false, true)) {
+                    tunOutboundQueue.offer(outboundSentinel)
+                }
+            }
+        }
+
+        val tcpOpenCalls = AtomicInteger(0)
+        val udpgwProbeCalls = AtomicInteger(0)
+        val udpgwSendCalls = AtomicInteger(0)
+        val udpgwDnsCalls = AtomicInteger(0)
+        val probeCompleted = CountDownLatch(1)
+        val closeRelayLatch = CountDownLatch(1)
+        val closeStreamLatch = CountDownLatch(1)
+
+        val recordingRelay = object : UdpRelaySession {
+            override val isDnsCapable: Boolean = true
+            override suspend fun sendDatagram(destIp: String, destPort: Int, payload: ByteArray) {
+                udpgwSendCalls.incrementAndGet()
+            }
+            override suspend fun sendUdpPacket(
+                srcClientIp: String,
+                srcClientPort: Int,
+                destIp: String,
+                destPort: Int,
+                payload: ByteArray,
+                isDns: Boolean
+            ) {
+                udpgwSendCalls.incrementAndGet()
+            }
+            override suspend fun resolveDnsQuery(dnsServerIp: String, queryBytes: ByteArray, timeoutMs: Long): ByteArray? {
+                udpgwDnsCalls.incrementAndGet()
+                return null
+            }
+            override suspend fun receiveDatagram(buffer: ByteArray): UdpPacketResult? = null
+            override suspend fun receiveUdpPacket(buffer: ByteArray): UdpRelayInboundPacket? {
+                closeRelayLatch.await(5, TimeUnit.SECONDS)
+                return null
+            }
+            override fun close() {
+                closeRelayLatch.countDown()
+            }
+        }
+
+        val statsMgr = StatisticsManager()
+        val publishMethod = StatisticsManager::class.java.getDeclaredMethod("publishSnapshot", Boolean::class.javaPrimitiveType)
+        publishMethod.isAccessible = true
+        fun snapshot(): TunnelStatistics {
+            publishMethod.invoke(statsMgr, false)
+            return statsMgr.stats.value
+        }
+
+        val holder = TunnelTransportHolder(0L)
+        val engine = object : TunnelEngine by fakeEngine("Ipv6StageAEngine") {
+            override suspend fun openTcpTunnel(targetHost: String, targetPort: Int): TunnelStream {
+                tcpOpenCalls.incrementAndGet()
+                val upstreamData = "HELLO".toByteArray(StandardCharsets.US_ASCII)
+                return object : TunnelStream {
+                    private var emitted = false
+                    override val inputStream: InputStream = object : InputStream() {
+                        override fun read(): Int {
+                            val single = ByteArray(1)
+                            val n = read(single, 0, 1)
+                            return if (n <= 0) -1 else (single[0].toInt() and 0xFF)
+                        }
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (!emitted) {
+                                emitted = true
+                                val copyLen = minOf(len, upstreamData.size)
+                                System.arraycopy(upstreamData, 0, b, off, copyLen)
+                                return copyLen
+                            }
+                            closeStreamLatch.await(5, TimeUnit.SECONDS)
+                            return -1
+                        }
+                    }
+                    override val outputStream: OutputStream = ByteArrayOutputStream()
+                    override fun close() {
+                        closeStreamLatch.countDown()
+                    }
+                }
+            }
+        }
+        holder.activate(engine, 1L, fakeDnsConfig())
+
+        val router = TunPacketRouter(
+            tunFd = routerFd,
+            profile = TunnelProfile(name = "Ipv6StageA", protocol = TunnelProtocol.SSH, host = "1.2.3.4", port = 22, username = "u"),
+            dnsConfig = fakeDnsConfig(),
+            engine = engine,
+            dnsManager = DnsManager(),
+            statisticsManager = statsMgr,
+            transportHolder = holder
+        ).apply {
+            udpgwProberOverride = { _, _, _ ->
+                udpgwProbeCalls.incrementAndGet()
+                probeCompleted.countDown()
+                UdpgwProbeResult.Success(recordingRelay)
+            }
+        }
+
+        // Conectar ambos sentidos de TUN del router sobre los canales bidireccionales de prueba antes de start()
+        val inField = TunPacketRouter::class.java.getDeclaredField("inputStream").apply { isAccessible = true }
+        val outField = TunPacketRouter::class.java.getDeclaredField("outputStream").apply { isAccessible = true }
+        runCatching { (inField.get(router) as? InputStream)?.close() }
+        runCatching { (outField.get(router) as? OutputStream)?.close() }
+        inField.set(router, tunInStream)
+        outField.set(router, tunOutStream)
+        assertSame(tunInStream, inField.get(router))
+        assertSame(tunOutStream, outField.get(router))
+
+        val tunCaptured = ByteArrayOutputStream()
+        val tunBytesTotal = AtomicInteger(0)
+        val tunCaptureDone = CountDownLatch(1)
+        val tunReaderThread = Thread({
+            try {
+                while (true) {
+                    val pkt = tunOutboundQueue.take()
+                    if (pkt.isEmpty()) break
+                    synchronized(tunCaptured) {
+                        tunCaptured.write(pkt, 0, pkt.size)
+                    }
+                    tunBytesTotal.addAndGet(pkt.size)
+                }
+            } catch (_: InterruptedException) {
+            } finally {
+                tunCaptureDone.countDown()
+            }
+        }, "TestTunPeerReader").apply {
+            isDaemon = true
+            start()
+        }
+
+        suspend fun waitUntil(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (!predicate() && System.currentTimeMillis() < deadline) {
+                delay(15L)
+            }
+            assertTrue("Timeout esperando condición en prueba TunPacketRouter", predicate())
+        }
+
+        try {
+            router.start()
+            assertTrue("UDPGW inicial no completó", probeCompleted.await(3, TimeUnit.SECONDS))
+            waitUntil { router.isUdpgwAvailable() }
+
+            // 1) Baseline IPv4: TCP SYN -> SYN|ACK (44B) + upstream HELLO (45B), y UDP -> UDPGW (4B)
+            val ipv4Syn = IpPacketParser.buildIpv4TcpPacket(
+                srcIpBytes = IpPacketParser.ipStringToBytes("10.89.0.2"),
+                dstIpBytes = IpPacketParser.ipStringToBytes("93.184.216.34"),
+                srcPort = 51001,
+                dstPort = 443,
+                seqNum = 1000L,
+                ackNum = 0L,
+                flags = IpPacketParser.TCP_SYN
+            )
+            feedTunPacket(ipv4Syn)
+
+            // Expect 44B SYN|ACK + 45B PSH|ACK("HELLO") = 89 bytes back on TUN output
+            waitUntil {
+                val snap = snapshot()
+                snap.bytesReceived >= 5L && tunBytesTotal.get() >= 89 && tcpOpenCalls.get() == 1
+            }
+
+            val ipv4Udp = IpPacketParser.buildIpv4UdpPacket(
+                srcIpBytes = IpPacketParser.ipStringToBytes("10.89.0.2"),
+                dstIpBytes = IpPacketParser.ipStringToBytes("8.8.8.8"),
+                srcPort = 51002,
+                dstPort = 8080,
+                payload = "ping".toByteArray(StandardCharsets.US_ASCII)
+            )
+            feedTunPacket(ipv4Udp)
+            waitUntil { udpgwSendCalls.get() == 1 }
+
+            // Let any queued TUN write settle briefly, then capture exact post-IPv4 baseline
+            delay(50L)
+            val baseline = snapshot()
+            val baselineForwarded = baseline.totalPacketsForwarded
+            val baselineBytesSent = baseline.bytesSent
+            val baselineBytesReceived = baseline.bytesReceived
+            val baselineDnsQueries = baseline.dnsQueriesResolved
+            val baselineActiveTcp = baseline.activeTcpConnections
+            val baselineIpv6Dropped = baseline.ipv6PacketsDropped
+            val baselineTcpOpens = tcpOpenCalls.get()
+            val baselineUdpgwSends = udpgwSendCalls.get()
+            val baselineUdpgwDns = udpgwDnsCalls.get()
+            val baselineTunBytesOut = tunBytesTotal.get()
+
+            assertEquals(0L, baselineIpv6Dropped)
+            assertTrue(baselineForwarded >= 2L)
+            assertTrue(baselineBytesSent >= 4L)
+            assertTrue(baselineBytesReceived >= 5L)
+
+            // Helper to build minimal IPv6 header + transport payload
+            fun buildIpv6Packet(nextHeader: Int, payload: ByteArray): ByteArray {
+                val pkt = ByteArray(40 + payload.size)
+                pkt[0] = 0x60.toByte()
+                pkt[4] = ((payload.size ushr 8) and 0xFF).toByte()
+                pkt[5] = (payload.size and 0xFF).toByte()
+                pkt[6] = nextHeader.toByte()
+                pkt[7] = 64.toByte()
+                // src fd89:1122:3344::2 -> dst 2001:db8::1
+                pkt[8] = 0xfd.toByte(); pkt[9] = 0x89.toByte(); pkt[23] = 0x02
+                pkt[24] = 0x20; pkt[25] = 0x01; pkt[26] = 0x0d; pkt[27] = 0xb8.toByte(); pkt[39] = 0x01
+                System.arraycopy(payload, 0, pkt, 40, payload.size)
+                return pkt
+            }
+
+            // 2) Valid IPv6 TCP SYN (>= 40B) -> ipv6PacketsDropped == 1
+            val tcpSynPayload = ByteArray(20).apply {
+                this[0] = 0xC3.toByte(); this[1] = 0x50 // src port 50000
+                this[2] = 0x01; this[3] = 0xBB.toByte() // dst port 443
+                this[12] = 0x50 // data offset 20B
+                this[13] = IpPacketParser.TCP_SYN.toByte()
+            }
+            feedTunPacket(buildIpv6Packet(IpPacketParser.PROTO_TCP, tcpSynPayload))
+            waitUntil { snapshot().ipv6PacketsDropped == 1L }
+
+            // 3) Valid IPv6 UDP DNS port 53 (>= 40B) -> ipv6PacketsDropped == 2
+            val dnsQueryPayload = ByteArray(12).apply {
+                this[0] = 0x12; this[1] = 0x34 // TX ID
+                this[2] = 0x01 // RD=1
+                this[5] = 0x01 // QDCOUNT=1
+            }
+            val udpDns53Payload = ByteArray(8 + dnsQueryPayload.size).apply {
+                this[0] = 0xD0.toByte(); this[1] = 0x01 // src port
+                this[2] = 0x00; this[3] = 53.toByte() // dst port 53
+                val uLen = 8 + dnsQueryPayload.size
+                this[4] = (uLen ushr 8).toByte(); this[5] = (uLen and 0xFF).toByte()
+                System.arraycopy(dnsQueryPayload, 0, this, 8, dnsQueryPayload.size)
+            }
+            feedTunPacket(buildIpv6Packet(IpPacketParser.PROTO_UDP, udpDns53Payload))
+            waitUntil { snapshot().ipv6PacketsDropped == 2L }
+
+            // 4) Valid IPv6 UDP port 443 (QUIC) (>= 40B) -> ipv6PacketsDropped == 3
+            val udp443Payload = ByteArray(16).apply {
+                this[0] = 0xD0.toByte(); this[1] = 0x02
+                this[2] = 0x01; this[3] = 0xBB.toByte() // dst port 443
+                this[4] = 0x00; this[5] = 16
+            }
+            feedTunPacket(buildIpv6Packet(IpPacketParser.PROTO_UDP, udp443Payload))
+            waitUntil { snapshot().ipv6PacketsDropped == 3L }
+
+            // 5) Truncated IPv6 packet (10 bytes, first byte 0x60) -> ipv6PacketsDropped == 4
+            val truncatedIpv6 = ByteArray(10).apply { this[0] = 0x60.toByte() }
+            feedTunPacket(truncatedIpv6)
+            waitUntil { snapshot().ipv6PacketsDropped == 4L }
+
+            // 6) Unknown IP versions (0x50 and 0x00) followed by sentinel IPv6 packet (total 5)
+            //    to ensure sequential readLoop has processed 0x50 and 0x00 completely.
+            val unknownVer5 = ByteArray(20).apply { this[0] = 0x50.toByte() }
+            feedTunPacket(unknownVer5)
+
+            val unknownVer0 = ByteArray(20).apply { this[0] = 0x00.toByte() }
+            feedTunPacket(unknownVer0)
+
+            val sentinelIpv6 = ByteArray(40).apply { this[0] = 0x60.toByte() }
+            feedTunPacket(sentinelIpv6)
+            waitUntil { snapshot().ipv6PacketsDropped == 5L }
+
+            delay(50L)
+            val afterIpv6 = snapshot()
+            assertEquals(5L, afterIpv6.ipv6PacketsDropped)
+            assertEquals(baselineForwarded, afterIpv6.totalPacketsForwarded)
+            assertEquals(baselineBytesSent, afterIpv6.bytesSent)
+            assertEquals(baselineBytesReceived, afterIpv6.bytesReceived)
+            assertEquals(baselineDnsQueries, afterIpv6.dnsQueriesResolved)
+            assertEquals(baselineActiveTcp, afterIpv6.activeTcpConnections)
+            assertEquals(baselineTcpOpens, tcpOpenCalls.get())
+            assertEquals(baselineUdpgwSends, udpgwSendCalls.get())
+            assertEquals(baselineUdpgwDns, udpgwDnsCalls.get())
+            assertEquals(1, udpgwProbeCalls.get())
+            assertNull(router.pollTunControlPacketForTest())
+            assertEquals(baselineTunBytesOut, tunBytesTotal.get())
+
+            // Stop router so tunOutStream closes and sends EOF sentinel to tunReaderThread, proving zero pending outbound bytes
+            router.stop()
+            assertTrue("El lector bidireccional no recibió EOF tras router.stop()", tunCaptureDone.await(3, TimeUnit.SECONDS))
+            assertEquals(baselineTunBytesOut, tunBytesTotal.get())
+        } finally {
+            closeStreamLatch.countDown()
+            closeRelayLatch.countDown()
+            runCatching { router.stop() }
+            runCatching { tunInStream.close() }
+            runCatching { tunOutStream.close() }
+            runCatching { routerFd.close() }
+            runCatching { streamBackingFd.close() }
+            tunReaderThread.interrupt()
+            tempFile.delete()
+        }
     }
 }
