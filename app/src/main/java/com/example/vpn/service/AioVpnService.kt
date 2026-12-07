@@ -568,24 +568,41 @@ class AioVpnService : VpnService() {
         }
 
         val effectiveBypassLan = !appSettings.strictKillSwitch && appSettings.bypassLan && profile.bypassLan
-        val useHevCandidate = appSettings.tunEngineMode == TunEngineMode.HEV_NATIVE &&
-            engine.supportsLocalSocks5Upstream &&
+        // Única fuente de decisión para la Etapa A: captura IPv6 obligatoria fail-closed en KotlinTunBackend
+        val ipv6FailClosedActive = true
+        val hasLocalSocks5Upstream = engine.supportsLocalSocks5Upstream &&
             engine.getLocalSocks5Upstream() != null
+        val useHevCandidate = !ipv6FailClosedActive &&
+            appSettings.tunEngineMode == TunEngineMode.HEV_NATIVE &&
+            hasLocalSocks5Upstream
         if (appSettings.tunEngineMode == TunEngineMode.HEV_NATIVE && !useHevCandidate) {
+            val skipReason = if (ipv6FailClosedActive) {
+                "política de protección IPv6 fail-closed activa"
+            } else {
+                "sin soporte SOCKS5 local"
+            }
             AppLogger.info(
                 TAG,
-                "Motor Hev omitido para ${engine.engineName} (sin soporte SOCKS5 local); usando KotlinTunBackend."
+                "HevTunBackend omitido para ${engine.engineName} ($skipReason); utilizando KotlinTunBackend."
             )
         }
-        val effectiveEnableIpv6 = profile.enableIpv6 && !useHevCandidate
-        val tunFd = establishTunInterface(profile, dnsConfig, effectiveBypassLan, effectiveEnableIpv6)
+        val tunFd = establishTunInterface(
+            profile = profile,
+            dnsConfig = dnsConfig,
+            bypassLan = effectiveBypassLan,
+            ipv6FailClosedActive = ipv6FailClosedActive
+        )
         if (tunFd == null) {
             releaseEngineSafe(engine)
             dnsManager.close()
             connMgr.clearActiveTunnel(epoch)
             app.vpnSessionCoordinator.transitionToDisconnected(sessionGen)
             return ReconnectOutcome.Failed(
-                "Android rechazó la creación de la interfaz TUN (verifica permisos VPN)."
+                if (ipv6FailClosedActive) {
+                    "No se pudo establecer la interfaz TUN con captura IPv6 fail-closed (verifica permisos VPN y soporte IPv6)."
+                } else {
+                    "Android rechazó la creación de la interfaz TUN (verifica permisos VPN)."
+                }
             )
         }
 
@@ -943,7 +960,7 @@ class AioVpnService : VpnService() {
         profile: TunnelProfile,
         dnsConfig: DnsManager.ResolvedDnsConfig,
         bypassLan: Boolean,
-        enableIpv6: Boolean
+        ipv6FailClosedActive: Boolean
     ): ParcelFileDescriptor? {
         return runCatching {
             val tunLocalIp = VpnRouteHelper.sanitizeIpv4Address(DEFAULT_TUN_IPV4) ?: DEFAULT_TUN_IPV4
@@ -1035,13 +1052,9 @@ class AioVpnService : VpnService() {
                 builder.addRoute("0.0.0.0", 0)
             }
 
-            if (enableIpv6) {
-                runCatching {
-                    builder.addAddress("fd89:1122:3344::2", 126)
-                    builder.addRoute("::", 0)
-                }.onFailure { err ->
-                    AppLogger.warn(TAG, "No se pudo añadir ruta IPv6 al TUN: ${err.message}")
-                }
+            if (ipv6FailClosedActive) {
+                builder.addAddress("fd89:1122:3344::2", 126)
+                builder.addRoute("::", 0)
             }
 
             val splitPlan = VpnSplitTunnelHelper.computePlan(
@@ -1193,10 +1206,12 @@ class AioVpnService : VpnService() {
         activeDnsConfig = null
         val oldEngine = activeEngine
         activeEngine = null
+        var releasedHolderEngine: TunnelEngine? = null
         connMgr.transportHolder.markStopped(epoch) { holderEngine ->
+            releasedHolderEngine = holderEngine
             releaseEngineSafe(holderEngine)
         }
-        if (oldEngine != null) {
+        if (oldEngine != null && oldEngine !== releasedHolderEngine) {
             releaseEngineSafe(oldEngine)
         }
         releaseVpnWakeLock()
@@ -1257,12 +1272,14 @@ class AioVpnService : VpnService() {
         activeDnsManager = null
         val oldEngine = activeEngine
         activeEngine = null
+        var releasedHolderEngine: TunnelEngine? = null
         if (connMgr != null) {
             connMgr.transportHolder.markStopped(connMgr.reconnectCoordinator.currentEpoch) { holderEngine ->
+                releasedHolderEngine = holderEngine
                 releaseEngineSafe(holderEngine)
             }
         }
-        if (oldEngine != null) {
+        if (oldEngine != null && oldEngine !== releasedHolderEngine) {
             releaseEngineSafe(oldEngine)
         }
         releaseVpnWakeLock()
